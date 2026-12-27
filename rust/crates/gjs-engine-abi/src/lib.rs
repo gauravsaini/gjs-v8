@@ -50,6 +50,12 @@ impl EngineInfo {
     pub fn has_typed_arrays(&self) -> bool {
         (self.caps & GJS_CAP_TYPED_ARRAYS) != 0
     }
+    pub fn has_fast_api(&self) -> bool {
+        (self.caps & GJS_CAP_FAST_API) != 0
+    }
+    pub fn has_cdp_inspector(&self) -> bool {
+        (self.caps & GJS_CAP_CDP_INSPECTOR) != 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -920,6 +926,272 @@ impl EngineContext {
         Ok(take_owned_string(self.vt(), out))
     }
 
+    pub fn make_fast_i64_0(
+        &self,
+        name: &str,
+        func: extern "C" fn() -> i64,
+    ) -> EngineResult<JsValue> {
+        let c_name = CString::new(name).unwrap_or_default();
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().value_make_fast_i64_0)(self.raw(), c_name.as_ptr(), Some(func), &mut h)
+        };
+        self.check_status(st, "value_make_fast_i64_0")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn define_fast_bool_accessor<G, S>(
+        &self,
+        obj: &JsValue,
+        key: &str,
+        class_tag: u64,
+        getter: Option<G>,
+        setter: Option<S>,
+    ) -> EngineResult<()>
+    where
+        G: Fn(*mut c_void) -> bool + 'static,
+        S: Fn(*mut c_void, bool) + 'static,
+    {
+        struct FastBoolPair {
+            getter: Option<Box<dyn Fn(*mut c_void) -> bool>>,
+            setter: Option<Box<dyn Fn(*mut c_void, bool)>>,
+        }
+        unsafe extern "C" fn get_trampoline(native_ptr: *mut c_void, ud: *mut c_void) -> bool {
+            let pair = &*(ud as *const FastBoolPair);
+            pair.getter.as_ref().map_or(false, |g| g(native_ptr))
+        }
+        unsafe extern "C" fn set_trampoline(
+            native_ptr: *mut c_void,
+            value: bool,
+            ud: *mut c_void,
+        ) {
+            let pair = &*(ud as *const FastBoolPair);
+            if let Some(ref s) = pair.setter {
+                s(native_ptr, value);
+            }
+        }
+        unsafe extern "C" fn drop_pair(ptr: *mut c_void, _ud: *mut c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut FastBoolPair));
+            }
+        }
+
+        let has_g = getter.is_some();
+        let has_s = setter.is_some();
+        let pair = Box::new(FastBoolPair {
+            getter: getter.map(|f| Box::new(f) as _),
+            setter: setter.map(|f| Box::new(f) as _),
+        });
+        let raw_pair = Box::into_raw(pair) as *mut c_void;
+        let c_key = CString::new(key).unwrap_or_default();
+        let st = unsafe {
+            (self.vt().object_define_fast_bool_accessor)(
+                self.raw(),
+                obj.raw(),
+                c_key.as_ptr(),
+                class_tag,
+                if has_g { Some(get_trampoline) } else { None },
+                if has_s { Some(set_trampoline) } else { None },
+                raw_pair,
+                Some(drop_pair),
+            )
+        };
+        if st != GjsStatus::Ok {
+            unsafe { drop(Box::from_raw(raw_pair as *mut FastBoolPair)) };
+            self.check_status(st, "object_define_fast_bool_accessor")?;
+        }
+        Ok(())
+    }
+
+    pub fn define_fast_i32_accessor<G, S>(
+        &self,
+        obj: &JsValue,
+        key: &str,
+        class_tag: u64,
+        getter: Option<G>,
+        setter: Option<S>,
+    ) -> EngineResult<()>
+    where
+        G: Fn(*mut c_void) -> i32 + 'static,
+        S: Fn(*mut c_void, i32) + 'static,
+    {
+        struct FastI32Pair {
+            getter: Option<Box<dyn Fn(*mut c_void) -> i32>>,
+            setter: Option<Box<dyn Fn(*mut c_void, i32)>>,
+        }
+        unsafe extern "C" fn get_trampoline(native_ptr: *mut c_void, ud: *mut c_void) -> i32 {
+            let pair = &*(ud as *const FastI32Pair);
+            pair.getter.as_ref().map_or(0, |g| g(native_ptr))
+        }
+        unsafe extern "C" fn set_trampoline(
+            native_ptr: *mut c_void,
+            value: i32,
+            ud: *mut c_void,
+        ) {
+            let pair = &*(ud as *const FastI32Pair);
+            if let Some(ref s) = pair.setter {
+                s(native_ptr, value);
+            }
+        }
+        unsafe extern "C" fn drop_pair(ptr: *mut c_void, _ud: *mut c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut FastI32Pair));
+            }
+        }
+
+        let has_g = getter.is_some();
+        let has_s = setter.is_some();
+        let pair = Box::new(FastI32Pair {
+            getter: getter.map(|f| Box::new(f) as _),
+            setter: setter.map(|f| Box::new(f) as _),
+        });
+        let raw_pair = Box::into_raw(pair) as *mut c_void;
+        let c_key = CString::new(key).unwrap_or_default();
+        let st = unsafe {
+            (self.vt().object_define_fast_i32_accessor)(
+                self.raw(),
+                obj.raw(),
+                c_key.as_ptr(),
+                class_tag,
+                if has_g { Some(get_trampoline) } else { None },
+                if has_s { Some(set_trampoline) } else { None },
+                raw_pair,
+                Some(drop_pair),
+            )
+        };
+        if st != GjsStatus::Ok {
+            unsafe { drop(Box::from_raw(raw_pair as *mut FastI32Pair)) };
+            self.check_status(st, "object_define_fast_i32_accessor")?;
+        }
+        Ok(())
+    }
+
+    pub fn define_fast_f64_accessor<G, S>(
+        &self,
+        obj: &JsValue,
+        key: &str,
+        class_tag: u64,
+        getter: Option<G>,
+        setter: Option<S>,
+    ) -> EngineResult<()>
+    where
+        G: Fn(*mut c_void) -> f64 + 'static,
+        S: Fn(*mut c_void, f64) + 'static,
+    {
+        struct FastF64Pair {
+            getter: Option<Box<dyn Fn(*mut c_void) -> f64>>,
+            setter: Option<Box<dyn Fn(*mut c_void, f64)>>,
+        }
+        unsafe extern "C" fn get_trampoline(native_ptr: *mut c_void, ud: *mut c_void) -> f64 {
+            let pair = &*(ud as *const FastF64Pair);
+            pair.getter.as_ref().map_or(0.0, |g| g(native_ptr))
+        }
+        unsafe extern "C" fn set_trampoline(
+            native_ptr: *mut c_void,
+            value: f64,
+            ud: *mut c_void,
+        ) {
+            let pair = &*(ud as *const FastF64Pair);
+            if let Some(ref s) = pair.setter {
+                s(native_ptr, value);
+            }
+        }
+        unsafe extern "C" fn drop_pair(ptr: *mut c_void, _ud: *mut c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut FastF64Pair));
+            }
+        }
+
+        let has_g = getter.is_some();
+        let has_s = setter.is_some();
+        let pair = Box::new(FastF64Pair {
+            getter: getter.map(|f| Box::new(f) as _),
+            setter: setter.map(|f| Box::new(f) as _),
+        });
+        let raw_pair = Box::into_raw(pair) as *mut c_void;
+        let c_key = CString::new(key).unwrap_or_default();
+        let st = unsafe {
+            (self.vt().object_define_fast_f64_accessor)(
+                self.raw(),
+                obj.raw(),
+                c_key.as_ptr(),
+                class_tag,
+                if has_g { Some(get_trampoline) } else { None },
+                if has_s { Some(set_trampoline) } else { None },
+                raw_pair,
+                Some(drop_pair),
+            )
+        };
+        if st != GjsStatus::Ok {
+            unsafe { drop(Box::from_raw(raw_pair as *mut FastF64Pair)) };
+            self.check_status(st, "object_define_fast_f64_accessor")?;
+        }
+        Ok(())
+    }
+
+    pub fn make_fast_void_method<F>(
+        &self,
+        name: &str,
+        class_tag: u64,
+        func: F,
+    ) -> EngineResult<JsValue>
+    where
+        F: Fn(*mut c_void) + 'static,
+    {
+        struct FastVoidState {
+            func: Box<dyn Fn(*mut c_void)>,
+        }
+        unsafe extern "C" fn trampoline(native_ptr: *mut c_void, ud: *mut c_void) {
+            let state = &*(ud as *const FastVoidState);
+            (state.func)(native_ptr);
+        }
+        unsafe extern "C" fn drop_state(ptr: *mut c_void, _ud: *mut c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut FastVoidState));
+            }
+        }
+
+        let c_name = CString::new(name).unwrap_or_default();
+        let state = Box::new(FastVoidState {
+            func: Box::new(func),
+        });
+        let raw_state = Box::into_raw(state) as *mut c_void;
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().value_make_fast_void_method)(
+                self.raw(),
+                c_name.as_ptr(),
+                class_tag,
+                Some(trampoline),
+                raw_state,
+                Some(drop_state),
+                &mut h,
+            )
+        };
+        if st != GjsStatus::Ok {
+            unsafe { drop(Box::from_raw(raw_state as *mut FastVoidState)) };
+            self.check_status(st, "value_make_fast_void_method")?;
+        }
+        Ok(self.wrap(h))
+    }
+
+    pub fn inspector_cdp_dispatch(&self, request_json: &str) -> EngineResult<String> {
+        let mut out = GjsOwnedString {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st = unsafe {
+            (self.vt().inspector_cdp_dispatch)(
+                self.raw(),
+                request_json.as_ptr() as *const c_char,
+                request_json.len(),
+                &mut out,
+            )
+        };
+        self.check_status(st, "inspector_cdp_dispatch")?;
+        Ok(take_owned_string(self.vt(), out))
+    }
+
     pub fn make_function<F>(&self, name: &str, f: F) -> EngineResult<JsValue>
     where
         F: Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue> + 'static,
@@ -1537,6 +1809,126 @@ mod tests {
         assert!(info.has_profiler());
         assert!(info.has_debugger());
         assert!(info.has_typed_arrays());
+        assert!(info.has_fast_api());
+        assert!(info.has_cdp_inspector());
+
+        // ABI v3: Fast i64 0-arg call (V8 Fast API / SM direct JSNative)
+        static FAST_CALLS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        extern "C" fn rust_fast_tick() -> i64 {
+            FAST_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        }
+        FAST_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let fast_fn = ctx
+            .make_fast_i64_0("fastTick", rust_fast_tick)
+            .expect("make_fast_i64_0");
+        glob.set_property("fastTick", &fast_fn).unwrap();
+        let fast_res = ctx
+            .eval_script(
+                "function runFast() { let last = 0; for (let i = 0; i < 20000; i++) last = fastTick(); return last; } runFast();",
+                "fast_rust.js",
+            )
+            .expect("eval fastTick");
+        assert_eq!(fast_res.as_f64().unwrap() as i64, 20000);
+        assert_eq!(
+            FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            20000
+        );
+
+        // ABI v3: Fast bool / i32 / f64 accessors & fast void method
+        #[repr(C)]
+        struct FastNative {
+            flag: bool,
+            count: i32,
+            ratio: f64,
+            pings: i32,
+        }
+        const FAST_TAG: u64 = 0xFA57_0001;
+        let native_box = Box::new(FastNative {
+            flag: false,
+            count: 10,
+            ratio: 1.5,
+            pings: 0,
+        });
+        let raw_native = Box::into_raw(native_box) as *mut c_void;
+        unsafe extern "C" fn drop_fast_native(ptr: *mut c_void, _ud: *mut c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut FastNative));
+            }
+        }
+        let fast_obj = unsafe {
+            ctx.make_native_object(FAST_TAG, raw_native, Some(drop_fast_native), std::ptr::null_mut())
+                .expect("make_native_object")
+        };
+        ctx.define_fast_bool_accessor(
+            &fast_obj,
+            "flag",
+            FAST_TAG,
+            Some(|p| unsafe { (*(p as *const FastNative)).flag }),
+            Some(|p, v| unsafe { (*(p as *mut FastNative)).flag = v }),
+        )
+        .expect("define_fast_bool_accessor");
+        ctx.define_fast_i32_accessor(
+            &fast_obj,
+            "count",
+            FAST_TAG,
+            Some(|p| unsafe { (*(p as *const FastNative)).count }),
+            Some(|p, v| unsafe { (*(p as *mut FastNative)).count = v }),
+        )
+        .expect("define_fast_i32_accessor");
+        ctx.define_fast_f64_accessor(
+            &fast_obj,
+            "ratio",
+            FAST_TAG,
+            Some(|p| unsafe { (*(p as *const FastNative)).ratio }),
+            Some(|p, v| unsafe { (*(p as *mut FastNative)).ratio = v }),
+        )
+        .expect("define_fast_f64_accessor");
+        let ping_fn = ctx
+            .make_fast_void_method("ping", FAST_TAG, |p| unsafe {
+                (*(p as *mut FastNative)).pings += 1;
+            })
+            .expect("make_fast_void_method");
+        fast_obj.set_property("ping", &ping_fn).unwrap();
+        glob.set_property("fastObj", &fast_obj).unwrap();
+
+        let fast_prop_res = ctx
+            .eval_script(
+                "fastObj.flag = true; fastObj.count = fastObj.count + 32; fastObj.ratio = fastObj.ratio * 2.0; \
+                 for (let i = 0; i < 1000; i++) fastObj.ping(); \
+                 fastObj.flag && fastObj.count === 42 && Math.abs(fastObj.ratio - 3.0) < 1e-9;",
+                "fast_props.js",
+            )
+            .expect("eval fast props");
+        assert!(fast_prop_res.as_bool().unwrap());
+        assert_eq!(unsafe { (*(raw_native as *const FastNative)).pings }, 1000);
+
+        // ABI v3: CDP Inspector dispatch
+        let cdp_rt = ctx
+            .inspector_cdp_dispatch(r#"{"id":1,"method":"Runtime.enable"}"#)
+            .expect("cdp Runtime.enable");
+        assert!(cdp_rt.contains("\"id\":1"));
+        let cdp_dbg = ctx
+            .inspector_cdp_dispatch(r#"{"id":2,"method":"Debugger.enable"}"#)
+            .expect("cdp Debugger.enable");
+        assert!(cdp_dbg.contains("\"id\":2"));
+        assert!(cdp_dbg.contains("debuggerId"));
+        let cdp_eval = ctx
+            .inspector_cdp_dispatch(
+                r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"6 * 7"}}"#,
+            )
+            .expect("cdp Runtime.evaluate");
+        assert!(cdp_eval.contains("\"id\":3"));
+        assert!(cdp_eval.contains("42"));
+        let cdp_gc = ctx
+            .inspector_cdp_dispatch(r#"{"id":4,"method":"HeapProfiler.collectGarbage"}"#)
+            .expect("cdp collectGarbage");
+        assert!(cdp_gc.contains("\"id\":4"));
+
+        drop(fast_prop_res);
+        drop(ping_fn);
+        drop(fast_obj);
+        drop(fast_res);
+        drop(fast_fn);
 
         // ABI v2: Uint8Array round-trip
         let payload = vec![0u8, 1, 42, 128, 255];

@@ -244,6 +244,12 @@ GjsStatus unsup_prof_start(GjsEngineRuntime*, const char*) { return GJS_ERR_UNSU
 GjsStatus unsup_prof_stop(GjsEngineRuntime*, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_dbg_eval(GjsEngineContext*, const char*, size_t, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_dbg_stack(GjsEngineContext*, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_fast_i64_0(GjsEngineContext*, const char*, GjsFastI64Fn0, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_fast_bool_acc(GjsEngineContext*, GjsValueHandle, const char*, uint64_t, GjsFastBoolGetter, GjsFastBoolSetter, void*, GjsFinalizerCallback) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_fast_i32_acc(GjsEngineContext*, GjsValueHandle, const char*, uint64_t, GjsFastI32Getter, GjsFastI32Setter, void*, GjsFinalizerCallback) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_fast_f64_acc(GjsEngineContext*, GjsValueHandle, const char*, uint64_t, GjsFastF64Getter, GjsFastF64Setter, void*, GjsFinalizerCallback) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_fast_void_method(GjsEngineContext*, const char*, uint64_t, GjsFastVoidMethod, void*, GjsFinalizerCallback, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_cdp_dispatch(GjsEngineContext*, const char*, size_t, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
 
 const GjsEngineVTable kLegacyVTable = {
     GJS_ENGINE_ABI_VERSION,
@@ -305,6 +311,12 @@ const GjsEngineVTable kLegacyVTable = {
     unsup_prof_stop,
     unsup_dbg_eval,
     unsup_dbg_stack,
+    unsup_fast_i64_0,
+    unsup_fast_bool_acc,
+    unsup_fast_i32_acc,
+    unsup_fast_f64_acc,
+    unsup_fast_void_method,
+    unsup_cdp_dispatch,
 };
 
 }  // namespace

@@ -157,6 +157,45 @@ struct StackCaptureData {
     std::string captured_json;
 };
 
+static std::atomic<int64_t> g_fast_i64_counter{0};
+static int64_t fast_i64_counter_fn(void) {
+    return g_fast_i64_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+struct FastNativeWidget {
+    bool visible = false;
+    int32_t width = 100;
+    double opacity = 0.5;
+    int32_t show_calls = 0;
+};
+
+static bool fast_widget_get_visible(void* ptr, void* /*ud*/) {
+    return static_cast<FastNativeWidget*>(ptr)->visible;
+}
+static void fast_widget_set_visible(void* ptr, bool v, void* /*ud*/) {
+    static_cast<FastNativeWidget*>(ptr)->visible = v;
+}
+static int32_t fast_widget_get_width(void* ptr, void* ud) {
+    int32_t bias = ud ? *static_cast<int32_t*>(ud) : 0;
+    return static_cast<FastNativeWidget*>(ptr)->width + bias;
+}
+static void fast_widget_set_width(void* ptr, int32_t v, void* /*ud*/) {
+    static_cast<FastNativeWidget*>(ptr)->width = v;
+}
+static double fast_widget_get_opacity(void* ptr, void* /*ud*/) {
+    return static_cast<FastNativeWidget*>(ptr)->opacity;
+}
+static void fast_widget_set_opacity(void* ptr, double v, void* /*ud*/) {
+    static_cast<FastNativeWidget*>(ptr)->opacity = v;
+}
+static void fast_widget_show(void* ptr, void* ud) {
+    int32_t step = ud ? *static_cast<int32_t*>(ud) : 1;
+    static_cast<FastNativeWidget*>(ptr)->show_calls += step;
+}
+static void fast_widget_finalizer(void* ptr, void* /*ud*/) {
+    delete static_cast<FastNativeWidget*>(ptr);
+}
+
 static GjsStatus cb_capture_stack(const GjsCallbackArgs* args, GjsValueHandle* out_res) {
     auto* d = static_cast<StackCaptureData*>(args->userdata);
     GjsOwnedString json{};
@@ -226,6 +265,8 @@ int main(int argc, char** argv) {
         CHECK((info.caps & GJS_CAP_PROFILER) == 0);
         CHECK((info.caps & GJS_CAP_DEBUGGER) == 0);
         CHECK((info.caps & GJS_CAP_TYPED_ARRAYS) == 0);
+        CHECK((info.caps & GJS_CAP_FAST_API) == 0);
+        CHECK((info.caps & GJS_CAP_CDP_INSPECTOR) == 0);
         gjs_engine::Context ctx(rt);
         CHECK(ctx.raw() != nullptr);
         CHECK(vt->profiler_start(rt.raw(), "legacy") == GJS_ERR_UNSUPPORTED);
@@ -237,6 +278,13 @@ int main(int argc, char** argv) {
         CHECK(vt->value_make_uint8_array(ctx.raw(), nullptr, 0, &dummy_h) == GJS_ERR_UNSUPPORTED);
         bool dummy_b = false;
         CHECK(vt->value_instanceof(ctx.raw(), 0, 0, &dummy_b) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->value_make_fast_i64_0(ctx.raw(), "f", fast_i64_counter_fn, &dummy_h) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->object_define_fast_bool_accessor(ctx.raw(), 0, "b", 1, fast_widget_get_visible, nullptr, nullptr, nullptr) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->object_define_fast_i32_accessor(ctx.raw(), 0, "i", 1, fast_widget_get_width, nullptr, nullptr, nullptr) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->object_define_fast_f64_accessor(ctx.raw(), 0, "d", 1, fast_widget_get_opacity, nullptr, nullptr, nullptr) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->value_make_fast_void_method(ctx.raw(), "m", 1, fast_widget_show, nullptr, nullptr, &dummy_h) == GJS_ERR_UNSUPPORTED);
+        const char* cdp_req = "{\"id\":1,\"method\":\"Runtime.enable\"}";
+        CHECK(vt->inspector_cdp_dispatch(ctx.raw(), cdp_req, std::strlen(cdp_req), &dummy_json) == GJS_ERR_UNSUPPORTED);
         const char* code = "const GLib = imports.gi.GLib; if (GLib.MAJOR_VERSION < 2) throw new Error('bad');";
         GjsStatus st = vt->eval_script(ctx.raw(), code, std::strlen(code), "legacy_smoke.js", nullptr);
         CHECK(st == GJS_OK);
@@ -247,6 +295,8 @@ int main(int argc, char** argv) {
     CHECK((info.caps & GJS_CAP_PROFILER) != 0);
     CHECK((info.caps & GJS_CAP_DEBUGGER) != 0);
     CHECK((info.caps & GJS_CAP_TYPED_ARRAYS) != 0);
+    CHECK((info.caps & GJS_CAP_FAST_API) != 0);
+    CHECK((info.caps & GJS_CAP_CDP_INSPECTOR) != 0);
 
     gjs_engine::Context ctx(rt);
     CHECK(ctx.raw() != nullptr);
@@ -581,7 +631,134 @@ int main(int argc, char** argv) {
         vt->value_release(ctx.raw(), cap_fn);
     }
 
-    /* 12. M3 Hot-Path Slab Reuse, Stale Handle Rejection & Zero Live Handles */
+    /* 12. ABI v3: V8 Fast API 100k Hot Loop, Fast Primitive Accessors, Fast Void Method & CDP */
+    {
+        /* 12a. value_make_fast_i64_0 100k hot loop */
+        g_fast_i64_counter.store(0, std::memory_order_relaxed);
+        GjsValueHandle fast_fn = 0, glob = 0, res = 0;
+        CHECK(vt->value_make_fast_i64_0(ctx.raw(), "fastCounter", fast_i64_counter_fn, &fast_fn) == GJS_OK);
+        CHECK(vt->value_typeof(ctx.raw(), fast_fn) == GJS_VAL_FUNCTION);
+        CHECK(vt->context_global(ctx.raw(), &glob) == GJS_OK);
+        CHECK(vt->object_set_property(ctx.raw(), glob, "fastCounter", fast_fn) == GJS_OK);
+
+        const char* hot_i64 =
+            "function hotLoop100k() {\n"
+            "  let last = 0;\n"
+            "  for (let i = 0; i < 100000; i++) { last = fastCounter(); }\n"
+            "  return last;\n"
+            "}\n"
+            "hotLoop100k();\n";
+        CHECK(vt->eval_script(ctx.raw(), hot_i64, std::strlen(hot_i64), "hot_fast_i64.js", &res) == GJS_OK);
+        double last_v = 0.0;
+        CHECK(vt->value_get_f64(ctx.raw(), res, &last_v) == GJS_OK);
+        CHECK(static_cast<int64_t>(last_v) == 100000);
+        CHECK(g_fast_i64_counter.load(std::memory_order_relaxed) == 100000);
+
+        vt->value_release(ctx.raw(), res);
+        vt->value_release(ctx.raw(), fast_fn);
+
+        /* 12b. Fast bool/i32/f64 accessors on prototype + fast void method (native + subclass receivers) */
+        constexpr uint64_t kWidgetTag = 0x57494447ull;
+        GjsValueHandle proto = 0, w1 = 0, w2 = 0, show_fn = 0;
+        CHECK(vt->value_make_object(ctx.raw(), &proto) == GJS_OK);
+        int32_t width_bias = 5;
+        int32_t show_step = 2;
+        CHECK(vt->object_define_fast_bool_accessor(
+                  ctx.raw(), proto, "visible", kWidgetTag,
+                  fast_widget_get_visible, fast_widget_set_visible, nullptr, nullptr) == GJS_OK);
+        CHECK(vt->object_define_fast_i32_accessor(
+                  ctx.raw(), proto, "width", kWidgetTag,
+                  fast_widget_get_width, fast_widget_set_width, &width_bias, nullptr) == GJS_OK);
+        CHECK(vt->object_define_fast_f64_accessor(
+                  ctx.raw(), proto, "opacity", kWidgetTag,
+                  fast_widget_get_opacity, fast_widget_set_opacity, nullptr, nullptr) == GJS_OK);
+        CHECK(vt->value_make_fast_void_method(
+                  ctx.raw(), "show", kWidgetTag,
+                  fast_widget_show, &show_step, nullptr, &show_fn) == GJS_OK);
+        CHECK(vt->object_set_property(ctx.raw(), proto, "show", show_fn) == GJS_OK);
+
+        auto* nw1 = new FastNativeWidget{};
+        CHECK(vt->value_make_native_object(ctx.raw(), kWidgetTag, nw1, fast_widget_finalizer, nullptr, &w1) == GJS_OK);
+        CHECK(vt->object_set_prototype(ctx.raw(), w1, proto) == GJS_OK);
+
+        /* Also test plain object with value_set_native_ptr (ES6 subclass path) */
+        auto* nw2 = new FastNativeWidget{};
+        CHECK(vt->value_make_object(ctx.raw(), &w2) == GJS_OK);
+        CHECK(vt->value_set_native_ptr(ctx.raw(), w2, kWidgetTag, nw2, fast_widget_finalizer, nullptr) == GJS_OK);
+        CHECK(vt->object_set_prototype(ctx.raw(), w2, proto) == GJS_OK);
+
+        CHECK(vt->object_set_property(ctx.raw(), glob, "fastW1", w1) == GJS_OK);
+        CHECK(vt->object_set_property(ctx.raw(), glob, "fastW2", w2) == GJS_OK);
+        CHECK(vt->object_set_property(ctx.raw(), glob, "fastProto", proto) == GJS_OK);
+
+        const char* fast_prop_sc =
+            "function driveWidgets(a, b) {\n"
+            "  a.visible = true;\n"
+            "  a.width = 200;\n"
+            "  a.opacity = 0.75;\n"
+            "  for (let i = 0; i < 20000; i++) a.show();\n"
+            "  b.visible = true;\n"
+            "  b.width = 300;\n"
+            "  b.opacity = 0.25;\n"
+            "  for (let i = 0; i < 1000; i++) b.show();\n"
+            "  return a.visible === true && a.width === 205 && Math.abs(a.opacity - 0.75) < 1e-9 &&\n"
+            "         b.visible === true && b.width === 305 && Math.abs(b.opacity - 0.25) < 1e-9;\n"
+            "}\n"
+            "driveWidgets(fastW1, fastW2);\n";
+        GjsValueHandle prop_res = 0;
+        CHECK(vt->eval_script(ctx.raw(), fast_prop_sc, std::strlen(fast_prop_sc), "fast_props.js", &prop_res) == GJS_OK);
+        bool prop_ok = false;
+        CHECK(vt->value_get_bool(ctx.raw(), prop_res, &prop_ok) == GJS_OK && prop_ok);
+        CHECK(nw1->show_calls == 40000);
+        CHECK(nw2->show_calls == 2000);
+
+        /* Mismatched receiver must throw TypeError */
+        const char* bad_recv_sc =
+            "let threw1 = false, threw2 = false;\n"
+            "try { fastProto.show.call({}); } catch (e) { threw1 = (e instanceof TypeError); }\n"
+            "try { Object.getOwnPropertyDescriptor(fastProto, 'width').get.call({}); } catch (e) { threw2 = (e instanceof TypeError); }\n"
+            "threw1 && threw2;\n";
+        GjsValueHandle bad_res = 0;
+        CHECK(vt->eval_script(ctx.raw(), bad_recv_sc, std::strlen(bad_recv_sc), "fast_bad_recv.js", &bad_res) == GJS_OK);
+        bool bad_ok = false;
+        CHECK(vt->value_get_bool(ctx.raw(), bad_res, &bad_ok) == GJS_OK && bad_ok);
+
+        vt->value_release(ctx.raw(), bad_res);
+        vt->value_release(ctx.raw(), prop_res);
+        vt->value_release(ctx.raw(), w2);
+        vt->value_release(ctx.raw(), w1);
+        vt->value_release(ctx.raw(), show_fn);
+        vt->value_release(ctx.raw(), proto);
+        vt->value_release(ctx.raw(), glob);
+
+        /* 12c. Real CDP Inspector: Runtime.enable, Debugger.enable, Runtime.evaluate, HeapProfiler.collectGarbage */
+        std::string cdp_resp;
+        CHECK(gjs_engine::cdp_dispatch(vt, ctx.raw(), "{\"id\":1,\"method\":\"Runtime.enable\"}", &cdp_resp) == GJS_OK);
+        CHECK(cdp_resp.find("\"id\":1") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), cdp_resp));
+
+        CHECK(gjs_engine::cdp_dispatch(vt, ctx.raw(), "{\"id\":2,\"method\":\"Debugger.enable\"}", &cdp_resp) == GJS_OK);
+        CHECK(cdp_resp.find("\"id\":2") != std::string::npos);
+        CHECK(cdp_resp.find("debuggerId") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), cdp_resp));
+
+        CHECK(gjs_engine::cdp_dispatch(
+                  vt, ctx.raw(),
+                  "{\"id\":3,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"21 * 2\"}}",
+                  &cdp_resp) == GJS_OK);
+        CHECK(cdp_resp.find("\"id\":3") != std::string::npos);
+        CHECK(cdp_resp.find("42") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), cdp_resp));
+
+        CHECK(gjs_engine::cdp_dispatch(
+                  vt, ctx.raw(),
+                  "{\"id\":4,\"method\":\"HeapProfiler.collectGarbage\"}",
+                  &cdp_resp) == GJS_OK);
+        CHECK(cdp_resp.find("\"id\":4") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), cdp_resp));
+    }
+
+    /* 13. M3 Hot-Path Slab Reuse, Stale Handle Rejection & Zero Live Handles */
     {
         GjsValueHandle h1 = 0;
         CHECK(vt->value_make_i32(ctx.raw(), 111, &h1) == GJS_OK);

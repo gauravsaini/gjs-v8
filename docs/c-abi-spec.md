@@ -1,4 +1,4 @@
-# GJS-V8 Engine Abstraction C ABI Specification (v2)
+# GJS-V8 Engine Abstraction C ABI Specification (v3)
 
 **Header**: [`engine/include/gjs_engine_abi.h`](../engine/include/gjs_engine_abi.h)
 **C++ RAII Wrapper**: [`engine/include/gjs_engine_cpp.hpp`](../engine/include/gjs_engine_cpp.hpp)
@@ -67,3 +67,29 @@ When `eval_module` (or dynamic `import()`) encounters an import specifier:
 ### Debugger / Inspector
 - `debugger_eval_inspect(ctx, expr, len, out_json)` evaluates `expr` and returns a structured JSON preview (`type`, `className`, `description`, `value`, `preview`) in a `GjsOwnedString`.
 - `debugger_get_stack(ctx, out_json)` captures the current JavaScript call stack (`engine`, `frames: [{functionName, url, lineNumber, columnNumber, scriptId, isEval, isConstructor}]`) as JSON in a `GjsOwnedString`.
+
+## 7. ABI v3 Extensions (V8 Fast API, Zero-Handle Primitive Fast Paths & CDP Inspector)
+
+### Capability Flags (`GjsEngineCaps`)
+- `GJS_CAP_FAST_API = 1u << 9`: Adapter implements `value_make_fast_i64_0`, `object_define_fast_bool_accessor`, `object_define_fast_i32_accessor`, `object_define_fast_f64_accessor`, and `value_make_fast_void_method`.
+- `GJS_CAP_CDP_INSPECTOR = 1u << 10`: Adapter implements `inspector_cdp_dispatch`.
+- Both flags are set on V8 and SpiderMonkey adapters and omitted on `gjs_legacy` (which returns `GJS_ERR_UNSUPPORTED`).
+
+### Zero-Handle Fast Native Call & Property VTable Functions
+- `value_make_fast_i64_0(ctx, name, fn, out)`:
+  - Wraps a 0-argument `int64_t (*GjsFastI64Fn0)(void)` C function (such as `g_get_monotonic_time`).
+  - On V8, wires a real `v8::CFunction` via `<v8-fast-api-calls.h>` (static 64-slot compile-time `v8::CFunction::Make` dispatch table) paired with a zero-handle slow trampoline so both Ignition and TurboFan execute with zero `GjsValueHandle` allocations.
+  - On SpiderMonkey, dispatches through a direct zero-handle `JSNative`.
+- `object_define_fast_bool_accessor`, `object_define_fast_i32_accessor`, `object_define_fast_f64_accessor`:
+  - Define zero-handle primitive getter/setter accessors on `obj` (either an instance or a prototype).
+  - The adapter extracts `native_ptr` directly from the receiver's internal field / private key (V8) or reserved slot / private symbol (SpiderMonkey), verifies `class_tag`, and invokes the C getter/setter with zero `GjsValueHandle` allocations. Throws a JS `TypeError` if the receiver does not match `class_tag`.
+  - `userdata_finalizer(userdata, NULL)` runs at most once when the context is destroyed.
+- `value_make_fast_void_method(ctx, name, class_tag, fn, userdata, userdata_finalizer, out)`:
+  - Creates a zero-handle 0-argument void method bound to `class_tag` that unwraps `native_ptr` directly from `this` and calls `fn(native_ptr, userdata)`.
+  - On V8, wires a `v8::CFunction` fast path (falling back cleanly to the zero-handle slow callback for private-key subclass receivers or invalid receivers).
+
+### Chrome DevTools Protocol (CDP) Inspector
+- `inspector_cdp_dispatch(ctx, request_json, len, out_response_json)`:
+  - Dispatches a synchronous JSON-RPC Chrome DevTools Protocol message (`Runtime.enable`, `Runtime.evaluate`, `Debugger.enable`, `HeapProfiler.collectGarbage`, etc.) and returns the JSON response string in `out_response_json` (freed via `free_string`).
+  - On V8, backed by real `v8_inspector::V8Inspector` + `V8InspectorSession` from `<v8-inspector.h>`.
+  - On SpiderMonkey, backed by a compatible JSON-RPC CDP dispatcher over SpiderMonkey's `JS_ParseJSON` / `JS::Evaluate` / `JS_GC`.
