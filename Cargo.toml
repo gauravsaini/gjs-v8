@@ -4,6 +4,7 @@ members = [
     "rust/crates/gjs-engine-abi",
     "rust/crates/gjs-gi",
     "rust/crates/gjs-cairo",
+    "rust/crates/gjs-sysprof",
     "rust/crates/gjs-interop",
     "rust/crates/gjs-runtime",
     "rust/crates/gjs-embedder",

@@ -68,22 +68,24 @@ pub fn install_gjs_globals(
     })?;
     global.set_property("logError", &log_err_fn)?;
 
-    // console.{log,info,warn,error,debug}
-    let console = ctx.make_object()?;
-    let clog = ctx.make_function("log", |inv| {
-        println!("{}", format_print_args(&inv.args));
+    // console native stdout/stderr writers (full console object installed below in JS)
+    let console_out = ctx.make_function("__gjs_console_out", |inv| {
+        let line = format_print_args(&inv.args);
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
         inv.ctx.undefined()
     })?;
-    let cerr = ctx.make_function("error", |inv| {
-        eprintln!("{}", format_print_args(&inv.args));
+    let console_err = ctx.make_function("__gjs_console_err", |inv| {
+        let line = format_print_args(&inv.args);
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{line}");
+        let _ = err.flush();
         inv.ctx.undefined()
     })?;
-    console.set_property("log", &clog)?;
-    console.set_property("info", &clog)?;
-    console.set_property("debug", &clog)?;
-    console.set_property("warn", &cerr)?;
-    console.set_property("error", &cerr)?;
-    global.set_property("console", &console)?;
+    global.set_property("__gjs_console_out", &console_out)?;
+    global.set_property("__gjs_console_err", &console_err)?;
+    global.set_property("window", &global)?;
 
     // ARGV
     let argv_arr = ctx.make_array(argv.len())?;
@@ -514,13 +516,54 @@ pub fn build_gettext_module(ctx: &EngineContext) -> EngineResult<JsValue> {
         }
     })?;
     let noop = ctx.make_function("noop", |inv| inv.ctx.undefined())?;
+    let setlocale_fn = ctx.make_function("setlocale", |inv| {
+        if let Some(loc) = inv.args.get(1) {
+            if let Ok(s) = loc.as_string() {
+                if !s.is_empty() {
+                    return inv.ctx.make_string(&s);
+                }
+            }
+        }
+        let cur = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_else(|_| "C".into());
+        inv.ctx.make_string(&cur)
+    })?;
+    let locale_cat = ctx.make_object()?;
+    locale_cat.set_property("CTYPE", &ctx.make_i32(0)?)?;
+    locale_cat.set_property("NUMERIC", &ctx.make_i32(1)?)?;
+    locale_cat.set_property("TIME", &ctx.make_i32(2)?)?;
+    locale_cat.set_property("COLLATE", &ctx.make_i32(3)?)?;
+    locale_cat.set_property("MONETARY", &ctx.make_i32(4)?)?;
+    locale_cat.set_property("MESSAGES", &ctx.make_i32(5)?)?;
+    locale_cat.set_property("ALL", &ctx.make_i32(6)?)?;
+
     gt.set_property("gettext", &identity)?;
     gt.set_property("dgettext", &ctx.make_function("dgettext", |inv| {
         Ok(inv.args.get(1).cloned().unwrap_or(inv.ctx.make_string("")?))
     })?)?;
+    gt.set_property("dcgettext", &ctx.make_function("dcgettext", |inv| {
+        Ok(inv.args.get(1).cloned().unwrap_or(inv.ctx.make_string("")?))
+    })?)?;
     gt.set_property("ngettext", &ngettext)?;
+    gt.set_property("dngettext", &ctx.make_function("dngettext", |inv| {
+        let n = inv.args.get(3).and_then(|v| v.as_i32().ok()).unwrap_or(1);
+        if n == 1 {
+            Ok(inv.args.get(1).cloned().unwrap_or(inv.ctx.make_string("")?))
+        } else {
+            Ok(inv.args.get(2).cloned().unwrap_or(inv.ctx.make_string("")?))
+        }
+    })?)?;
+    gt.set_property("pgettext", &ctx.make_function("pgettext", |inv| {
+        Ok(inv.args.get(1).cloned().unwrap_or(inv.ctx.make_string("")?))
+    })?)?;
+    gt.set_property("dpgettext", &ctx.make_function("dpgettext", |inv| {
+        Ok(inv.args.get(2).cloned().unwrap_or(inv.ctx.make_string("")?))
+    })?)?;
     gt.set_property("bindtextdomain", &noop)?;
     gt.set_property("textdomain", &noop)?;
+    gt.set_property("setlocale", &setlocale_fn)?;
+    gt.set_property("LocaleCategory", &locale_cat)?;
     Ok(gt)
 }
 
@@ -562,6 +605,183 @@ fn install_legacy_imports(
     ctx.eval_script(
         r#"
         (function() {
+            // Ensure globalThis.window === globalThis
+            globalThis.window = globalThis;
+
+            // --- Console (GJS / WHATWG compatible) ---
+            const _consoleOut = globalThis.__gjs_console_out;
+            const _consoleErr = globalThis.__gjs_console_err;
+            delete globalThis.__gjs_console_out;
+            delete globalThis.__gjs_console_err;
+
+            const _timers = new Map();
+            const _counts = new Map();
+            let _groupIndent = 0;
+
+            function _nowMs() {
+                if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+                    return performance.now();
+                }
+                return Date.now();
+            }
+
+            function _formatObj(val, generic) {
+                if (val === null) return 'null';
+                if (val === undefined) return 'undefined';
+                const t = typeof val;
+                if (t === 'string') return val;
+                if (t === 'number' || t === 'boolean' || t === 'bigint' || t === 'symbol') {
+                    return String(val);
+                }
+                if (t === 'function') {
+                    return val.name ? `[Function: ${val.name}]` : '[Function]';
+                }
+                if (!generic && val instanceof Error) {
+                    return val.stack ? `${val.name}: ${val.message}\n${val.stack}` : `${val.name}: ${val.message}`;
+                }
+                if (val[Symbol.toStringTag] && val.__name__) {
+                    return `[${val[Symbol.toStringTag]} ${val.__name__}]`;
+                }
+                try {
+                    const keys = Object.keys(val);
+                    const ctorName = val.constructor && val.constructor.name && val.constructor.name !== 'Object'
+                        ? `${val.constructor.name} `
+                        : '';
+                    if (Array.isArray(val)) {
+                        return JSON.stringify(val);
+                    }
+                    if (keys.length === 0) {
+                        return `${ctorName}{}`;
+                    }
+                    return `${ctorName}${JSON.stringify(val)}`;
+                } catch (_e) {
+                    return String(val);
+                }
+            }
+
+            function _formatConsoleArgs(args) {
+                if (args.length === 0) return '';
+                const first = args[0];
+                if (typeof first === 'string' && args.length > 1 && /%[sdifoOc]/.test(first)) {
+                    let idx = 1;
+                    const formatted = first.replace(/%([sdifoOc%])/g, (match, spec) => {
+                        if (spec === '%') return '%';
+                        if (idx >= args.length) return match;
+                        const arg = args[idx++];
+                        switch (spec) {
+                        case 's': return String(arg);
+                        case 'd':
+                        case 'i': return String(parseInt(arg, 10));
+                        case 'f': return String(parseFloat(arg));
+                        case 'o': return _formatObj(arg, false);
+                        case 'O': return _formatObj(arg, true);
+                        case 'c': return '';
+                        default: return match;
+                        }
+                    });
+                    const rest = args.slice(idx).map(a => _formatObj(a, false));
+                    return rest.length ? `${formatted} ${rest.join(' ')}` : formatted;
+                }
+                return args.map(a => _formatObj(a, false)).join(' ');
+            }
+
+            function _indentPrefix() {
+                return _groupIndent > 0 ? '  '.repeat(_groupIndent) : '';
+            }
+
+            const consoleObj = {
+                [Symbol.toStringTag]: 'console',
+                log(...args) {
+                    _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
+                },
+                info(...args) {
+                    _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
+                },
+                debug(...args) {
+                    _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
+                },
+                warn(...args) {
+                    _consoleErr(_indentPrefix() + _formatConsoleArgs(args));
+                },
+                error(...args) {
+                    _consoleErr(_indentPrefix() + _formatConsoleArgs(args));
+                },
+                assert(condition, ...args) {
+                    if (condition) return;
+                    if (args.length === 0) {
+                        _consoleErr(_indentPrefix() + 'Assertion failed');
+                    } else {
+                        _consoleErr(_indentPrefix() + _formatConsoleArgs(args));
+                    }
+                },
+                time(label = 'default') {
+                    const key = String(label);
+                    if (_timers.has(key)) {
+                        _consoleErr(_indentPrefix() + `Timer '${key}' already exists`);
+                        return;
+                    }
+                    _timers.set(key, _nowMs());
+                },
+                timeLog(label = 'default', ...args) {
+                    const key = String(label);
+                    if (!_timers.has(key)) {
+                        _consoleErr(_indentPrefix() + `No time log found for label: '${key}'.`);
+                        return;
+                    }
+                    const elapsed = (_nowMs() - _timers.get(key)).toFixed(3);
+                    const suffix = args.length ? ' ' + _formatConsoleArgs(args) : '';
+                    _consoleOut(_indentPrefix() + `${key}: ${elapsed}ms${suffix}`);
+                },
+                timeEnd(label = 'default') {
+                    const key = String(label);
+                    if (!_timers.has(key)) {
+                        _consoleErr(_indentPrefix() + `No time log found for label: '${key}'.`);
+                        return;
+                    }
+                    const elapsed = (_nowMs() - _timers.get(key)).toFixed(3);
+                    _timers.delete(key);
+                    _consoleOut(_indentPrefix() + `${key}: ${elapsed}ms`);
+                },
+                count(label = 'default') {
+                    const key = String(label);
+                    const next = (_counts.get(key) || 0) + 1;
+                    _counts.set(key, next);
+                    _consoleOut(_indentPrefix() + `${key}: ${next}`);
+                },
+                countReset(label = 'default') {
+                    const key = String(label);
+                    _counts.delete(key);
+                },
+                dir(item) {
+                    _consoleOut(_indentPrefix() + _formatObj(item, true));
+                },
+                trace(...args) {
+                    const msg = args.length ? _formatConsoleArgs(args) : 'Trace';
+                    const stack = (new Error()).stack || '';
+                    _consoleOut(_indentPrefix() + `${msg}\n${stack}`);
+                },
+                group(...args) {
+                    if (args.length) {
+                        _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
+                    }
+                    _groupIndent++;
+                },
+                groupCollapsed(...args) {
+                    this.group(...args);
+                },
+                groupEnd() {
+                    if (_groupIndent > 0) _groupIndent--;
+                },
+                clear() {
+                    _groupIndent = 0;
+                },
+                table(tabularData) {
+                    _consoleOut(_indentPrefix() + _formatObj(tabularData, false));
+                },
+            };
+            globalThis.console = consoleObj;
+
+            // --- imports.gi Proxy ---
             const versions = Object.create(null);
             const cache = Object.create(null);
             imports.gi = new Proxy({ versions }, {
@@ -576,13 +796,79 @@ fn install_legacy_imports(
                     return cache[prop];
                 }
             });
+
+            // --- imports.format (upstream GJS vprintf semantics) ---
+            let _numberFormatter = null;
+            function vprintf(string, args) {
+                let i = 0;
+                let usePos = false;
+                return String(string).replace(
+                    /%(?:([1-9][0-9]*)\$)?(I+)?([0-9]+)?(?:\.([0-9]+))?(.)/g,
+                    function (str, posGroup, flagsGroup, widthGroup, precisionGroup, genericGroup) {
+                        if (precisionGroup !== '' && precisionGroup !== undefined && genericGroup !== 'f') {
+                            throw new Error("Precision can only be specified for 'f'");
+                        }
+                        const hasAlternativeIntFlag = flagsGroup && flagsGroup.indexOf('I') !== -1;
+                        if (hasAlternativeIntFlag && genericGroup !== 'd') {
+                            throw new Error("Alternative output digits can only be specified for 'd'");
+                        }
+                        const pos = parseInt(posGroup, 10) || 0;
+                        if (!usePos && i === 0) {
+                            usePos = pos > 0;
+                        }
+                        if ((usePos && pos === 0) || (!usePos && pos > 0)) {
+                            throw new Error('Numbered and unnumbered conversion specifications cannot be mixed');
+                        }
+                        const fillChar = widthGroup && widthGroup[0] === '0' ? '0' : ' ';
+                        const width = parseInt(widthGroup, 10) || 0;
+                        function fillWidth(s, c, w) {
+                            const fill = c.repeat(w);
+                            return fill.slice(s.length) + s;
+                        }
+                        function getArg() {
+                            return usePos ? args[pos - 1] : args[i++];
+                        }
+                        let s = '';
+                        switch (genericGroup) {
+                        case '%':
+                            return '%';
+                        case 's':
+                            s = String(getArg());
+                            break;
+                        case 'd': {
+                            const intV = parseInt(getArg(), 10);
+                            if (hasAlternativeIntFlag) {
+                                _numberFormatter = _numberFormatter || new Intl.NumberFormat();
+                                s = _numberFormatter.format(intV);
+                            } else {
+                                s = intV.toString();
+                            }
+                            break;
+                        }
+                        case 'x':
+                            s = parseInt(getArg(), 10).toString(16);
+                            break;
+                        case 'f':
+                            if (precisionGroup === '' || precisionGroup === undefined) {
+                                s = parseFloat(getArg()).toString();
+                            } else {
+                                s = parseFloat(getArg()).toFixed(parseInt(precisionGroup, 10));
+                            }
+                            break;
+                        default:
+                            throw new Error(`Unsupported conversion character %${genericGroup}`);
+                        }
+                        return fillWidth(s, fillChar, width);
+                    }
+                );
+            }
             imports.format = {
-                vprintf(fmt, args) {
-                    let i = 0;
-                    return fmt.replace(/%[sdif%]/g, m => (m === '%%' ? '%' : String(args[i++])));
-                },
-                format(...args) { return imports.format.vprintf(this, args); }
+                vprintf,
+                format(...args) { return vprintf(this, args); },
+                printf(fmt, ...args) { print(vprintf(fmt, args)); },
             };
+
+            // --- imports.byteArray ---
             imports.byteArray = {
                 fromString(str, encoding = 'utf-8') {
                     const s = String(str);
@@ -604,6 +890,420 @@ fn install_legacy_imports(
                 fromArray(arr) {
                     return Uint8Array.from(arr);
                 }
+            };
+
+            // --- imports.lang (bind, Class, Interface, property helpers) ---
+            function _getPropertyDescriptor(obj, property) {
+                if (!obj) return undefined;
+                if (Object.prototype.hasOwnProperty.call(obj, property)) {
+                    return Object.getOwnPropertyDescriptor(obj, property);
+                }
+                return _getPropertyDescriptor(Object.getPrototypeOf(obj), property);
+            }
+
+            function _copyProperty(source, dest, property) {
+                const descriptor = _getPropertyDescriptor(source, property);
+                if (descriptor) {
+                    Object.defineProperty(dest, property, descriptor);
+                }
+            }
+
+            function LangInterface(params) {
+                const iface = function () {
+                    throw new TypeError(`Cannot instantiate interface ${params.Name || 'Anonymous'}`);
+                };
+                iface.name = params.Name || 'Interface';
+                iface.$gtype = null;
+                iface._interfaceMethods = Object.create(null);
+                for (const key of Object.keys(params)) {
+                    if (key === 'Name' || key === 'Requires' || key === 'Signals' || key === 'Properties') {
+                        continue;
+                    }
+                    iface._interfaceMethods[key] = Object.getOwnPropertyDescriptor(params, key);
+                }
+                return iface;
+            }
+
+            function LangClass(params) {
+                if (!params || !params.Name) {
+                    throw new TypeError("Classes require an explicit 'Name' parameter.");
+                }
+                const parentClass = params.Extends || null;
+                const ctor = function (...args) {
+                    if (typeof this._init === 'function') {
+                        this._init(...args);
+                    }
+                };
+                if (parentClass) {
+                    ctor.prototype = Object.create(parentClass.prototype);
+                    ctor.prototype.constructor = ctor;
+                }
+                ctor.$super = parentClass;
+                ctor.prototype.__name__ = params.Name;
+
+                // Mix in Implemented interfaces
+                if (Array.isArray(params.Implements)) {
+                    for (const iface of params.Implements) {
+                        const methods = iface && iface._interfaceMethods;
+                        if (methods) {
+                            for (const key of Object.keys(methods)) {
+                                Object.defineProperty(ctor.prototype, key, methods[key]);
+                            }
+                        }
+                    }
+                }
+
+                // Define class methods and properties with `this.parent(...)` support
+                for (const key of Object.keys(params)) {
+                    if (key === 'Name' || key === 'Extends' || key === 'Implements' || key === 'Abstract') {
+                        continue;
+                    }
+                    const desc = Object.getOwnPropertyDescriptor(params, key);
+                    if (desc && typeof desc.value === 'function' && parentClass) {
+                        const fn = desc.value;
+                        const wrapped = function (...args) {
+                            const prevParent = this.parent;
+                            const superMethod = parentClass.prototype[key];
+                            this.parent = typeof superMethod === 'function'
+                                ? (...pargs) => superMethod.apply(this, pargs)
+                                : undefined;
+                            try {
+                                return fn.apply(this, args);
+                            } finally {
+                                this.parent = prevParent;
+                            }
+                        };
+                        Object.defineProperty(ctor.prototype, key, {
+                            value: wrapped,
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    } else if (desc) {
+                        Object.defineProperty(ctor.prototype, key, desc);
+                    }
+                }
+
+                return ctor;
+            }
+
+            imports.lang = {
+                Class: LangClass,
+                Interface: LangInterface,
+                countProperties(obj) {
+                    let count = 0;
+                    for (const _p in obj) count += 1;
+                    return count;
+                },
+                copyProperties(source, dest) {
+                    for (const prop in source) _copyProperty(source, dest, prop);
+                },
+                copyPublicProperties(source, dest) {
+                    for (const prop in source) {
+                        if (typeof prop === 'string' && prop.startsWith('_')) continue;
+                        _copyProperty(source, dest, prop);
+                    }
+                },
+                bind(obj, callback, ...bindArguments) {
+                    if (typeof obj !== 'object') {
+                        throw new Error(`first argument to Lang.bind() must be an object, not ${typeof obj}`);
+                    }
+                    if (typeof callback !== 'function') {
+                        throw new Error(`second argument to Lang.bind() must be a function, not ${typeof callback}`);
+                    }
+                    if (arguments.length === 2) {
+                        return callback.bind(obj);
+                    }
+                    const me = obj;
+                    return function (...args) {
+                        return callback.apply(me, args.concat(bindArguments));
+                    };
+                },
+            };
+
+            // --- imports.signals / imports._signals (exact upstream GJS semantics) ---
+            function _connectFull(name, callback, after) {
+                if (typeof callback !== 'function') {
+                    throw new Error('When connecting signal must give a callback that is a function');
+                }
+                if (this._signalConnections === undefined) {
+                    this._signalConnections = Object.create(null);
+                    this._signalConnectionsByName = Object.create(null);
+                    this._nextConnectionId = 1;
+                }
+                const id = this._nextConnectionId;
+                this._nextConnectionId += 1;
+
+                this._signalConnections[id] = { name, callback, after };
+
+                const connectionsByName = this._signalConnectionsByName[name] ?? [];
+                if (!connectionsByName.length) {
+                    this._signalConnectionsByName[name] = connectionsByName;
+                }
+                connectionsByName.push(id);
+                return id;
+            }
+
+            function _connect(name, callback) {
+                return _connectFull.call(this, name, callback, false);
+            }
+
+            function _connectAfter(name, callback) {
+                return _connectFull.call(this, name, callback, true);
+            }
+
+            function _disconnect(id) {
+                const connection = this._signalConnections?.[id];
+                if (!connection) {
+                    throw new Error(`No signal connection ${id} found`);
+                }
+                if (connection.disconnected) {
+                    throw new Error(`Signal handler id ${id} already disconnected`);
+                }
+                connection.disconnected = true;
+                delete this._signalConnections[id];
+
+                const ids = this._signalConnectionsByName[connection.name];
+                if (!ids) return;
+                const idx = ids.indexOf(id);
+                if (idx !== -1) ids.splice(idx, 1);
+                if (ids.length === 0) {
+                    delete this._signalConnectionsByName[connection.name];
+                }
+            }
+
+            function _signalHandlerIsConnected(id) {
+                const connection = this._signalConnections?.[id];
+                return !!connection && !connection.disconnected;
+            }
+
+            function _disconnectAll() {
+                Object.values(this._signalConnections ?? {}).forEach(c => (c.disconnected = true));
+                delete this._signalConnections;
+                delete this._signalConnectionsByName;
+            }
+
+            function _callSignalHandlers(handlers, argArray) {
+                for (const handler of handlers) {
+                    if (handler.disconnected) continue;
+                    try {
+                        const ret = handler.callback.apply(null, argArray);
+                        if (ret === true) return true;
+                    } catch (e) {
+                        logError(e, `Exception in callback for signal: ${handler.name}`);
+                    }
+                }
+                return false;
+            }
+
+            function _emit(name, ...args) {
+                const connections = this._signalConnectionsByName?.[name];
+                if (!connections) return;
+                const handlers = connections.map(id => this._signalConnections[id]);
+                const argArray = [this, ...args];
+                const afterHandlers = [];
+                const beforeHandlers = handlers.filter(c => {
+                    if (!c.after) return true;
+                    afterHandlers.push(c);
+                    return false;
+                });
+                if (!_callSignalHandlers(beforeHandlers, argArray)) {
+                    _callSignalHandlers(afterHandlers, argArray);
+                }
+            }
+
+            function _addSignalMethod(proto, functionName, func) {
+                if (proto[functionName] && proto[functionName] !== func) {
+                    log(`WARNING: addSignalMethods is replacing existing ${proto} ${functionName} method`);
+                }
+                proto[functionName] = func;
+            }
+
+            function addSignalMethods(proto) {
+                _addSignalMethod(proto, 'connect', _connect);
+                _addSignalMethod(proto, 'connectAfter', _connectAfter);
+                _addSignalMethod(proto, 'disconnect', _disconnect);
+                _addSignalMethod(proto, 'emit', _emit);
+                _addSignalMethod(proto, 'signalHandlerIsConnected', _signalHandlerIsConnected);
+                _addSignalMethod(proto, 'disconnectAll', _disconnectAll);
+            }
+
+            const WithSignals = new LangInterface({
+                Name: 'WithSignals',
+                connect: _connect,
+                connectAfter: _connectAfter,
+                disconnect: _disconnect,
+                emit: _emit,
+                signalHandlerIsConnected: _signalHandlerIsConnected,
+                disconnectAll: _disconnectAll,
+            });
+
+            imports._signals = {
+                _connect,
+                _connectAfter,
+                _disconnect,
+                _emit,
+                _signalHandlerIsConnected,
+                _disconnectAll,
+                addSignalMethods,
+            };
+            imports.signals = {
+                _connect,
+                _connectAfter,
+                _disconnect,
+                _emit,
+                _signalHandlerIsConnected,
+                _disconnectAll,
+                addSignalMethods,
+                WithSignals,
+            };
+
+            // --- imports.mainloop (backed by GLib.MainLoop map) ---
+            const _mainLoops = Object.create(null);
+            const _runningLoops = new WeakSet();
+            imports.mainloop = {
+                _mainLoops,
+                run(name) {
+                    const GLib = imports.gi.GLib;
+                    const key = name === undefined ? '' : String(name);
+                    if (!_mainLoops[key]) {
+                        _mainLoops[key] = new GLib.MainLoop(null, false);
+                    }
+                    const loop = _mainLoops[key];
+                    _runningLoops.add(loop);
+                    try {
+                        loop.run();
+                    } finally {
+                        _runningLoops.delete(loop);
+                    }
+                },
+                quit(name) {
+                    const key = name === undefined ? '' : String(name);
+                    if (!_mainLoops[key]) {
+                        throw new Error('No main loop with this id');
+                    }
+                    const loop = _mainLoops[key];
+                    _mainLoops[key] = null;
+                    const running = typeof loop.is_running === 'function'
+                        ? loop.is_running()
+                        : _runningLoops.has(loop);
+                    if (!running) {
+                        throw new Error('Main loop was stopped already');
+                    }
+                    _runningLoops.delete(loop);
+                    loop.quit();
+                },
+                idle_add(handler, priority) {
+                    const GLib = imports.gi.GLib;
+                    const prio = priority !== undefined ? priority : GLib.PRIORITY_DEFAULT_IDLE;
+                    return GLib.idle_add(prio, handler);
+                },
+                timeout_add(timeout, handler, priority) {
+                    const GLib = imports.gi.GLib;
+                    const prio = priority !== undefined ? priority : GLib.PRIORITY_DEFAULT;
+                    return GLib.timeout_add(prio, timeout, handler);
+                },
+                timeout_add_seconds(timeout, handler, priority) {
+                    const GLib = imports.gi.GLib;
+                    const prio = priority !== undefined ? priority : GLib.PRIORITY_DEFAULT;
+                    if (typeof GLib.timeout_add_seconds === 'function') {
+                        return GLib.timeout_add_seconds(prio, timeout, handler);
+                    }
+                    return GLib.timeout_add(prio, timeout * 1000, handler);
+                },
+                source_remove(id) {
+                    const GLib = imports.gi.GLib;
+                    return GLib.source_remove(id);
+                },
+            };
+
+            // --- imports.package (minimal upstream GJS application helpers) ---
+            const pkgMod = {
+                name: '',
+                version: '',
+                prefix: '',
+                datadir: '',
+                libdir: '',
+                pkgdatadir: '',
+                pkglibdir: '',
+                moduledir: '',
+                localedir: '',
+                init(params = {}) {
+                    globalThis.pkg = pkgMod;
+                    pkgMod.name = params.name || imports.system.programInvocationName || 'gjs-v8';
+                    pkgMod.version = params.version || '0.0.0';
+                    pkgMod.prefix = params.prefix || '/usr/local';
+                    pkgMod.libdir = params.libdir || `${pkgMod.prefix}/lib`;
+                    pkgMod.datadir = `${pkgMod.prefix}/share`;
+                    pkgMod.pkgdatadir = `${pkgMod.datadir}/${pkgMod.name}`;
+                    pkgMod.pkglibdir = `${pkgMod.libdir}/${pkgMod.name}`;
+                    pkgMod.moduledir = pkgMod.pkgdatadir;
+                    pkgMod.localedir = `${pkgMod.datadir}/locale`;
+                },
+                initFormat() {
+                    String.prototype.format = imports.format.format;
+                },
+                initGettext() {
+                    const gt = imports.gettext;
+                    gt.bindtextdomain(pkgMod.name, pkgMod.localedir);
+                    gt.textdomain(pkgMod.name);
+                    globalThis._ = gt.gettext;
+                    globalThis.C_ = gt.pgettext;
+                    globalThis.N_ = s => s;
+                    globalThis.ngettext = gt.ngettext;
+                },
+                require(libs) {
+                    if (!libs || typeof libs !== 'object') return;
+                    for (const [lib, ver] of Object.entries(libs)) {
+                        if (ver) imports.gi.versions[lib] = ver;
+                        const _loaded = imports.gi[lib];
+                        if (!_loaded) {
+                            throw new Error(`Unsatisfied dependency: ${lib} ${ver}`);
+                        }
+                    }
+                },
+                checkSymbol(lib, ver, symbol) {
+                    try {
+                        if (ver) imports.gi.versions[lib] = ver;
+                        const ns = imports.gi[lib];
+                        if (!ns) return false;
+                        if (!symbol) return true;
+                        let cur = ns;
+                        for (const part of String(symbol).split('.')) {
+                            if (cur == null) return false;
+                            cur = cur[part];
+                            if (cur === undefined) return false;
+                        }
+                        return cur !== undefined;
+                    } catch (_e) {
+                        return false;
+                    }
+                },
+                requireSymbol(lib, ver, symbol) {
+                    if (!pkgMod.checkSymbol(lib, ver, symbol)) {
+                        throw new Error(`Unsatisfied dependency: ${lib} ${ver} (${symbol})`);
+                    }
+                },
+                run(moduleObj) {
+                    if (moduleObj && typeof moduleObj.main === 'function') {
+                        return moduleObj.main([imports.system.programInvocationName, ...ARGV]);
+                    }
+                    return 0;
+                },
+                start(params) {
+                    pkgMod.init(params);
+                    return 0;
+                },
+            };
+            imports.package = pkgMod;
+
+            // Expose gettext.domain(name) convenience helper matching upstream GJS
+            imports.gettext.domain = function (domainName) {
+                return {
+                    gettext: msg => imports.gettext.dgettext(domainName, msg),
+                    ngettext: (msg, plural, n) => imports.gettext.dngettext(domainName, msg, plural, n),
+                    pgettext: (ctx, msg) => imports.gettext.dpgettext(domainName, ctx, msg),
+                };
             };
         })();
         "#,

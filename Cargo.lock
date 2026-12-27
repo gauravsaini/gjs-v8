@@ -52,4 +52,9 @@ dependencies = [
  "gjs-engine-abi",
  "gjs-gi",
  "gjs-interop",
+ "gjs-sysprof",
 ]
+
+[[package]]
+name = "gjs-sysprof"
+version = "0.1.0"
