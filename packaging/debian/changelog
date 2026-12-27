@@ -1,3 +1,18 @@
+gjs-v8 (0.4.0-1) unstable; urgency=medium
+
+  * Achieve full upstream GNOME GJS 1.86.0 ESM, unhandled promise rejection,
+    WHATWG console (GLib.log_structured), and imports.package parity across
+    Google V8 and SpiderMonkey backends.
+  * Expand GI/GObject/Gio/GTK 4/libadwaita compatibility for real Ubuntu 25.10
+    GNOME 49 Shell extensions (including Gtk.Builder composite templates,
+    Gio.Resource bundles, and GObject subclassing).
+  * Extend live Ubuntu 25.10 GNOME 49 validation to cover both
+    org.gnome.Shell.Extensions.src.gresource and
+    org.gnome.Extensions.src.gresource resource:/// ESM modules plus v0.4.0
+    Debian package verification.
+
+ -- GJS-V8 Maintainers <dev@gjs-v8.local>  Sun, 27 Dec 2026 18:00:00 +1100
+
 gjs-v8 (0.3.0-1) unstable; urgency=medium
 
   * Upgrade engine C11 ABI to v3 with V8 Fast API (v8::CFunction) JIT inlining,

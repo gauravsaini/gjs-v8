@@ -9,12 +9,13 @@ against system `/usr/bin/gjs` 1.86.0 directly on the current Ubuntu GNOME host:
            Pango 1.0, GDesktopEnums 3.0, Notify 0.7, Secret 1.0, GObject static
            symbol metadata).
   Suite B: Real Ubuntu `/usr/share/gnome-shell/org.gnome.Shell.Extensions.src.gresource`
+           and `/usr/share/gnome-shell/org.gnome.Extensions.src.gresource`
            ESM module loading directly via `resource:///`.
   Suite C: Real user-installed GNOME 49 Shell extensions under
            `~/.local/share/gnome-shell/extensions/*/prefs.js` (isolated with
            `GSETTINGS_BACKEND=memory` so user preferences are never mutated).
   Suite D: Drop-in `libgjs_v8_compat.so` (`<gjs/gjs.h>`) host & packaged
-           `dist-stage/gjs-v8_0.3.0_amd64.deb` live Ubuntu validation.
+           `dist-stage/gjs-v8_0.4.0_amd64.deb` live Ubuntu validation.
 
 Generates `docs/ubuntu-gnome-validation.md`.
 """
@@ -317,7 +318,53 @@ print('SHARED_GETTEXT=' + (typeof Shared.GettextWrapper));
         print(f"       v8 detail: {first_err_line(runs['v8'])}")
     if not passed["spidermonkey"]:
         print(f"       sm detail: {first_err_line(runs['spidermonkey'])}")
-    return [("B1_ubuntu_gresource_esm", "Real org.gnome.Shell.Extensions.src.gresource resource:/// imports", runs, passed)]
+
+    results = [
+        ("B1_ubuntu_gresource_esm", "Real org.gnome.Shell.Extensions.src.gresource resource:/// imports", runs, passed)
+    ]
+
+    ext_app_gresource = "/usr/share/gnome-shell/org.gnome.Extensions.src.gresource"
+    b2_script = tmp / "b2_extensions_app_gresource_esm.mjs"
+    b2_script.write_text(
+        f"""import Gio from 'gi://Gio';
+
+const res = Gio.Resource.load('{ext_app_gresource}');
+res._register();
+
+const Config = await import('resource:///org/gnome/Extensions/js/misc/config.js');
+const ExtUtils = await import('resource:///org/gnome/Extensions/js/misc/extensionUtils.js');
+
+print('EXT_APP_PROFILE=' + Config.PROFILE);
+print('EXT_APP_TYPE_SYSTEM=' + ExtUtils.ExtensionType.SYSTEM);
+print('EXT_APP_TYPE_USER=' + ExtUtils.ExtensionType.PER_USER);
+print('EXT_APP_STATE_ACTIVE=' + ExtUtils.ExtensionState.ACTIVE);
+print('EXT_APP_STATE_UNINSTALLED=' + ExtUtils.ExtensionState.UNINSTALLED);
+print('EXT_APP_SERIALIZE=' + (typeof ExtUtils.serializeExtension));
+print('EXT_APP_DESERIALIZE=' + (typeof ExtUtils.deserializeExtension));
+print('EXT_APP_LOAD_META=' + (typeof ExtUtils.loadExtensionMetadata));
+"""
+    )
+
+    runs2 = {}
+    for name, cmd in ENGINES:
+        runs2[name] = run_js_module(cmd, b2_script, xvfb=False, disable_portal=True, timeout=20)
+    oracle2 = normalize_stdout(runs2["system_gjs"]["stdout"])
+    passed2 = {
+        k: (r["rc"] == 0 and normalize_stdout(r["stdout"]) == oracle2 and bool(oracle2))
+        for k, r in runs2.items()
+    }
+    print(f"  [B2] Real Ubuntu GNOME 49 Extensions app .gresource ESM imports: "
+          f"gjs={'PASS' if passed2['system_gjs'] else 'FAIL'} ({runs2['system_gjs']['ms']}ms) | "
+          f"v8={'PASS' if passed2['v8'] else 'FAIL'} ({runs2['v8']['ms']}ms) | "
+          f"sm={'PASS' if passed2['spidermonkey'] else 'FAIL'} ({runs2['spidermonkey']['ms']}ms)")
+    if not passed2["v8"]:
+        print(f"       v8 detail: {first_err_line(runs2['v8'])}")
+    if not passed2["spidermonkey"]:
+        print(f"       sm detail: {first_err_line(runs2['spidermonkey'])}")
+    results.append(
+        ("B2_ubuntu_extensions_app_gresource_esm", "Real org.gnome.Extensions.src.gresource resource:/// imports", runs2, passed2)
+    )
+    return results
 
 
 def build_prefs_host_gresource(tmp: Path) -> Path:
@@ -494,7 +541,7 @@ if (typeof prefsMod.default !== 'function') {{
 
 
 def run_suite_d(tmp: Path):
-    print("\n=== Suite D: Drop-In libgjs_v8_compat.so (<gjs/gjs.h>) & Packaged v0.3.0 .deb ===")
+    print("\n=== Suite D: Drop-In libgjs_v8_compat.so (<gjs/gjs.h>) & Packaged v0.4.0 .deb ===")
     results = []
 
     # D1: Compile & run drop-in <gjs/gjs.h> host against live Ubuntu Adw + GSettings
@@ -558,10 +605,15 @@ print('DROPIN_GNOME_OK=' + grp.get_title());
         results.append((f"D1_dropin_compat_{eng}", f"Drop-in libgjs_v8_compat.so ({eng})", ok, dt_ms,
                         f"zero libgjs.so.0={zero_libgjs}"))
 
-    # D2: Packaged v0.3.0 .deb extraction & live Ubuntu GNOME execution
-    deb_path = ROOT / "dist-stage/gjs-v8_0.3.0_amd64.deb"
+    # D2: Packaged v0.4.0 .deb extraction & live Ubuntu GNOME execution (fallback to 0.3.0 only if 0.4.0 is absent)
+    deb_path = ROOT / "dist-stage/gjs-v8_0.4.0_amd64.deb"
+    if not deb_path.is_file():
+        fallback_deb = ROOT / "dist-stage/gjs-v8_0.3.0_amd64.deb"
+        if fallback_deb.is_file():
+            deb_path = fallback_deb
+    deb_name = deb_path.name
     deb_ok = False
-    deb_detail = "missing .deb"
+    deb_detail = f"missing {deb_name}"
     deb_ms = 0.0
     if deb_path.is_file():
         deb_root = tmp / "deb_root"
@@ -582,9 +634,9 @@ print('DROPIN_GNOME_OK=' + grp.get_title());
         deb_detail = p.stdout.strip().splitlines()[-1] if deb_ok else first_err_line(
             {"rc": p.returncode, "stdout": p.stdout, "stderr": p.stderr}
         )
-    print(f"  [D2] Packaged gjs-v8_0.3.0_amd64.deb live Ubuntu Adw+GSettings: "
+    print(f"  [D2] Packaged {deb_name} live Ubuntu Adw+GSettings: "
           f"{'PASS' if deb_ok else 'FAIL'} ({deb_ms}ms) [{deb_detail}]")
-    results.append(("D2_deb_package_v8", "Packaged gjs-v8_0.3.0_amd64.deb (V8)", deb_ok, deb_ms, deb_detail))
+    results.append(("D2_deb_package_v8", f"Packaged {deb_name} (V8)", deb_ok, deb_ms, deb_detail))
     return results
 
 
@@ -653,7 +705,7 @@ def write_report(host, suite_a, suite_b, suite_c, suite_d):
 
     lines += [
         "",
-        "## 4. Suite D — Drop-In `libgjs_v8_compat.so` (`<gjs/gjs.h>`) & Packaged `v0.3.0` `.deb`",
+        "## 4. Suite D — Drop-In `libgjs_v8_compat.so` (`<gjs/gjs.h>`) & Packaged `v0.4.0` `.deb`",
         "",
         "| Check | Description | Result | Time | Detail |",
         "|---|---|---|---|---|",

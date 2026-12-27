@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.3.0"
+VERSION="0.4.0"
 DEB_REV="1"
 ARCH="$(dpkg --print-architecture)"
 STAGE="${ROOT}/dist-stage"

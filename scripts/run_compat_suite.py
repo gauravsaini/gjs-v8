@@ -322,7 +322,7 @@ def main():
 
     # Generate Markdown report
     lines = [
-        "# Cross-Engine GJS Compatibility Report (v0.3.0)",
+        "# Cross-Engine GJS Compatibility Report (v0.4.0)",
         "",
         f"Executed **{len(TESTS)}** unmodified GJS scripts & ES modules identically across:",
         "- **Oracle**: System `/usr/bin/gjs` 1.86.0 (`JavaScript-C140.3.0`)",
