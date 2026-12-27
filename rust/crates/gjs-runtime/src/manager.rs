@@ -166,6 +166,12 @@ impl GjsRuntimeManager {
                 &opts.search_paths,
             )?;
 
+            // Wire ABI v4 unhandled promise rejection hook to emit upstream GJS warning via GLib.
+            let _ = context.set_unhandled_rejection_handler(|reason, stack| {
+                let msg = format_unhandled_rejection_warning(reason, stack);
+                gjs_gi::emit_gjs_warning(&msg);
+            });
+
             let gi_res = gi.clone();
             let sp_res = opts.search_paths.clone();
             let prog_res = opts.program_name.clone();
@@ -500,6 +506,26 @@ impl GjsRuntimeManager {
             self.gi.loaded_namespaces().join(", "),
             self.search_paths.len(),
         )
+    }
+}
+
+/// Pure function: format an unhandled promise rejection warning matching upstream GJS 1.86.0.
+pub fn format_unhandled_rejection_warning(reason: &str, stack: &str) -> String {
+    let prefix = "Unhandled promise rejection. To suppress this warning, add an error handler \
+                  to your promise chain with .catch() or a try-catch block around your await \
+                  expression.";
+    let trimmed_stack = stack.trim();
+    let trimmed_reason = reason.trim();
+    if !trimmed_stack.is_empty() {
+        if !trimmed_reason.is_empty() && !trimmed_stack.contains(trimmed_reason) {
+            format!("{prefix} Stack trace of the failed promise:\n{trimmed_reason}\n{trimmed_stack}")
+        } else {
+            format!("{prefix} Stack trace of the failed promise:\n{trimmed_stack}")
+        }
+    } else if !trimmed_reason.is_empty() {
+        format!("{prefix}\n{trimmed_reason}")
+    } else {
+        format!("{prefix} Unfortunately there is no stack trace of the failed promise.")
     }
 }
 
@@ -987,6 +1013,19 @@ mod tests {
     #[test]
     fn console_and_package_parity_v8() {
         run_console_and_package_parity(SelectedEngine::V8);
+    }
+
+    #[test]
+    fn formats_unhandled_rejection_warning_purely() {
+        let with_stack = format_unhandled_rejection_warning("Error: boom", "@test.js:1:1");
+        assert!(with_stack.starts_with(
+            "Unhandled promise rejection. To suppress this warning, add an error handler"
+        ));
+        assert!(with_stack.contains("Error: boom"));
+        assert!(with_stack.contains("@test.js:1:1"));
+
+        let no_stack = format_unhandled_rejection_warning("", "");
+        assert!(no_stack.contains("Unfortunately there is no stack trace of the failed promise."));
     }
 
     #[test]
