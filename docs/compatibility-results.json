@@ -1,5 +1,13 @@
 {
-  "binary": "/mnt/sdc2/gjs-v8/target/release/gjs-v8",
+  "binary": "/mnt/sdc2/gjs-v8-wt/compat-packaging/target/release/gjs-v8",
+  "summary": {
+    "tests": 21,
+    "parity_passed": 63,
+    "parity_total": 63,
+    "cli_passed": 2,
+    "cli_total": 2,
+    "failures": 0
+  },
   "tests": [
     {
       "id": "01_core_js",
@@ -11,25 +19,25 @@
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 28.96
+          "ms": 29.15
         },
         "v8": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 27.86
+          "ms": 37.9
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 15.18
+          "ms": 17.18
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 29.83
+          "ms": 30.95
         }
       },
       "parity": {
@@ -48,25 +56,25 @@
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 30.8
+          "ms": 30.72
         },
         "v8": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 28.25
+          "ms": 39.26
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 15.56
+          "ms": 17.45
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 34.13
+          "ms": 32.72
         }
       },
       "parity": {
@@ -85,25 +93,25 @@
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 31.9
+          "ms": 32.44
         },
         "v8": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 28.23
+          "ms": 38.6
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 15.47
+          "ms": 17.48
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 33.16
+          "ms": 32.85
         }
       },
       "parity": {
@@ -122,25 +130,25 @@
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 36.66
+          "ms": 35.89
         },
         "v8": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 33.87
+          "ms": 43.74
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 21.57
+          "ms": 22.49
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 36.97
+          "ms": 37.29
         }
       },
       "parity": {
@@ -159,25 +167,25 @@
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 37.83
+          "ms": 38.4
         },
         "v8": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 29.26
+          "ms": 39.27
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 16.02
+          "ms": 18.12
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 39.6
+          "ms": 39.62
         }
       },
       "parity": {
@@ -196,25 +204,25 @@
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 38.17
+          "ms": 38.92
         },
         "v8": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 32.87
+          "ms": 43.11
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 19.3
+          "ms": 22.77
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 39.08
+          "ms": 42.01
         }
       },
       "parity": {
@@ -233,25 +241,25 @@
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 38.2
+          "ms": 40.1
         },
         "v8": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 28.27
+          "ms": 40.55
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 15.35
+          "ms": 19.53
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 40.37
+          "ms": 40.69
         }
       },
       "parity": {
@@ -270,25 +278,25 @@
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 36.02
+          "ms": 35.04
         },
         "v8": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 28.73
+          "ms": 41.85
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 16.55
+          "ms": 18.43
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 35.6
+          "ms": 38.39
         }
       },
       "parity": {
@@ -307,25 +315,25 @@
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 44.67
+          "ms": 42.63
         },
         "v8": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 39.47
+          "ms": 49.52
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 27.8
+          "ms": 27.93
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 48.2
+          "ms": 45.41
         }
       },
       "parity": {
@@ -344,25 +352,25 @@
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 55.4
+          "ms": 52.8
         },
         "v8": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 48.74
+          "ms": 62.11
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 33.83
+          "ms": 33.52
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 51.57
+          "ms": 61.47
         }
       },
       "parity": {
@@ -381,25 +389,25 @@
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 46.4
+          "ms": 54.27
         },
         "v8": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 49.54
+          "ms": 51.47
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 26.08
+          "ms": 27.02
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 41.59
+          "ms": 53.84
         }
       },
       "parity": {
@@ -418,25 +426,25 @@
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 33.05
+          "ms": 39.52
         },
         "v8": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 27.54
+          "ms": 44.76
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 14.77
+          "ms": 20.65
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 29.9
+          "ms": 37.8
         }
       },
       "parity": {
@@ -455,25 +463,284 @@
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 68.13
+          "ms": 69.84
         },
         "v8": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 55.08
+          "ms": 71.78
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 42.86
+          "ms": 44.84
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 67.46
+          "ms": 67.15
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "13_gvariant_stateful_actions",
+      "file": "tests/compat/13_gvariant_stateful_actions.mjs",
+      "module": true,
+      "description": "GLib.Variant construction, deepUnpack/recursiveUnpack & stateful Gio.SimpleAction",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
+          "stderr": "",
+          "ms": 39.97
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
+          "stderr": "",
+          "ms": 41.92
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
+          "stderr": "",
+          "ms": 19.46
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
+          "stderr": "",
+          "ms": 41.96
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "14_gio_async_promisify",
+      "file": "tests/compat/14_gio_async_promisify.mjs",
+      "module": true,
+      "description": "Gio._promisify async/await file read on GLib.MainLoop + TextDecoder",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
+          "stderr": "",
+          "ms": 40.89
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
+          "stderr": "",
+          "ms": 47.99
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
+          "stderr": "",
+          "ms": 23.61
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
+          "stderr": "",
+          "ms": 42.63
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "15_gobject_advanced_subclassing",
+      "file": "tests/compat/15_gobject_advanced_subclassing.mjs",
+      "module": true,
+      "description": "GObject instanceof hierarchy, ParamSpec CONSTRUCT & signal_handler_is_connected",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
+          "stderr": "",
+          "ms": 41.02
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
+          "stderr": "",
+          "ms": 41.1
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
+          "stderr": "",
+          "ms": 18.99
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
+          "stderr": "",
+          "ms": 43.77
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "16_cairo_drawing",
+      "file": "tests/compat/16_cairo_drawing.mjs",
+      "module": true,
+      "description": "Cairo ImageSurface & Context 2D drawing and PNG output",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
+          "stderr": "",
+          "ms": 41.85
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
+          "stderr": "",
+          "ms": 45.58
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
+          "stderr": "",
+          "ms": 22.66
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
+          "stderr": "",
+          "ms": 45.27
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "17_text_encoding_bytearray",
+      "file": "tests/compat/17_text_encoding_bytearray.mjs",
+      "module": true,
+      "description": "TextEncoder/TextDecoder UTF-8 ASCII + multi-byte emoji round-trip",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
+          "stderr": "",
+          "ms": 31.32
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
+          "stderr": "",
+          "ms": 40.26
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
+          "stderr": "",
+          "ms": 17.58
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
+          "stderr": "",
+          "ms": 31.77
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "18_gio_application_and_gtk4_gi",
+      "file": "tests/compat/18_gio_application_and_gtk4_gi.mjs",
+      "module": true,
+      "description": "Gio.Application lifecycle & headless Gtk 4.0 GI namespace inspection",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
+          "stderr": "",
+          "ms": 50.78
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
+          "stderr": "",
+          "ms": 54.35
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
+          "stderr": "",
+          "ms": 33.05
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
+          "stderr": "",
+          "ms": 52.67
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "19_gnome_shell_multi_extension_stress",
+      "file": "tests/compat/19_gnome_shell_multi_extension_stress.mjs",
+      "module": true,
+      "description": "3 concurrent GNOME Shell 45+ ESM extensions x 3 enable/disable cycles + GC",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
+          "stderr": "",
+          "ms": 60.73
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
+          "stderr": "",
+          "ms": 73.63
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
+          "stderr": "",
+          "ms": 43.26
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
+          "stderr": "",
+          "ms": 61.04
         }
       },
       "parity": {
@@ -492,25 +759,25 @@
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 60.31
+          "ms": 59.87
         },
         "v8": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 49.23
+          "ms": 62.35
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 37.71
+          "ms": 39.95
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 60.51
+          "ms": 72.96
         }
       },
       "parity": {
@@ -518,6 +785,22 @@
         "spidermonkey": true,
         "gjs_legacy": true
       }
+    }
+  ],
+  "cli_smoke": [
+    {
+      "id": "cli_v8_profile",
+      "description": "CLI --profile=<file> emits valid non-empty V8 CPU profile JSON with nodes",
+      "pass": true,
+      "ms": 68.02,
+      "detail": "valid JSON with 8 nodes (2257 bytes)"
+    },
+    {
+      "id": "cli_v8_repl",
+      "description": "CLI stdin REPL evaluates '21 * 2' -> '42' and exits cleanly on '.quit'",
+      "pass": true,
+      "ms": 41.64,
+      "detail": "evaluated '21 * 2' -> 42 and exited cleanly on .quit"
     }
   ]
 }

@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path("/mnt/sdc2/gjs-v8")
+ROOT = Path(__file__).resolve().parent.parent
 GJS_V8 = ROOT / "target/release/gjs-v8"
 GJS_BENCH = ROOT / "target/release/gjs-bench"
 
@@ -240,9 +240,9 @@ def main():
         "",
         "## 4. Key Engineering Findings",
         "",
-        "1. **Lazy GI Namespace Resolution & Function Info Caching**: Resolving GI namespace members on demand via JS Proxy + caching `GIFunctionInfo*` in `gi_bridge.c` keeps GI import startup competitive with native GJS while eliminating thousands of eager function/property allocations.",
-        "2. **JS Compute & JSON**: V8 TurboFan/Ignition executes compute-heavy loops and JSON workloads competitively with SpiderMonkey.",
-        "3. **Stability**: Both V8 and SpiderMonkey pass 50 consecutive full lifecycle cycles (isolate create -> GI load -> 20x GObject property/signal cycles -> MainLoop -> full GC -> teardown) with zero crashes and stable RSS.",
+        "1. **M3 O(1) Adapter Handle Slabs & Pre-Compiled GI Dispatch**: Replacing `std::unordered_map` handle tables in the V8 and SpiderMonkey adapters with O(1) indexed flat slabs, pre-compiling `GiCompiledFunc` descriptors with `GIFunctionInvoker` fast paths, caching `GParamSpec*` per property closure, and caching `GSignalQuery` cut GI/GObject/signal hot-path latency by **~2.6x–4.2x** compared to M1 (`gi_fn_10k` ~28ms -> ~7ms, `gobject_prop_10k` ~62ms -> ~24ms, `gobject_signal_5k` ~66ms -> ~25ms).",
+        "2. **Lazy GI Namespace Resolution**: Resolving GI namespace members on demand via JS Proxy keeps ESM GI import startup faster than native system GJS on both V8 and SpiderMonkey while eliminating eager allocation of unused bindings.",
+        "3. **JS Compute & Stability**: V8 TurboFan/Ignition leads on pure JS integer compute, and both V8 and SpiderMonkey pass 50 consecutive full lifecycle cycles (isolate create -> GI load -> 20x GObject property/signal cycles -> MainLoop -> full GC -> teardown) with zero crashes and flat RSS.",
         "",
     ])
 

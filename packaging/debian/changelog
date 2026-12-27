@@ -1,3 +1,19 @@
+gjs-v8 (0.2.0-1) unstable; urgency=medium
+
+  * Upgrade engine C11 ABI to v2 (Uint8Array, instanceof, CPU profiler,
+    debugger inspection, and O(1) flat handle slabs in V8 and SpiderMonkey).
+  * Optimize GI/GObject/signal hot paths with pre-compiled callable descriptors
+    and cached GParamSpec/GSignalQuery dispatch.
+  * Add full GLib.Variant support, GIO async / Gio._promisify, GLib.Bytes,
+    GObject prototype hierarchy inheritance, native Cairo 2D drawing module,
+    and TextEncoder/TextDecoder/imports.byteArray.
+  * Add CLI --profile, -d/--debugger, interactive REPL, and C11 embedder
+    shared library (libgjs_v8_embed.so + gjs_v8_embed.h).
+  * Expand cross-engine compatibility suite to 21 tests (63 parity checks +
+    CLI smoke checks) and add reproducible .deb packaging via dpkg-deb.
+
+ -- GJS-V8 Maintainers <dev@gjs-v8.local>  Sun, 27 Dec 2026 14:00:00 +1100
+
 gjs-v8 (0.1.0-1) unstable; urgency=medium
 
   * Initial prototype release with Rust runtime manager, C11 engine ABI,
