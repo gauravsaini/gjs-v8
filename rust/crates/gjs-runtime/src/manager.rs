@@ -342,6 +342,13 @@ impl GjsRuntimeManager {
         Ok(out)
     }
 
+    /// Dispatch a Chrome DevTools Protocol (CDP) JSON-RPC message via ABI v3 `inspector_cdp_dispatch`.
+    pub fn inspector_cdp_dispatch(&self, request_json: &str) -> EngineResult<String> {
+        let out = self.context.inspector_cdp_dispatch(request_json)?;
+        let _ = self.context.drain_microtasks();
+        Ok(out)
+    }
+
     /// Return current JS stack trace JSON via ABI v2 `debugger_get_stack`
     /// (falls back to JS `new Error().stack` only if unsupported by the backend).
     pub fn get_stack_trace(&self) -> String {
@@ -591,6 +598,26 @@ mod tests {
         assert!(!inspect_json.is_empty(), "expected non-empty debugger inspect JSON");
         let stack_json = mgr.get_stack_trace();
         assert!(!stack_json.is_empty(), "expected non-empty stack trace");
+
+        // Test ABI v3 real CDP inspector dispatch (v8_inspector / SpiderMonkey CDP)
+        assert!(mgr.info().has_cdp_inspector(), "expected CDP inspector capability");
+        let cdp_en = mgr
+            .inspector_cdp_dispatch(r#"{"id":1,"method":"Runtime.enable"}"#)
+            .expect("CDP Runtime.enable");
+        assert!(cdp_en.contains("\"id\":1"), "unexpected CDP Runtime.enable: {cdp_en}");
+        let cdp_dbg = mgr
+            .inspector_cdp_dispatch(r#"{"id":2,"method":"Debugger.enable"}"#)
+            .expect("CDP Debugger.enable");
+        assert!(cdp_dbg.contains("\"id\":2"), "unexpected CDP Debugger.enable: {cdp_dbg}");
+        let cdp_eval = mgr
+            .inspector_cdp_dispatch(
+                r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"21 * 2"}}"#,
+            )
+            .expect("CDP Runtime.evaluate");
+        assert!(
+            cdp_eval.contains("42"),
+            "expected 42 in CDP Runtime.evaluate response: {cdp_eval}"
+        );
 
         // Test M8 GJS legacy modules (`imports.signals`, `imports.mainloop`, `imports.lang`,
         // `imports.package`, `imports.format`), `globalThis.window`, and `console.*`
