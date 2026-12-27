@@ -3206,6 +3206,18 @@ impl GiContextState {
                     let _ = ctx.set_prototype(&obj, &p);
                 }
             }
+        } else if valid_gtype != 0 {
+            let mut ns_p: *mut c_char = std::ptr::null_mut();
+            let mut name_p: *mut c_char = std::ptr::null_mut();
+            if unsafe { gi_bridge_find_exact_gtype_info(valid_gtype, &mut ns_p, &mut name_p) } {
+                let ns = unsafe { take_c_err(ns_p) };
+                let name = unsafe { take_c_err(name_p) };
+                if !ns.is_empty() && !name.is_empty() {
+                    if let Some(p) = self.ensure_struct_proto(ctx, &ns, &name, valid_gtype) {
+                        let _ = ctx.set_prototype(&obj, &p);
+                    }
+                }
+            }
         }
         Ok(obj)
     }
@@ -3249,6 +3261,45 @@ impl GiContextState {
         let gi = self.clone();
 
         let ctor = ctx.make_function(struct_name, move |inv| {
+            // Check for copy construction (`new Struct(otherOfSameType)`):
+            if inv.args.len() == 1 {
+                if let Ok(hp) = inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_BOXED) {
+                    let holder = unsafe { &*(hp as *const BoxedHolder) };
+                    let expected_key = format!("{ns_s}.{name_s}");
+                    let same_gtype = gtype != 0 && holder.gtype == gtype;
+                    let same_proto = gi
+                        .inner
+                        .borrow()
+                        .struct_protos_by_name
+                        .get(&expected_key)
+                        .and_then(|&ph| inv.ctx.wrap_retained(ph).ok())
+                        .and_then(|p| {
+                            inv.ctx
+                                .eval_script("(function(o, p) { return Object.getPrototypeOf(o) === p; })", "<gjs-same-proto>")
+                                .ok()
+                                .and_then(|f| inv.ctx.call(&f, None, &[&inv.args[0], &p]).ok())
+                                .and_then(|b| b.as_bool().ok())
+                        })
+                        .unwrap_or(false);
+                    if (same_gtype || same_proto) && !holder.ptr.is_null() {
+                        let c_ns2 = CString::new(ns_s.as_str()).unwrap_or_default();
+                        let c_owner2 = CString::new(name_s.as_str()).unwrap_or_default();
+                        let mut copy_gt = 0u64;
+                        let copied = unsafe {
+                            gi_bridge_struct_copy(
+                                c_ns2.as_ptr(),
+                                c_owner2.as_ptr(),
+                                holder.ptr,
+                                &mut copy_gt,
+                            )
+                        };
+                        if !copied.is_null() {
+                            return gi.wrap_boxed(inv.ctx, copy_gt, Some(&expected_key), copied, true);
+                        }
+                    }
+                }
+            }
+
             // Check for GJS boxed-struct property-dict initialization:
             // `new Mtk.Rectangle({ x: 10, y: 20, width: 300, height: 400 })` or `new giCairo.RectangleInt()`.
             // Must run BEFORE positional `new(...)` when a single plain JS object is passed,
@@ -3264,10 +3315,48 @@ impl GiContextState {
             if is_plain_dict_arg || compiled_new == 0 {
                 let c_ns2 = CString::new(ns_s.as_str()).unwrap_or_default();
                 let c_owner2 = CString::new(name_s.as_str()).unwrap_or_default();
-                let mut alloc_gt = 0u64;
-                let raw_ptr = unsafe {
-                    gi_bridge_struct_alloc_zero(c_ns2.as_ptr(), c_owner2.as_ptr(), &mut alloc_gt)
-                };
+                let mut alloc_gt = gtype;
+                let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+                if is_plain_dict_arg
+                    && compiled_new != 0
+                    && unsafe { gi_bridge_compiled_js_length(compiled_new as *const GiCompiledFunc) } == 0
+                {
+                    let mut ctor_ret = GiBridgeVal::default();
+                    let mut ctor_out = 0usize;
+                    let mut ctor_err: *mut c_char = std::ptr::null_mut();
+                    let ctor_ok = unsafe {
+                        gi_bridge_invoke_compiled(
+                            compiled_new as *const GiCompiledFunc,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut ctor_out,
+                            &mut ctor_ret,
+                            &mut ctor_err,
+                        )
+                    };
+                    if !ctor_err.is_null() {
+                        unsafe { gi_bridge_free_str(ctor_err) };
+                    }
+                    if ctor_ok && ctor_ret.tag == GiBridgeValTag::Boxed && !ctor_ret.ptr_val.is_null() {
+                        raw_ptr = ctor_ret.ptr_val;
+                        if ctor_ret.gtype_val != 0 {
+                            alloc_gt = ctor_ret.gtype_val;
+                        }
+                        if !ctor_ret.str_val.is_null() {
+                            unsafe { gi_bridge_free_str(ctor_ret.str_val) };
+                        }
+                    } else {
+                        unsafe { gi_bridge_val_clear(&mut ctor_ret) };
+                    }
+                }
+                if raw_ptr.is_null() {
+                    raw_ptr = unsafe {
+                        gi_bridge_struct_alloc_zero(c_ns2.as_ptr(), c_owner2.as_ptr(), &mut alloc_gt)
+                    };
+                }
                 if !raw_ptr.is_null() {
                     let skey = format!("{ns_s}.{name_s}");
                     let wrapped = gi.wrap_boxed(inv.ctx, alloc_gt, Some(&skey), raw_ptr, true)?;
@@ -3276,7 +3365,74 @@ impl GiContextState {
                             let keys = inv.ctx.own_keys(init_bag)?;
                             for k in keys {
                                 let v = init_bag.get_property(&k)?;
-                                let _ = wrapped.set_property(&k, &v);
+                                let c_fk = CString::new(k.as_str()).unwrap_or_default();
+                                // Check for nested plain-object initialization of an embedded struct field
+                                let is_nested_plain = v.kind() == GjsValueKind::Object
+                                    && inv.ctx.get_native_ptr(&v, CLASS_TAG_BOXED).is_err()
+                                    && inv.ctx.get_native_ptr(&v, CLASS_TAG_GOBJECT).is_err()
+                                    && unsafe {
+                                        gi_bridge_struct_field_is_embedded_struct(
+                                            c_ns2.as_ptr(),
+                                            c_owner2.as_ptr(),
+                                            c_fk.as_ptr(),
+                                        )
+                                    };
+                                if is_nested_plain {
+                                    let mut nested_bv = GiBridgeVal::default();
+                                    let mut err: *mut c_char = std::ptr::null_mut();
+                                    let ok = unsafe {
+                                        gi_bridge_struct_get_field(
+                                            c_ns2.as_ptr(),
+                                            c_owner2.as_ptr(),
+                                            raw_ptr,
+                                            c_fk.as_ptr(),
+                                            &mut nested_bv,
+                                            &mut err,
+                                        )
+                                    };
+                                    if !ok {
+                                        let msg = unsafe { take_c_err(err) };
+                                        return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                                    }
+                                    let nested_skey = if !nested_bv.str_val.is_null() {
+                                        Some(unsafe { CStr::from_ptr(nested_bv.str_val).to_string_lossy().into_owned() })
+                                    } else {
+                                        None
+                                    };
+                                    let nested_js = gi.wrap_boxed(
+                                        inv.ctx,
+                                        nested_bv.gtype_val,
+                                        nested_skey.as_deref(),
+                                        nested_bv.ptr_val,
+                                        false,
+                                    )?;
+                                    unsafe { gi_bridge_val_clear(&mut nested_bv) };
+                                    for nk in inv.ctx.own_keys(&v)? {
+                                        let nv = v.get_property(&nk)?;
+                                        nested_js.set_property(&nk, &nv)?;
+                                    }
+                                } else {
+                                    let (bv, keep) = gi.js_to_bridge_val(&v)?;
+                                    let mut err: *mut c_char = std::ptr::null_mut();
+                                    let ok = unsafe {
+                                        gi_bridge_struct_set_field(
+                                            c_ns2.as_ptr(),
+                                            c_owner2.as_ptr(),
+                                            raw_ptr,
+                                            c_fk.as_ptr(),
+                                            &bv,
+                                            &mut err,
+                                        )
+                                    };
+                                    drop(keep);
+                                    if !ok {
+                                        let msg = unsafe { take_c_err(err) };
+                                        return Err(EngineError::Status(
+                                            GjsStatus::ErrException,
+                                            format!("No field {k} on {ns_s}.{name_s}: {msg}"),
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -3386,6 +3542,30 @@ impl GiContextState {
 
         self.install_struct_gi_methods(ctx, namespace, struct_name, &ctor, &proto, &[])?;
         self.install_struct_gi_fields(ctx, namespace, struct_name, &proto)?;
+
+        // Install GNOME GJS-style `toString()` with `native@0x...` address (unless struct defines its own)
+        if !proto.has_property("toString").unwrap_or(false)
+            || proto
+                .get_property("toString")
+                .map(|v| v.kind() != GjsValueKind::Function)
+                .unwrap_or(true)
+            || true
+        {
+            let ts_ns = namespace.to_string();
+            let ts_name = struct_name.to_string();
+            let to_str_fn = ctx.make_function("toString", move |inv| {
+                let ptr_hex = if let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) {
+                    let ptr = unsafe { (*(hp as *const BoxedHolder)).ptr };
+                    format!("0x{:x}", ptr as usize)
+                } else {
+                    "0x0".to_string()
+                };
+                inv.ctx.make_string(&format!(
+                    "[object boxed_instance GIName:{ts_ns}.{ts_name} native@{ptr_hex}]"
+                ))
+            })?;
+            let _ = proto.set_property("toString", &to_str_fn);
+        }
 
         // Special struct overrides
         if namespace == "Gio" && struct_name == "SettingsSchema" {
@@ -3561,6 +3741,7 @@ impl GiContextState {
             let ns_g = CString::new(namespace).unwrap_or_default();
             let sn_g = CString::new(struct_name).unwrap_or_default();
             let fn_g = CString::new(fname.as_str()).unwrap_or_default();
+            let cache_key_g = format!("__gjs_field_ref_{fname}");
             let gi_g = self.clone();
             let getter = if readable {
                 Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
@@ -3582,7 +3763,28 @@ impl GiContextState {
                         let msg = unsafe { take_c_err(err) };
                         return Err(EngineError::Status(GjsStatus::ErrException, msg));
                     }
-                    let rv = gi_g.bridge_val_to_js(inv.ctx, &out_val)?;
+                    // If JS assigned a pointer-to-boxed field directly and the native pointer still matches, return the same JS object (`toBe`)
+                    if out_val.tag == GiBridgeValTag::Boxed && !out_val.ptr_val.is_null() {
+                        if let Ok(cached) = inv.this_val.get_property(&cache_key_g) {
+                            if let Ok(chp) = inv.ctx.get_native_ptr(&cached, CLASS_TAG_BOXED) {
+                                let cptr = unsafe { (*(chp as *const BoxedHolder)).ptr };
+                                if cptr == out_val.ptr_val {
+                                    unsafe { gi_bridge_val_clear(&mut out_val) };
+                                    return Ok(cached);
+                                }
+                            }
+                        }
+                    }
+                    let rv = if out_val.tag == GiBridgeValTag::Boxed && !out_val.owned && !out_val.ptr_val.is_null() {
+                        let skey = if !out_val.str_val.is_null() {
+                            Some(unsafe { CStr::from_ptr(out_val.str_val).to_string_lossy().into_owned() })
+                        } else {
+                            None
+                        };
+                        gi_g.wrap_boxed(inv.ctx, out_val.gtype_val, skey.as_deref(), out_val.ptr_val, false)?
+                    } else {
+                        gi_g.bridge_val_to_js(inv.ctx, &out_val)?
+                    };
                     if out_val.owned || out_val.tag == GiBridgeValTag::Boxed {
                         unsafe { gi_bridge_val_clear(&mut out_val) };
                     }
@@ -3595,6 +3797,7 @@ impl GiContextState {
             let ns_s = CString::new(namespace).unwrap_or_default();
             let sn_s = CString::new(struct_name).unwrap_or_default();
             let fn_s = CString::new(fname.as_str()).unwrap_or_default();
+            let cache_key_s = format!("__gjs_field_ref_{fname}");
             let gi_s = self.clone();
             let setter = if writable {
                 Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
@@ -3603,6 +3806,53 @@ impl GiContextState {
                     let Some(v) = inv.args.first() else {
                         return inv.ctx.undefined();
                     };
+                    // Allow assigning a plain JS object hash to an embedded struct field
+                    let is_nested_plain = v.kind() == GjsValueKind::Object
+                        && inv.ctx.get_native_ptr(v, CLASS_TAG_BOXED).is_err()
+                        && inv.ctx.get_native_ptr(v, CLASS_TAG_GOBJECT).is_err()
+                        && unsafe {
+                            gi_bridge_struct_field_is_embedded_struct(
+                                ns_s.as_ptr(),
+                                sn_s.as_ptr(),
+                                fn_s.as_ptr(),
+                            )
+                        };
+                    if is_nested_plain {
+                        let mut nested_bv = GiBridgeVal::default();
+                        let mut err: *mut c_char = std::ptr::null_mut();
+                        let ok = unsafe {
+                            gi_bridge_struct_get_field(
+                                ns_s.as_ptr(),
+                                sn_s.as_ptr(),
+                                mem,
+                                fn_s.as_ptr(),
+                                &mut nested_bv,
+                                &mut err,
+                            )
+                        };
+                        if !ok {
+                            let msg = unsafe { take_c_err(err) };
+                            return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                        }
+                        let nested_skey = if !nested_bv.str_val.is_null() {
+                            Some(unsafe { CStr::from_ptr(nested_bv.str_val).to_string_lossy().into_owned() })
+                        } else {
+                            None
+                        };
+                        let nested_js = gi_s.wrap_boxed(
+                            inv.ctx,
+                            nested_bv.gtype_val,
+                            nested_skey.as_deref(),
+                            nested_bv.ptr_val,
+                            false,
+                        )?;
+                        unsafe { gi_bridge_val_clear(&mut nested_bv) };
+                        for nk in inv.ctx.own_keys(v)? {
+                            let nv = v.get_property(&nk)?;
+                            nested_js.set_property(&nk, &nv)?;
+                        }
+                        return inv.ctx.undefined();
+                    }
                     let (bv, keep) = gi_s.js_to_bridge_val(v)?;
                     let mut err: *mut c_char = std::ptr::null_mut();
                     let ok = unsafe {
@@ -3619,6 +3869,16 @@ impl GiContextState {
                     if !ok {
                         let msg = unsafe { take_c_err(err) };
                         return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                    }
+                    if inv.ctx.get_native_ptr(v, CLASS_TAG_BOXED).is_ok() {
+                        if let Ok(def_fn) = inv.ctx.eval_script(
+                            "(function(o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false }); })",
+                            "<gjs-field-ref>",
+                        ) {
+                            if let Ok(ks) = inv.ctx.make_string(&cache_key_s) {
+                                let _ = inv.ctx.call(&def_fn, None, &[&inv.this_val, &ks, v]);
+                            }
+                        }
                     }
                     inv.ctx.undefined()
                 })
@@ -5629,6 +5889,91 @@ impl GiContextState {
             let _ = proto.set_property(&prop_name, &wrapped_vf);
         }
 
+        // Install introspected GObject instance fields (lower priority than properties & methods)
+        if !is_interface {
+            let mut obj_fields: Vec<(String, bool, bool)> = Vec::new();
+            unsafe extern "C" fn visit_of(
+                name: *const c_char,
+                readable: bool,
+                writable: bool,
+                ud: *mut c_void,
+            ) {
+                let vec = &mut *(ud as *mut Vec<(String, bool, bool)>);
+                if !name.is_null() {
+                    vec.push((
+                        CStr::from_ptr(name).to_string_lossy().into_owned(),
+                        readable,
+                        writable,
+                    ));
+                }
+            }
+            unsafe {
+                gi_bridge_object_list_fields(
+                    c_ns.as_ptr(),
+                    c_name.as_ptr(),
+                    visit_of,
+                    (&mut obj_fields as *mut Vec<_>) as *mut c_void,
+                );
+            }
+            let has_own_f = ctx.eval_script(
+                "(function(o, k) { return Object.prototype.hasOwnProperty.call(o, k); })",
+                "<gjs-obj-field-has-own>",
+            )?;
+            for (fname, _readable, _writable) in obj_fields {
+                if matches!(fname.as_str(), "constructor" | "__proto__" | "prototype" | "toString") {
+                    continue;
+                }
+                if let Ok(ks) = ctx.make_string(&fname) {
+                    if ctx
+                        .call(&has_own_f, None, &[&proto, &ks])
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                let ns_f = CString::new(namespace).unwrap_or_default();
+                let obj_f = CString::new(obj_name).unwrap_or_default();
+                let fn_f = CString::new(fname.as_str()).unwrap_or_default();
+                let gi_f = self.clone();
+                let getter = Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
+                    let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                    if gi_f.warn_if_disposed(ptr, "get any property from it") == DisposedState::Finalized {
+                        return inv.ctx.undefined();
+                    }
+                    let mut out_val = GiBridgeVal::default();
+                    let mut err: *mut c_char = std::ptr::null_mut();
+                    let ok = unsafe {
+                        gi_bridge_object_get_field(
+                            ns_f.as_ptr(),
+                            obj_f.as_ptr(),
+                            ptr,
+                            fn_f.as_ptr(),
+                            &mut out_val,
+                            &mut err,
+                        )
+                    };
+                    if !ok {
+                        let msg = unsafe { take_c_err(err) };
+                        return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                    }
+                    let rv = gi_f.bridge_val_to_js(inv.ctx, &out_val)?;
+                    if out_val.owned || out_val.tag == GiBridgeValTag::Boxed {
+                        unsafe { gi_bridge_val_clear(&mut out_val) };
+                    }
+                    Ok(rv)
+                });
+                let fname_ro = fname.clone();
+                let setter = Some(move |_inv: &gjs_engine_abi::CallbackInvocation<'_>| {
+                    Err(EngineError::Status(
+                        GjsStatus::ErrException,
+                        format!("TypeError: GObject field {fname_ro} is read-only"),
+                    ))
+                });
+                let _ = ctx.define_accessor(&proto, &fname, getter, setter);
+            }
+        }
+
         // GJS per-class prototype overrides (lazy, zero startup cost until class is resolved)
         if is_root_gobject {
             let impl_fn = ctx.make_function("implements", |inv| {
@@ -6614,6 +6959,15 @@ impl GiContextState {
         }
 
         let fn_display = func_name.to_string();
+        let owner_gtype: u64 = if is_method {
+            if let Some(ref c_own) = c_owner {
+                unsafe { gi_bridge_get_owner_gtype(c_ns.as_ptr(), c_own.as_ptr()) }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let gi = self.clone();
 
         // Fast-path closure for simple non-throwing methods (no out args, no async cb, no complex/callbacks, no mainloop drain)
@@ -6621,18 +6975,43 @@ impl GiContextState {
         if is_method && !has_out && !has_async && !has_complex && !throws && !needs_mainloop_drain && cfn_addr != 0 {
             let fast_method = ctx.make_function(&js_sym_name, move |inv| {
                 let cfn = cfn_addr as *const GiCompiledFunc;
-                let instance_ptr = if let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
-                    if is_gobject_owner {
-                        gi.warn_if_disposed(p, "access it");
+                let instance_ptr = if is_gobject_owner {
+                    let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) else {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: method {fn_display} called on non-GObject receiver"),
+                        ));
+                    };
+                    let disp = gi.warn_if_disposed(p, "access it");
+                    if disp == DisposedState::Alive && owner_gtype != 0 {
+                        let actual_gt = unsafe { gi_bridge_gobject_get_type(p) };
+                        if !unsafe { gi_bridge_gtype_is_a(actual_gt, owner_gtype) } {
+                            return Err(EngineError::Status(
+                                GjsStatus::ErrException,
+                                format!("TypeError: method {fn_display} called on GObject of wrong type"),
+                            ));
+                        }
                     }
                     p
-                } else if let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) {
-                    unsafe { (*(hp as *const BoxedHolder)).ptr }
                 } else {
-                    return Err(EngineError::Status(
-                        GjsStatus::ErrType,
-                        format!("method {} called on non-native receiver", fn_display),
-                    ));
+                    let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) else {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: method {fn_display} called on non-GBoxed receiver"),
+                        ));
+                    };
+                    let holder = unsafe { &*(hp as *const BoxedHolder) };
+                    if owner_gtype != 0
+                        && holder.gtype != 0
+                        && holder.gtype != owner_gtype
+                        && !unsafe { gi_bridge_gtype_is_a(holder.gtype, owner_gtype) }
+                    {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: method {fn_display} called on GBoxed of wrong type"),
+                        ));
+                    }
+                    holder.ptr
                 };
 
                 let n_in = inv.args.len();
@@ -6762,18 +7141,43 @@ impl GiContextState {
             }
 
             let instance_ptr = if is_method {
-                if let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
-                    if is_gobject_owner {
-                        gi.warn_if_disposed(p, "access it");
+                if is_gobject_owner {
+                    let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) else {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: method {fn_display} called on non-GObject receiver"),
+                        ));
+                    };
+                    let disp = gi.warn_if_disposed(p, "access it");
+                    if disp == DisposedState::Alive && owner_gtype != 0 {
+                        let actual_gt = unsafe { gi_bridge_gobject_get_type(p) };
+                        if !unsafe { gi_bridge_gtype_is_a(actual_gt, owner_gtype) } {
+                            return Err(EngineError::Status(
+                                GjsStatus::ErrException,
+                                format!("TypeError: method {fn_display} called on GObject of wrong type"),
+                            ));
+                        }
                     }
                     p
-                } else if let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) {
-                    unsafe { (*(hp as *const BoxedHolder)).ptr }
                 } else {
-                    return Err(EngineError::Status(
-                        GjsStatus::ErrType,
-                        format!("method {} called on non-native receiver", fn_display),
-                    ));
+                    let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) else {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: method {fn_display} called on non-GBoxed receiver"),
+                        ));
+                    };
+                    let holder = unsafe { &*(hp as *const BoxedHolder) };
+                    if owner_gtype != 0
+                        && holder.gtype != 0
+                        && holder.gtype != owner_gtype
+                        && !unsafe { gi_bridge_gtype_is_a(holder.gtype, owner_gtype) }
+                    {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: method {fn_display} called on GBoxed of wrong type"),
+                        ));
+                    }
+                    holder.ptr
                 }
             } else {
                 std::ptr::null_mut()
@@ -6784,21 +7188,21 @@ impl GiContextState {
             let n_in = inv.args.len().min(16);
             for i in 0..n_in {
                 let a = &inv.args[i];
-                if has_async {
-                    if let Some(cb_fn) = gi.normalize_callable(inv.ctx, a)? {
-                        let cb_ptr = gi.make_async_ready_cb(inv.ctx, cb_fn);
-                        let mut bv = GiBridgeVal::default();
-                        bv.tag = GiBridgeValTag::AsyncCb;
-                        bv.ptr_val = cb_ptr;
-                        bvals_stack[i] = bv;
-                        continue;
-                    }
-                }
                 if has_complex && unsafe { gi_bridge_compiled_arg_is_callback(cfn, i) } {
                     if let Some(cb_fn) = gi.normalize_callable(inv.ctx, a)? {
                         let cb_ptr = gi.make_generic_cb(inv.ctx, cb_fn);
                         let mut bv = GiBridgeVal::default();
                         bv.tag = GiBridgeValTag::Callback;
+                        bv.ptr_val = cb_ptr;
+                        bvals_stack[i] = bv;
+                        continue;
+                    }
+                }
+                if has_async {
+                    if let Some(cb_fn) = gi.normalize_callable(inv.ctx, a)? {
+                        let cb_ptr = gi.make_async_ready_cb(inv.ctx, cb_fn);
+                        let mut bv = GiBridgeVal::default();
+                        bv.tag = GiBridgeValTag::AsyncCb;
                         bv.ptr_val = cb_ptr;
                         bvals_stack[i] = bv;
                         continue;
@@ -6830,6 +7234,97 @@ impl GiContextState {
                         bvals_stack[i] = bv;
                         keepers_stack[i] = keep;
                         continue;
+                    } else if ckind == 3 {
+                        match a.kind() {
+                            GjsValueKind::Null | GjsValueKind::Undefined => {
+                                let mut bv = GiBridgeVal::default();
+                                bv.tag = GiBridgeValTag::Null;
+                                bvals_stack[i] = bv;
+                                continue;
+                            }
+                            GjsValueKind::Array => {
+                                let len = a.array_length()?;
+                                let mut cstrs = Vec::with_capacity(len);
+                                let mut ptrs: Vec<*const c_char> = Vec::with_capacity(len + 1);
+                                for idx in 0..len {
+                                    let elem = a.array_get(idx)?;
+                                    match elem.kind() {
+                                        GjsValueKind::String => {
+                                            let s = elem.as_string()?;
+                                            let cs = CString::new(s).unwrap_or_default();
+                                            ptrs.push(cs.as_ptr());
+                                            cstrs.push(cs);
+                                        }
+                                        GjsValueKind::Null => {
+                                            ptrs.push(std::ptr::null());
+                                        }
+                                        _ => {
+                                            return Err(EngineError::Status(
+                                                GjsStatus::ErrException,
+                                                "TypeError: Expected string element in strv array".into(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ptrs.push(std::ptr::null());
+                                let mut bv = GiBridgeVal::default();
+                                bv.tag = GiBridgeValTag::Strv;
+                                bv.ptr_val = ptrs.as_ptr() as *mut c_void;
+                                bv.len = len;
+                                bvals_stack[i] = bv;
+                                keepers_stack[i] = BridgeKeeper::Strv(cstrs, ptrs);
+                                continue;
+                            }
+                            _ => {
+                                return Err(EngineError::Status(
+                                    GjsStatus::ErrException,
+                                    "TypeError: Expected array of strings for strv parameter".into(),
+                                ));
+                            }
+                        }
+                    } else if ckind == 4 {
+                        match a.kind() {
+                            GjsValueKind::Null | GjsValueKind::Undefined => {
+                                let mut bv = GiBridgeVal::default();
+                                bv.tag = GiBridgeValTag::Null;
+                                bvals_stack[i] = bv;
+                                continue;
+                            }
+                            GjsValueKind::Array => {
+                                let len = a.array_length()?;
+                                let mut items = Vec::with_capacity(len);
+                                let mut keeps = Vec::with_capacity(len);
+                                for idx in 0..len {
+                                    let elem = a.array_get(idx)?;
+                                    let (ebv, ek) = gi.js_to_bridge_val(&elem)?;
+                                    if ebv.tag != GiBridgeValTag::GType {
+                                        return Err(EngineError::Status(
+                                            GjsStatus::ErrException,
+                                            "TypeError: Expected GType element in GType array".into(),
+                                        ));
+                                    }
+                                    items.push(ebv);
+                                    keeps.push(ek);
+                                }
+                                let mut bv = GiBridgeVal::default();
+                                bv.tag = GiBridgeValTag::List;
+                                bv.ptr_val = if items.is_empty() {
+                                    std::ptr::null_mut()
+                                } else {
+                                    items.as_ptr() as *mut c_void
+                                };
+                                bv.len = len;
+                                bvals_stack[i] = bv;
+                                keepers_stack[i] = BridgeKeeper::List(items, keeps);
+                                continue;
+                            }
+                            _ => {
+                                return Err(EngineError::Status(
+                                    GjsStatus::ErrException,
+                                    "TypeError: Expected array of GType".into(),
+                                ));
+                            }
+                        }
                     }
                 }
                 let (bv, keep) = gi.js_to_bridge_val(a)?;
@@ -10715,7 +11210,17 @@ impl GiContextState {
                     argc += 1;
                     continue;
                 }
-                if let Ok(jv) = gi.bridge_val_to_js(&ctx, pv) {
+                let converted = if pv.tag == GiBridgeValTag::Boxed && pv.len == 1 && !pv.ptr_val.is_null() {
+                    let skey = if !pv.str_val.is_null() {
+                        Some(CStr::from_ptr(pv.str_val).to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    gi.wrap_boxed(&ctx, pv.gtype_val, skey.as_deref(), pv.ptr_val, false)
+                } else {
+                    gi.bridge_val_to_js(&ctx, pv)
+                };
+                if let Ok(jv) = converted {
                     let h = jv.into_raw();
                     raw_handles[argc] = h;
                     owned_handles[n_owned] = h;
@@ -11000,11 +11505,13 @@ impl GiContextState {
                     if let Ok(i) = trimmed.parse::<i64>() {
                         bv.tag = GiBridgeValTag::Int64;
                         bv.i64_val = i;
+                        bv.len = 1;
                         return Ok((bv, BridgeKeeper::None));
                     }
                     if let Ok(u) = trimmed.parse::<u64>() {
                         bv.tag = GiBridgeValTag::Uint64;
                         bv.u64_val = u;
+                        bv.len = 1;
                         return Ok((bv, BridgeKeeper::None));
                     }
                     if trimmed.starts_with('-')
@@ -11013,11 +11520,13 @@ impl GiContextState {
                     {
                         bv.tag = GiBridgeValTag::Double;
                         bv.f64_val = -1e30;
+                        bv.len = 1;
                         return Ok((bv, BridgeKeeper::None));
                     }
                     if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
                         bv.tag = GiBridgeValTag::Double;
                         bv.f64_val = 1e30;
+                        bv.len = 1;
                         return Ok((bv, BridgeKeeper::None));
                     }
                 }
@@ -11286,6 +11795,32 @@ impl GiContextState {
         let gtype_none = unsafe { gi_bridge_gtype_none() };
         if gtype != 0 && gtype != gtype_none {
             let _ = obj.set_property("$gtype", &self.wrap_gtype(ctx, gtype)?);
+        }
+        // Attach static methods defined on GI enum/flags types (e.g. Regress.FooEnumType.method)
+        let mut enum_methods: Vec<String> = Vec::new();
+        unsafe extern "C" fn visit_em(
+            mname: *const c_char,
+            _is_method: bool,
+            _is_ctor: bool,
+            ud: *mut c_void,
+        ) {
+            let vec = &mut *(ud as *mut Vec<String>);
+            if !mname.is_null() {
+                vec.push(CStr::from_ptr(mname).to_string_lossy().into_owned());
+            }
+        }
+        unsafe {
+            gi_bridge_enum_list_methods(
+                c_ns.as_ptr(),
+                c_name.as_ptr(),
+                visit_em,
+                (&mut enum_methods as *mut Vec<String>) as *mut c_void,
+            );
+        }
+        for mname in enum_methods {
+            if let Ok(fn_val) = self.make_gi_function(ctx, namespace, Some(name), &mname, false, false) {
+                let _ = obj.set_property(&mname, &fn_val);
+            }
         }
         Ok(obj)
     }

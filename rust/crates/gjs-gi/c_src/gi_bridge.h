@@ -165,6 +165,14 @@ void gi_bridge_free_info_meta(GiBridgeInfoMeta* meta);
 /* Constants & Enums */
 bool gi_bridge_read_constant(const char* ns, const char* name, GiBridgeVal* out_val);
 bool gi_bridge_enum_values(const char* ns, const char* name, GiBridgeEnumVisitor cb, void* userdata);
+void gi_bridge_enum_list_methods(const char* ns, const char* enum_name,
+                                 GiBridgeMemberVisitor cb, void* userdata);
+uint64_t gi_bridge_get_owner_gtype(const char* ns, const char* owner_name);
+void gi_bridge_object_list_fields(const char* ns, const char* obj_name,
+                                  GiBridgeFieldVisitor cb, void* userdata);
+bool gi_bridge_object_get_field(const char* ns, const char* obj_name,
+                                void* instance_ptr, const char* field_name,
+                                GiBridgeVal* out_val, char** out_err);
 uint32_t gi_bridge_enum_error_quark(const char* ns, const char* name);
 
 /* Precompiled GI Function Cache & Fast Invocation */
@@ -267,6 +275,8 @@ bool gi_bridge_struct_set_field(const char* ns, const char* struct_name,
                                 void* mem, const char* field_name,
                                 const GiBridgeVal* val, char** out_err);
 void* gi_bridge_struct_alloc_zero(const char* ns, const char* struct_name, uint64_t* out_gtype);
+void* gi_bridge_struct_copy(const char* ns, const char* struct_name, const void* src, uint64_t* out_gtype);
+bool gi_bridge_struct_field_is_embedded_struct(const char* ns, const char* struct_name, const char* field_name);
 void* gi_bridge_boxed_copy(uint64_t gtype, void* ptr);
 void gi_bridge_boxed_free(uint64_t gtype, void* ptr);
 

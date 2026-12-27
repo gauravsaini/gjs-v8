@@ -260,6 +260,27 @@ extern "C" {
         cb: GiBridgeEnumVisitor,
         userdata: *mut c_void,
     ) -> bool;
+    pub fn gi_bridge_enum_list_methods(
+        ns: *const c_char,
+        enum_name: *const c_char,
+        cb: GiBridgeMemberVisitor,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_get_owner_gtype(ns: *const c_char, owner_name: *const c_char) -> u64;
+    pub fn gi_bridge_object_list_fields(
+        ns: *const c_char,
+        obj_name: *const c_char,
+        cb: GiBridgeFieldVisitor,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_object_get_field(
+        ns: *const c_char,
+        obj_name: *const c_char,
+        instance_ptr: *mut c_void,
+        field_name: *const c_char,
+        out_val: *mut GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
     pub fn gi_bridge_enum_error_quark(ns: *const c_char, name: *const c_char) -> u32;
 
     pub fn gi_bridge_compile_function(
@@ -405,6 +426,17 @@ extern "C" {
         struct_name: *const c_char,
         out_gtype: *mut u64,
     ) -> *mut c_void;
+    pub fn gi_bridge_struct_copy(
+        ns: *const c_char,
+        struct_name: *const c_char,
+        src: *const c_void,
+        out_gtype: *mut u64,
+    ) -> *mut c_void;
+    pub fn gi_bridge_struct_field_is_embedded_struct(
+        ns: *const c_char,
+        struct_name: *const c_char,
+        field_name: *const c_char,
+    ) -> bool;
     pub fn gi_bridge_boxed_copy(gtype: u64, ptr: *mut c_void) -> *mut c_void;
     pub fn gi_bridge_boxed_free(gtype: u64, ptr: *mut c_void);
 
