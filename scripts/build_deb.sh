@@ -67,7 +67,7 @@ Description: Engine-neutral GNOME GJS runtime with pluggable V8 and SpiderMonkey
  Incremental compatibility layer enabling GNOME JavaScript applications and
  GNOME Shell extensions to execute on Google V8 while retaining SpiderMonkey
  and legacy libgjs adapters as runtime fallbacks. Includes the gjs-v8 CLI
- (ABI v3 V8 Fast API, Chrome DevTools JSON and Sysprof .syscap profiling,
+ (ABI v4 V8 Fast API, Chrome DevTools JSON and Sysprof .syscap profiling,
  CDP --inspect/--inspect-stdio, and REPL), pluggable engine adapters,
  libgjs_v8_embed.so, and drop-in GjsContext shim libgjs_v8_compat.so.
 EOF
@@ -99,7 +99,7 @@ Depends: gjs-v8 (= ${VERSION}-${DEB_REV})
 Maintainer: GJS-V8 Maintainers <dev@gjs-v8.local>
 Homepage: https://github.com/gauravsaini/gjs-v8
 Description: Development headers and pkg-config metadata for gjs-v8 and libgjs_v8_embed
- Contains the engine-neutral C11 ABI v3 header (gjs_engine_abi.h), C++17 RAII
+ Contains the engine-neutral C11 ABI v4 header (gjs_engine_abi.h), C++17 RAII
  wrapper (gjs_engine_cpp.hpp), C11 embedder API header (gjs_v8_embed.h), and
  pkg-config metadata for embedding gjs-v8 or building custom JS engine adapters.
 EOF

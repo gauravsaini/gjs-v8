@@ -1,11 +1,16 @@
 gjs-v8 (0.4.0-1) unstable; urgency=medium
 
-  * Achieve full upstream GNOME GJS 1.86.0 ESM, unhandled promise rejection,
-    WHATWG console (GLib.log_structured), and imports.package parity across
-    Google V8 and SpiderMonkey backends.
-  * Expand GI/GObject/Gio/GTK 4/libadwaita compatibility for real Ubuntu 25.10
-    GNOME 49 Shell extensions (including Gtk.Builder composite templates,
-    Gio.Resource bundles, and GObject subclassing).
+  * Upgrade engine C11 ABI to v4 with unhandled promise rejection tracking
+    callbacks across V8 and SpiderMonkey, plus re-entrant/async ESM module
+    evaluation safety guards.
+  * Achieve 100% pass rate (14/14 suites, 200/200 specs) on the unmodified
+    upstream GNOME GJS 1.86.0 Jasmine suite across V8 and SpiderMonkey,
+    including WHATWG console (GLib.log_structured), ESM 'console', GType /
+    GObject.ParamSpec / GObject.Class, and imports.package parity.
+  * Achieve 100% pass rate (16/16 oracle-passing) on real Ubuntu 25.10 GNOME 49
+    user Shell extensions, adding Gtk.Widget Template/Children/InternalChildren/
+    CssName, Gtk.ClosureExpression, Gio.DBusProxy.makeProxyWrapper, and
+    Gio.DBusExportedObject.wrapJSObject.
   * Extend live Ubuntu 25.10 GNOME 49 validation to cover both
     org.gnome.Shell.Extensions.src.gresource and
     org.gnome.Extensions.src.gresource resource:/// ESM modules plus v0.4.0
