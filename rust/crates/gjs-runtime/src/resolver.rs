@@ -11,6 +11,7 @@ pub enum ResolvedTarget {
     BuiltinSystem,
     BuiltinGettext,
     BuiltinCairo,
+    BuiltinConsole,
     ResourceModule {
         canonical_uri: String,
         resource_path: String,
@@ -83,6 +84,9 @@ pub fn resolve_specifier(
     }
     if specifier == "cairo" {
         return Ok(ResolvedTarget::BuiltinCairo);
+    }
+    if specifier == "console" {
+        return Ok(ResolvedTarget::BuiltinConsole);
     }
     if let Some(res_path) = specifier.strip_prefix("resource://") {
         let p = normalize_path(Path::new(res_path));
@@ -182,6 +186,10 @@ mod tests {
         assert_eq!(
             resolve_specifier(None, "cairo", &[]).unwrap(),
             ResolvedTarget::BuiltinCairo
+        );
+        assert_eq!(
+            resolve_specifier(None, "console", &[]).unwrap(),
+            ResolvedTarget::BuiltinConsole
         );
     }
 
