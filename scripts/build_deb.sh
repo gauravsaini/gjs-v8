@@ -36,9 +36,13 @@ echo "=== Preparing Debian package trees (${VERSION}-${DEB_REV}, ${ARCH}) ==="
 rm -rf "${RUNTIME_PKG_DIR}" "${DEV_PKG_DIR}" "${VERIFY_DIR}" "${RUNTIME_DEB}" "${DEV_DEB}"
 
 # 1. Runtime package: gjs-v8
-install -d "${RUNTIME_PKG_DIR}/DEBIAN" \
-           "${RUNTIME_PKG_DIR}/usr/bin" \
-           "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/adapters"
+install -d -m 0755 "${RUNTIME_PKG_DIR}" \
+                   "${RUNTIME_PKG_DIR}/DEBIAN" \
+                   "${RUNTIME_PKG_DIR}/usr" \
+                   "${RUNTIME_PKG_DIR}/usr/bin" \
+                   "${RUNTIME_PKG_DIR}/usr/lib" \
+                   "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8" \
+                   "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/adapters"
 
 install -m 0755 "${ROOT}/target/release/gjs-v8" "${RUNTIME_PKG_DIR}/usr/bin/gjs-v8"
 install -m 0755 "${ROOT}/target/release/libgjs_v8_embed.so" "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/libgjs_v8_embed.so"
@@ -65,9 +69,13 @@ Description: Engine-neutral GNOME GJS runtime with pluggable V8 and SpiderMonkey
 EOF
 
 # 2. Development package: gjs-v8-dev
-install -d "${DEV_PKG_DIR}/DEBIAN" \
-           "${DEV_PKG_DIR}/usr/include/gjs-v8" \
-           "${DEV_PKG_DIR}/usr/lib/pkgconfig"
+install -d -m 0755 "${DEV_PKG_DIR}" \
+                   "${DEV_PKG_DIR}/DEBIAN" \
+                   "${DEV_PKG_DIR}/usr" \
+                   "${DEV_PKG_DIR}/usr/include" \
+                   "${DEV_PKG_DIR}/usr/include/gjs-v8" \
+                   "${DEV_PKG_DIR}/usr/lib" \
+                   "${DEV_PKG_DIR}/usr/lib/pkgconfig"
 
 install -m 0644 "${ROOT}/engine/include/gjs_engine_abi.h" "${DEV_PKG_DIR}/usr/include/gjs-v8/"
 install -m 0644 "${ROOT}/engine/include/gjs_engine_cpp.hpp" "${DEV_PKG_DIR}/usr/include/gjs-v8/"

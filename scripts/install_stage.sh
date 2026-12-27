@@ -31,7 +31,8 @@ find "${PREFIX}" -maxdepth 4 -type f | sort
 
 if [[ "${RUN_SMOKE}" == "1" ]]; then
     echo "=== Verifying pkg-config metadata ==="
-    PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --cflags --libs --modversion gjs-v8
+    PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --modversion gjs-v8
+    PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --cflags --libs gjs-v8
     echo "=== Verifying staged gjs-v8 binary from outside build tree (V8 & SpiderMonkey) ==="
     (cd /tmp && "${PREFIX}/bin/gjs-v8" --engine=v8 --version)
     (cd /tmp && "${PREFIX}/bin/gjs-v8" --engine=v8 -m "${ROOT}/tests/m1/m1_smoke.mjs")
