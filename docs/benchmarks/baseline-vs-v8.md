@@ -10,36 +10,36 @@ Measured on Ubuntu 25.10 (`x86_64`), release builds (`cargo build --release`), c
 
 | Benchmark | Metric | System GJS 1.86 | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) | GJS-V8 (`gjs-legacy`) |
 |---|---|---:|---:|---:|---:|
-| `startup_esm` | Cold ESM Startup (`wall_median_ms`) | 29.61 ms | **39.21 ms** | 17.96 ms | 31.54 ms |
-| `gi_import_esm` | ESM GI Import `GLib+GObject+Gio` (`wall_median_ms`) | 41.34 ms | **41.23 ms** | 20.29 ms | 40.6 ms |
-| `js_compute_5m` | JS 5M Integer Compute Loop (in-engine) | 6.445 ms | **5.506 ms** | 6.71 ms | 6.561 ms |
-| `json_roundtrip_10k` | JSON Parse+Stringify x10,000 (in-engine) | 9.097 ms | **15.832 ms** | 9.584 ms | 9.751 ms |
-| `gi_fn_10k` | GI `GLib.get_monotonic_time()` x10,000 | 1.828 ms | **2.082 ms** | 1.742 ms | 1.776 ms |
-| `gobject_prop_10k` | GObject Property Get+Set x10,000 | 3.561 ms | **4.367 ms** | 6.965 ms | 3.449 ms |
-| `gobject_signal_5k` | GObject Signal Emit x5,000 | 9.166 ms | **10.573 ms** | 8.621 ms | 9.291 ms |
-| `event_loop_latency` | GLib 5ms Timer Median Jitter (30 samples) | 0.108 ms | **0.1 ms** | 0.1 ms | 0.117 ms |
+| `startup_esm` | Cold ESM Startup (`wall_median_ms`) | 30.92 ms | **40.23 ms** | 18.21 ms | 32.21 ms |
+| `gi_import_esm` | ESM GI Import `GLib+GObject+Gio` (`wall_median_ms`) | 40.01 ms | **46.94 ms** | 19.82 ms | 40.59 ms |
+| `js_compute_5m` | JS 5M Integer Compute Loop (in-engine) | 6.571 ms | **5.595 ms** | 6.626 ms | 6.458 ms |
+| `json_roundtrip_10k` | JSON Parse+Stringify x10,000 (in-engine) | 9.212 ms | **15.805 ms** | 9.448 ms | 9.091 ms |
+| `gi_fn_10k` | GI `GLib.get_monotonic_time()` x10,000 | 1.797 ms | **2.243 ms** | 1.72 ms | 1.782 ms |
+| `gobject_prop_10k` | GObject Property Get+Set x10,000 | 3.354 ms | **4.241 ms** | 6.839 ms | 3.398 ms |
+| `gobject_signal_5k` | GObject Signal Emit x5,000 | 9.376 ms | **10.298 ms** | 8.562 ms | 8.781 ms |
+| `event_loop_latency` | GLib 5ms Timer Median Jitter (30 samples) | 0.168 ms | **0.113 ms** | 0.102 ms | 0.099 ms |
 
 ## 2. Resident Memory Consumption (Median Max RSS, KB)
 
 | Workload | System GJS 1.86 | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) | GJS-V8 (`gjs-legacy`) |
 |---|---:|---:|---:|---:|
-| `startup_esm` | 29,840 KB | **38,728 KB** | 23,236 KB | 30,232 KB |
-| `gi_import_esm` | 31,728 KB | **39,896 KB** | 24,460 KB | 32,276 KB |
-| `js_compute_5m` | 30,384 KB | **43,020 KB** | 25,044 KB | 30,748 KB |
-| `gobject_prop_10k` | 31,724 KB | **44,124 KB** | 25,968 KB | 32,240 KB |
+| `startup_esm` | 29,972 KB | **38,996 KB** | 23,424 KB | 30,216 KB |
+| `gi_import_esm` | 31,692 KB | **39,884 KB** | 24,468 KB | 32,176 KB |
+| `js_compute_5m` | 30,240 KB | **43,040 KB** | 25,092 KB | 30,748 KB |
+| `gobject_prop_10k` | 31,808 KB | **44,272 KB** | 25,948 KB | 32,228 KB |
 
 ## 3. Isolate Overhead, GC Pauses & 50-Cycle Stability Stress Test
 
 | Metric | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) |
 |---|---:|---:|
-| Isolate/Runtime Create Median | **1.903 ms** | 7.137 ms |
-| Isolate/Runtime Destroy Median | **0.101 ms** | 0.586 ms |
-| RSS Before -> After 10 Isolates | 25,056 -> 33,592 KB | 9,452 -> 21,052 KB |
-| GC Pause Median (50k objs + 500 GObjects) | **4.021 ms** | 2.626 ms |
-| GC Pause Max | **4.541 ms** | 4.642 ms |
-| Heap Before -> After GC | 6,953,512 -> 746,032 B | 3,338,240 -> 348,160 B |
-| 50-Cycle GI+Signal+MainLoop+GC Stress | **310.68 ms** (0 errors) | 453.1 ms (0 errors) |
-| Stress RSS Start -> End (50 cycles) | 42,068 -> 42,164 KB | 24,948 -> 25,096 KB |
+| Isolate/Runtime Create Median | **2.074 ms** | 6.921 ms |
+| Isolate/Runtime Destroy Median | **0.111 ms** | 0.557 ms |
+| RSS Before -> After 10 Isolates | 25,048 -> 33,580 KB | 9,340 -> 20,924 KB |
+| GC Pause Median (50k objs + 500 GObjects) | **4.546 ms** | 2.523 ms |
+| GC Pause Max | **5.149 ms** | 4.464 ms |
+| Heap Before -> After GC | 7,141,032 -> 746,032 B | 3,338,240 -> 348,160 B |
+| 50-Cycle GI+Signal+MainLoop+GC Stress | **319.76 ms** (0 errors) | 452.67 ms (0 errors) |
+| Stress RSS Start -> End (50 cycles) | 42,212 -> 42,276 KB | 24,920 -> 25,116 KB |
 
 ## 4. Key Engineering Findings
 
