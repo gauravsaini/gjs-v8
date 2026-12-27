@@ -18,6 +18,7 @@ pub const CLASS_TAG_GOBJECT: u64 = 0x474A53_474F424A;
 pub const CLASS_TAG_BOXED: u64 = 0x474A53_424F5845;
 pub const CLASS_TAG_GTYPE: u64 = 0x474A53_47545950;
 pub const CLASS_TAG_PSPEC: u64 = 0x474A53_50535043;
+pub const CLASS_TAG_EXPRESSION: u64 = 0x474A53_45585052;
 
 struct BoxedHolder {
     gtype: u64,
@@ -42,6 +43,12 @@ unsafe extern "C" fn gobject_finalizer(ptr: *mut c_void, _ud: *mut c_void) {
 unsafe extern "C" fn pspec_finalizer(ptr: *mut c_void, _ud: *mut c_void) {
     if !ptr.is_null() {
         gi_bridge_pspec_unref(ptr);
+    }
+}
+
+unsafe extern "C" fn expression_finalizer(ptr: *mut c_void, _ud: *mut c_void) {
+    if !ptr.is_null() {
+        gi_bridge_gtk_expression_unref(ptr);
     }
 }
 
@@ -190,6 +197,8 @@ impl GiContextState {
             self.apply_gobject_overrides(ctx, &target_obj)?;
         } else if namespace == "Gio" {
             self.apply_gio_overrides(ctx, &target_obj)?;
+        } else if namespace == "Gtk" {
+            self.apply_gtk_overrides(ctx, &target_obj)?;
         }
 
         // Wrap namespace in a lazy JS Proxy resolving GI symbols on first access
@@ -2282,6 +2291,171 @@ impl GiContextState {
         Ok(())
     }
 
+    fn apply_gtk_overrides(&self, ctx: &EngineContext, gtk: &JsValue) -> EngineResult<()> {
+        let gobj = self.load_namespace(ctx, "GObject", None)?;
+        for (gtk_key, gobj_key) in [
+            ("template", "__gtkTemplate__"),
+            ("children", "__gtkChildren__"),
+            ("internalChildren", "__gtkInternalChildren__"),
+            ("cssName", "__gtkCssName__"),
+        ] {
+            if let Ok(sym) = gobj.get_property(gobj_key) {
+                let _ = gtk.set_property(gtk_key, &sym);
+            }
+        }
+        Ok(())
+    }
+
+    fn build_gtk_closure_expression_class(
+        &self,
+        ctx: &EngineContext,
+        gtype: u64,
+    ) -> EngineResult<JsValue> {
+        let gi = self.clone();
+        let ctor = ctx.make_function("ClosureExpression", move |inv| {
+            if inv.args.len() < 2 {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "new Gtk.ClosureExpression(valueType, callback, params) requires at least 2 arguments".into(),
+                ));
+            }
+            let value_gtype = extract_gtype_from_js(&inv.args[0]).unwrap_or(0);
+            let Some(cb_fn) = gi.normalize_callable(inv.ctx, &inv.args[1])? else {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrType,
+                    "Gtk.ClosureExpression callback must be a function".into(),
+                ));
+            };
+            let mut param_ptrs: Vec<*mut c_void> = Vec::new();
+            if let Some(params_arg) = inv.args.get(2) {
+                if params_arg.kind() == GjsValueKind::Array {
+                    let len = params_arg.array_length()?;
+                    for i in 0..len {
+                        let elem = params_arg.array_get(i)?;
+                        if let Ok(p) = inv.ctx.get_native_ptr(&elem, CLASS_TAG_EXPRESSION) {
+                            param_ptrs.push(p);
+                        }
+                    }
+                }
+            }
+
+            struct ExprCbState {
+                ctx_weak: WeakEngineContext,
+                gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+                cb_handle: GjsValueHandle,
+            }
+            impl Drop for ExprCbState {
+                fn drop(&mut self) {
+                    if let Some(ctx) = self.ctx_weak.upgrade() {
+                        unsafe {
+                            (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
+                        }
+                    }
+                }
+            }
+            unsafe extern "C" fn expr_trampoline(
+                ud: *mut c_void,
+                params: *const GiBridgeVal,
+                n_params: u32,
+                out_ret: *mut GiBridgeVal,
+            ) {
+                let state = &*(ud as *const ExprCbState);
+                let Some(ctx) = state.ctx_weak.upgrade() else { return; };
+                let Some(gi_inner) = state.gi_weak.upgrade() else { return; };
+                let gi = GiContextState { inner: gi_inner };
+                let Ok(cb_fn) = ctx.wrap_retained(state.cb_handle) else { return; };
+                let slice = if params.is_null() || n_params == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(params, (n_params as usize).min(16))
+                };
+                let mut js_args = Vec::with_capacity(slice.len());
+                for pv in slice {
+                    if let Ok(jv) = gi.bridge_val_to_js(&ctx, pv) {
+                        js_args.push(jv);
+                    }
+                }
+                let refs: Vec<&JsValue> = js_args.iter().collect();
+                if let Ok(rv) = ctx.call(&cb_fn, None, &refs) {
+                    if !out_ret.is_null() && rv.kind() != GjsValueKind::Undefined {
+                        if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&rv) {
+                            if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                bv.str_val = gi_bridge_strdup(bv.str_val);
+                                bv.owned = true;
+                            }
+                            *out_ret = bv;
+                            drop(keep);
+                        }
+                    }
+                }
+            }
+            unsafe extern "C" fn expr_destroy(ud: *mut c_void) {
+                if !ud.is_null() {
+                    drop(Box::from_raw(ud as *mut ExprCbState));
+                }
+            }
+
+            let state = Box::into_raw(Box::new(ExprCbState {
+                ctx_weak: inv.ctx.downgrade(),
+                gi_weak: Rc::downgrade(&gi.inner),
+                cb_handle: cb_fn.into_raw(),
+            })) as *mut c_void;
+
+            let expr_ptr = unsafe {
+                gi_bridge_gtk_closure_expression_new(
+                    value_gtype,
+                    expr_trampoline,
+                    state,
+                    expr_destroy,
+                    if param_ptrs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        param_ptrs.as_ptr()
+                    },
+                    param_ptrs.len(),
+                )
+            };
+            if expr_ptr.is_null() {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrException,
+                    "gtk_closure_expression_new failed".into(),
+                ));
+            }
+            let obj = unsafe {
+                inv.ctx.make_native_object(
+                    CLASS_TAG_EXPRESSION,
+                    expr_ptr,
+                    Some(expression_finalizer),
+                    std::ptr::null_mut(),
+                )?
+            };
+            if let Some(&ph) = gi.inner.borrow().class_protos_by_gtype.get(&gtype) {
+                if let Ok(p) = inv.ctx.wrap_retained(ph) {
+                    let _ = inv.ctx.set_prototype(&obj, &p);
+                }
+            }
+            Ok(obj)
+        })?;
+
+        let proto = ctor.get_property("prototype")?;
+        if gtype != 0 {
+            let gt_val = self.wrap_gtype(ctx, gtype)?;
+            ctor.set_property("$gtype", &gt_val)?;
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner
+                .class_ctors_by_name
+                .insert("Gtk.ClosureExpression".into(), ctor.clone().into_raw());
+            if gtype != 0 {
+                inner
+                    .class_protos_by_gtype
+                    .insert(gtype, proto.clone().into_raw());
+            }
+        }
+        Ok(ctor)
+    }
+
     /* ---------------- GObject & GInterface Classes ---------------- */
 
     fn build_object_class(
@@ -2295,6 +2469,11 @@ impl GiContextState {
         let full_key = format!("{namespace}.{obj_name}");
         if let Some(&h) = self.inner.borrow().class_ctors_by_name.get(&full_key) {
             return ctx.wrap_retained(h);
+        }
+
+        // Special fundamental type: Gtk.ClosureExpression (not a GObject subtype)
+        if namespace == "Gtk" && obj_name == "ClosureExpression" {
+            return self.build_gtk_closure_expression_class(ctx, gtype);
         }
 
         let is_root_gobject = namespace == "GObject" && obj_name == "Object";
@@ -4662,11 +4841,108 @@ impl GiContextState {
             let mut sig_param_vecs: Vec<Vec<u64>> = Vec::new();
             let mut sig_defs: Vec<GiBridgeSignalDef> = Vec::new();
             let mut iface_gtypes: Vec<u64> = Vec::new();
+            let mut css_name_cstr: Option<CString> = None;
+            let mut tmpl_res_cstr: Option<CString> = None;
+            let mut tmpl_bytes_vec: Option<Vec<u8>> = None;
+            let mut child_names: Vec<String> = Vec::new();
+            let mut internal_child_names: Vec<String> = Vec::new();
 
             if let Some(meta) = meta_opt {
                 if let Ok(tn) = meta.get_property("GTypeName") {
                     if tn.kind() == GjsValueKind::String {
                         type_name = tn.as_string()?;
+                    }
+                }
+                if let Ok(cn) = meta.get_property("CssName") {
+                    if cn.kind() == GjsValueKind::String {
+                        let s = cn.as_string()?;
+                        if !s.is_empty() {
+                            css_name_cstr = Some(CString::new(s).unwrap_or_default());
+                        }
+                    }
+                }
+                if let Ok(tmpl_v) = meta.get_property("Template") {
+                    match tmpl_v.kind() {
+                        GjsValueKind::String => {
+                            let s = tmpl_v.as_string()?;
+                            if let Some(rest) = s.strip_prefix("resource://") {
+                                let res_path = if rest.starts_with('/') {
+                                    rest.to_string()
+                                } else {
+                                    format!("/{rest}")
+                                };
+                                tmpl_res_cstr = Some(CString::new(res_path).unwrap_or_default());
+                            } else if s.starts_with("file://") {
+                                let c_uri = CString::new(s.as_str()).unwrap_or_default();
+                                let mut ferr: *mut c_char = std::ptr::null_mut();
+                                let path_ptr = unsafe {
+                                    gi_bridge_filename_from_uri(c_uri.as_ptr(), &mut ferr)
+                                };
+                                if path_ptr.is_null() {
+                                    let msg = unsafe { take_c_err(ferr) };
+                                    return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                                }
+                                let path_str = unsafe {
+                                    let st = CStr::from_ptr(path_ptr).to_string_lossy().into_owned();
+                                    gi_bridge_free_str(path_ptr);
+                                    st
+                                };
+                                let bytes = std::fs::read(&path_str).map_err(|e| {
+                                    EngineError::Status(
+                                        GjsStatus::ErrException,
+                                        format!("Failed to read Gtk.Template file '{path_str}': {e}"),
+                                    )
+                                })?;
+                                tmpl_bytes_vec = Some(bytes);
+                            } else if !s.is_empty() {
+                                tmpl_bytes_vec = Some(s.into_bytes());
+                            }
+                        }
+                        GjsValueKind::Uint8Array => {
+                            tmpl_bytes_vec = Some(tmpl_v.as_uint8_array()?);
+                        }
+                        GjsValueKind::Object => {
+                            if let Ok(hp) = inv.ctx.get_native_ptr(&tmpl_v, CLASS_TAG_BOXED) {
+                                let holder = unsafe { &*(hp as *const BoxedHolder) };
+                                if holder.gtype == unsafe { gi_bridge_gtype_bytes() }
+                                    && !holder.ptr.is_null()
+                                {
+                                    let mut len = 0usize;
+                                    let data_ptr =
+                                        unsafe { gi_bridge_bytes_get_data(holder.ptr, &mut len) };
+                                    if !data_ptr.is_null() && len > 0 {
+                                        let slice =
+                                            unsafe { std::slice::from_raw_parts(data_ptr, len) };
+                                        tmpl_bytes_vec = Some(slice.to_vec());
+                                    }
+                                }
+                            } else if tmpl_v.has_property("byteLength").unwrap_or(false) {
+                                tmpl_bytes_vec = Some(read_js_bytes(&tmpl_v)?);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Ok(ch_arr) = meta.get_property("Children") {
+                    if ch_arr.kind() == GjsValueKind::Array {
+                        let len = ch_arr.array_length()?;
+                        for i in 0..len {
+                            let s = ch_arr.array_get(i)?.to_js_string()?;
+                            if !s.is_empty() {
+                                child_names.push(s);
+                            }
+                        }
+                    }
+                }
+                if let Ok(ich_arr) = meta.get_property("InternalChildren") {
+                    if ich_arr.kind() == GjsValueKind::Array {
+                        let len = ich_arr.array_length()?;
+                        for i in 0..len {
+                            let s = ich_arr.array_get(i)?.to_js_string()?;
+                            if !s.is_empty() {
+                                internal_child_names.push(s);
+                            }
+                        }
                     }
                 }
                 if let Ok(impls) = meta.get_property("Implements") {
@@ -4814,10 +5090,48 @@ impl GiContextState {
                 def.n_params = pv.len() as u32;
             }
 
+            let child_cstrs: Vec<CString> = child_names
+                .iter()
+                .map(|s| CString::new(s.as_str()).unwrap_or_default())
+                .collect();
+            let child_ptrs: Vec<*const c_char> = child_cstrs.iter().map(|s| s.as_ptr()).collect();
+            let ichild_cstrs: Vec<CString> = internal_child_names
+                .iter()
+                .map(|s| CString::new(s.as_str()).unwrap_or_default())
+                .collect();
+            let ichild_ptrs: Vec<*const c_char> = ichild_cstrs.iter().map(|s| s.as_ptr()).collect();
+
+            let has_tmpl_def = css_name_cstr.is_some()
+                || tmpl_res_cstr.is_some()
+                || tmpl_bytes_vec.is_some()
+                || !child_ptrs.is_empty()
+                || !ichild_ptrs.is_empty();
+            let tmpl_def = GiBridgeTemplateDef {
+                css_name: css_name_cstr.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                template_resource: tmpl_res_cstr.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                template_bytes: tmpl_bytes_vec
+                    .as_ref()
+                    .filter(|v| !v.is_empty())
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
+                template_len: tmpl_bytes_vec.as_ref().map_or(0, |v| v.len()),
+                children: if child_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    child_ptrs.as_ptr()
+                },
+                n_children: child_ptrs.len(),
+                internal_children: if ichild_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    ichild_ptrs.as_ptr()
+                },
+                n_internal_children: ichild_ptrs.len(),
+            };
+
             let c_tname = CString::new(type_name.as_str()).unwrap_or_default();
             let mut err: *mut c_char = std::ptr::null_mut();
             let gtype = unsafe {
-                gi_bridge_register_gtype(
+                gi_bridge_register_gtype_ex(
                     c_tname.as_ptr(),
                     parent_gtype,
                     if prop_defs.is_empty() {
@@ -4838,9 +5152,19 @@ impl GiContextState {
                         iface_gtypes.as_ptr()
                     },
                     iface_gtypes.len(),
+                    if has_tmpl_def {
+                        &tmpl_def
+                    } else {
+                        std::ptr::null()
+                    },
                     &mut err,
                 )
             };
+            drop(child_cstrs);
+            drop(ichild_cstrs);
+            drop(css_name_cstr);
+            drop(tmpl_res_cstr);
+            drop(tmpl_bytes_vec);
             if gtype == 0 {
                 let msg = unsafe { take_c_err(err) };
                 return Err(EngineError::Status(GjsStatus::ErrException, msg));
@@ -4883,6 +5207,89 @@ impl GiContextState {
                     .class_protos_by_gtype
                     .insert(gtype, proto.clone().into_raw());
                 gi_reg.install_gtype_property_accessors(inv.ctx, &proto, gtype)?;
+
+                // Bind lazy caching getters for Gtk.Template `Children` and `InternalChildren`
+                // on `klass.prototype` so BOTH JS-constructed (`new PipelineGroup()`) AND
+                // GtkBuilder-constructed nested template widgets (`<object class="PipelineChooseRow">`)
+                // expose `this.<child>` and `this._<internal_child>` identically to GNOME GJS.
+                if !child_names.is_empty() || !internal_child_names.is_empty() {
+                    let gi_tc = gi_reg.clone();
+                    let get_tc_fn = inv.ctx.make_function("__gjs_get_template_child", move |inv2| {
+                        let widget_ptr = inv2.ctx.get_native_ptr(&inv2.this_val, CLASS_TAG_GOBJECT)?;
+                        let cname = inv2
+                            .args
+                            .first()
+                            .ok_or_else(|| {
+                                EngineError::Status(
+                                    GjsStatus::ErrInvalidArg,
+                                    "missing template child name".into(),
+                                )
+                            })?
+                            .to_js_string()?;
+                        let c_cname = CString::new(cname.as_str()).unwrap_or_default();
+                        let child_ptr = unsafe {
+                            gi_bridge_widget_get_template_child(widget_ptr, gtype, c_cname.as_ptr())
+                        };
+                        if child_ptr.is_null() {
+                            inv2.ctx.null()
+                        } else {
+                            gi_tc.wrap_gobject(inv2.ctx, child_ptr, true)
+                        }
+                    })?;
+                    let bind_tc = inv.ctx.eval_script(
+                        r#"(function(proto, getChild, childName, propName) {
+                            Object.defineProperty(proto, propName, {
+                                configurable: true,
+                                enumerable: true,
+                                get() {
+                                    const val = getChild.call(this, childName);
+                                    Object.defineProperty(this, propName, {
+                                        value: val,
+                                        writable: true,
+                                        configurable: true,
+                                        enumerable: true,
+                                    });
+                                    return val;
+                                },
+                                set(v) {
+                                    Object.defineProperty(this, propName, {
+                                        value: v,
+                                        writable: true,
+                                        configurable: true,
+                                        enumerable: true,
+                                    });
+                                },
+                            });
+                        })"#,
+                        "<gjs-gtk-template-child>",
+                    )?;
+                    for cname in &child_names {
+                        let prop_name = cname.replace('-', "_");
+                        let _ = inv.ctx.call(
+                            &bind_tc,
+                            None,
+                            &[
+                                &proto,
+                                &get_tc_fn,
+                                &inv.ctx.make_string(cname)?,
+                                &inv.ctx.make_string(&prop_name)?,
+                            ],
+                        );
+                    }
+                    for cname in &internal_child_names {
+                        let prop_name = format!("_{}", cname.replace('-', "_"));
+                        let _ = inv.ctx.call(
+                            &bind_tc,
+                            None,
+                            &[
+                                &proto,
+                                &get_tc_fn,
+                                &inv.ctx.make_string(cname)?,
+                                &inv.ctx.make_string(&prop_name)?,
+                            ],
+                        );
+                    }
+                }
 
                 // Override jsobject properties with WeakMap-backed JS accessors (zero cycles, GC-traced)
                 if !jsobj_specs.is_empty() {
@@ -4961,6 +5368,10 @@ impl GiContextState {
                 const symSignals = Symbol('signals');
                 const symInterfaces = Symbol('interfaces');
                 const symRequires = Symbol('requires');
+                const symGtkTemplate = Symbol('GTK widget template');
+                const symGtkChildren = Symbol('GTK widget template children');
+                const symGtkInternalChildren = Symbol('GTK widget template internal children');
+                const symGtkCssName = Symbol('GTK widget CSS name');
 
                 GObject.GTypeName = symGTypeName;
                 GObject.GTypeFlags = symGTypeFlags;
@@ -4968,6 +5379,10 @@ impl GiContextState {
                 GObject.signals = symSignals;
                 GObject.interfaces = symInterfaces;
                 GObject.requires = symRequires;
+                GObject.__gtkTemplate__ = symGtkTemplate;
+                GObject.__gtkChildren__ = symGtkChildren;
+                GObject.__gtkInternalChildren__ = symGtkInternalChildren;
+                GObject.__gtkCssName__ = symGtkCssName;
 
                 GObject.registerClass = function registerClass(metaOrClass, maybeClass) {
                     let meta = null;
@@ -4983,7 +5398,11 @@ impl GiContextState {
                             klass[symGTypeName] !== undefined ||
                             klass[symProperties] !== undefined ||
                             klass[symSignals] !== undefined ||
-                            klass[symInterfaces] !== undefined;
+                            klass[symInterfaces] !== undefined ||
+                            klass[symGtkTemplate] !== undefined ||
+                            klass[symGtkChildren] !== undefined ||
+                            klass[symGtkInternalChildren] !== undefined ||
+                            klass[symGtkCssName] !== undefined;
                         if (hasSymMeta) {
                             if (!meta) meta = {};
                             if (meta.GTypeName === undefined && klass[symGTypeName] !== undefined)
@@ -4994,6 +5413,14 @@ impl GiContextState {
                                 meta.Signals = klass[symSignals];
                             if (meta.Implements === undefined && klass[symInterfaces] !== undefined)
                                 meta.Implements = klass[symInterfaces];
+                            if (meta.Template === undefined && klass[symGtkTemplate] !== undefined)
+                                meta.Template = klass[symGtkTemplate];
+                            if (meta.Children === undefined && klass[symGtkChildren] !== undefined)
+                                meta.Children = klass[symGtkChildren];
+                            if (meta.InternalChildren === undefined && klass[symGtkInternalChildren] !== undefined)
+                                meta.InternalChildren = klass[symGtkInternalChildren];
+                            if (meta.CssName === undefined && klass[symGtkCssName] !== undefined)
+                                meta.CssName = klass[symGtkCssName];
                         }
                     }
                     return meta ? nativeRegisterClass(meta, klass) : nativeRegisterClass(klass);
@@ -5228,8 +5655,13 @@ impl GiContextState {
                     let kind = (vt.value_typeof)(raw_ctx, out_h);
                     if kind != GjsValueKind::Undefined {
                         if let Ok(rv) = ctx.wrap_retained(out_h) {
-                            if let Ok((bv, _keep)) = gi.js_to_bridge_val(&rv) {
+                            if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&rv) {
+                                if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                    bv.str_val = gi_bridge_strdup(bv.str_val);
+                                    bv.owned = true;
+                                }
                                 *out_ret = bv;
+                                drop(keep);
                             }
                         }
                     }
@@ -5476,6 +5908,10 @@ impl GiContextState {
                     bv.tag = GiBridgeValTag::GObject;
                     bv.ptr_val = ptr;
                     bv.gtype_val = unsafe { gi_bridge_gobject_get_type(ptr) };
+                    Ok((bv, BridgeKeeper::None))
+                } else if let Ok(expr_ptr) = ctx.get_native_ptr(v, CLASS_TAG_EXPRESSION) {
+                    bv.tag = GiBridgeValTag::Pointer;
+                    bv.ptr_val = expr_ptr;
                     Ok((bv, BridgeKeeper::None))
                 } else if let Ok(hp) = ctx.get_native_ptr(v, CLASS_TAG_BOXED) {
                     let holder = unsafe { &*(hp as *const BoxedHolder) };
@@ -6179,6 +6615,41 @@ mod tests {
                     if (cb2.spacing !== 12 || cb2.get_first_child().get_label() !== 'from-ctor') {{
                         throw new Error('CustomBoxCtor failed');
                     }}
+
+                    // Gtk.Template + Children + InternalChildren + CssName + Gtk.ClosureExpression
+                    const TmplBox = GObject.registerClass({{
+                        GTypeName: 'GjsV8TmplBox_{suffix}',
+                        CssName: 'gjs-v8-tmpl-box',
+                        Template: `<?xml version="1.0" encoding="UTF-8"?>
+                            <interface>
+                                <template class="GjsV8TmplBox_{suffix}" parent="GtkBox">
+                                    <child>
+                                        <object class="GtkLabel" id="pub-label">
+                                            <property name="label">hello-tmpl</property>
+                                        </object>
+                                    </child>
+                                    <child>
+                                        <object class="GtkDropDown" id="priv_dropdown"/>
+                                    </child>
+                                </template>
+                            </interface>`,
+                        Children: ['pub-label'],
+                        InternalChildren: ['priv_dropdown'],
+                    }}, class TmplBox extends Gtk.Box {{}});
+                    const tb = new TmplBox();
+                    if (!tb.pub_label || tb.pub_label.get_label() !== 'hello-tmpl') {{
+                        throw new Error('Template Children binding failed');
+                    }}
+                    if (!tb._priv_dropdown || !(tb._priv_dropdown instanceof Gtk.DropDown)) {{
+                        throw new Error('Template InternalChildren binding failed');
+                    }}
+                    const expr = new Gtk.ClosureExpression(
+                        GObject.TYPE_STRING,
+                        (item) => 'fmt:' + item.get_string(),
+                        []
+                    );
+                    tb._priv_dropdown.expression = expr;
+                    tb._priv_dropdown.set_model(Gtk.StringList.new(['alpha', 'beta']));
 
                     // Gtk.Application + Gtk.ApplicationWindow + win.set_child(box) + destroy (GInitiallyUnowned!)
                     const gtkApp = new Gtk.Application({{

@@ -81,6 +81,17 @@ typedef struct GiBridgeSignalDef {
     uint32_t n_params;
 } GiBridgeSignalDef;
 
+typedef struct GiBridgeTemplateDef {
+    const char* css_name;
+    const char* template_resource;
+    const uint8_t* template_bytes;
+    size_t template_len;
+    const char* const* children;
+    size_t n_children;
+    const char* const* internal_children;
+    size_t n_internal_children;
+} GiBridgeTemplateDef;
+
 typedef struct GiCompiledFunc GiCompiledFunc;
 
 typedef bool (*GiBridgeSourceFn)(void* userdata);
@@ -100,6 +111,8 @@ typedef void (*GiBridgeEnumVisitor)(const char* member_name, int64_t value, void
 typedef void (*GiBridgeMemberVisitor)(const char* name, bool is_method, bool is_ctor, void* userdata);
 typedef void (*GiBridgePropVisitor)(const char* name, bool readable, bool writable, void* userdata);
 
+char* gi_bridge_strdup(const char* s);
+char* gi_bridge_filename_from_uri(const char* uri, char** out_err);
 void gi_bridge_free_str(char* s);
 void gi_bridge_val_clear(GiBridgeVal* v);
 
@@ -295,6 +308,26 @@ uint64_t gi_bridge_register_gtype(const char* type_name,
                                   const uint64_t* iface_gtypes,
                                   size_t n_ifaces,
                                   char** out_err);
+uint64_t gi_bridge_register_gtype_ex(const char* type_name,
+                                     uint64_t parent_gtype,
+                                     const GiBridgePropDef* props,
+                                     size_t n_props,
+                                     const GiBridgeSignalDef* signals,
+                                     size_t n_signals,
+                                     const uint64_t* iface_gtypes,
+                                     size_t n_ifaces,
+                                     const GiBridgeTemplateDef* tmpl,
+                                     char** out_err);
+
+/* GTK 4 Widget Template & ClosureExpression helpers (resolved dynamically via dlsym) */
+void* gi_bridge_widget_get_template_child(void* widget, uint64_t widget_gtype, const char* child_name);
+void* gi_bridge_gtk_closure_expression_new(uint64_t value_gtype,
+                                           GiBridgeSignalFn cb,
+                                           void* userdata,
+                                           GiBridgeDestroyFn destroy_cb,
+                                           void* const* params,
+                                           size_t n_params);
+void gi_bridge_gtk_expression_unref(void* expr);
 
 /* GLib.Variant helpers */
 void* gi_bridge_variant_new_basic(char type_char, const GiBridgeVal* val, char** out_err);

@@ -1,6 +1,8 @@
+#define _GNU_SOURCE
 #include "gi_bridge.h"
 
 #include <ctype.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <gio/gio.h>
 #include <girepository/girepository.h>
@@ -22,6 +24,25 @@ static void set_err(char** out_err, const char* msg) {
     if (out_err && msg) {
         *out_err = g_strdup(msg);
     }
+}
+
+char* gi_bridge_strdup(const char* s) {
+    return s ? g_strdup(s) : NULL;
+}
+
+char* gi_bridge_filename_from_uri(const char* uri, char** out_err) {
+    if (!uri) {
+        set_err(out_err, "URI is null");
+        return NULL;
+    }
+    GError* gerr = NULL;
+    char* path = g_filename_from_uri(uri, NULL, &gerr);
+    if (!path) {
+        set_err(out_err, gerr ? gerr->message : "g_filename_from_uri failed");
+        if (gerr) g_error_free(gerr);
+        return NULL;
+    }
+    return path;
 }
 
 void gi_bridge_free_str(char* s) {
@@ -1773,6 +1794,8 @@ static bool bval_to_gvalue(const GiBridgeVal* v, GType target_type, GValue* out_
         g_value_set_gtype(out_gv, (GType)bval_as_u64(v));
     } else if (target_type == G_TYPE_POINTER) {
         g_value_set_pointer(out_gv, v ? v->ptr_val : NULL);
+    } else if (G_TYPE_IS_INSTANTIATABLE(target_type) && G_TYPE_IS_VALUE_TYPE(target_type)) {
+        g_value_set_instance(out_gv, (v && v->ptr_val) ? v->ptr_val : NULL);
     } else {
         g_value_unset(out_gv);
         return false;
@@ -2743,7 +2766,73 @@ typedef struct {
     size_t n_props;
     StoredSignalSpec* signals;
     size_t n_signals;
+    /* Optional GTK 4 Widget template metadata */
+    bool has_template;
+    char* css_name;
+    char* template_resource;
+    uint8_t* template_bytes;
+    size_t template_len;
+    char** children;
+    size_t n_children;
+    char** internal_children;
+    size_t n_internal_children;
+    GType registered_type;
+    void (*parent_dispose)(GObject* obj);
 } DynamicTypeData;
+
+typedef void (*GtkWidgetClassSetCssNameFn)(void* klass, const char* name);
+typedef void (*GtkWidgetClassSetTemplateFn)(void* klass, GBytes* bytes);
+typedef void (*GtkWidgetClassSetTemplateFromResourceFn)(void* klass, const char* resource_name);
+typedef void (*GtkWidgetClassBindTemplateChildFullFn)(void* klass, const char* name, gboolean internal_child, gssize struct_offset);
+typedef void (*GtkWidgetInitTemplateFn)(void* widget);
+typedef void (*GtkWidgetDisposeTemplateFn)(void* widget, GType widget_type);
+typedef GObject* (*GtkWidgetGetTemplateChildFn)(void* widget, GType widget_type, const char* name);
+typedef void* (*GtkClosureExpressionNewFn)(GType value_type, GClosure* closure, guint n_params, void** params);
+typedef void (*GtkExpressionUnrefFn)(void* expr);
+
+static GHashTable* dyn_type_data_table(void) {
+    static GHashTable* tbl = NULL;
+    if (!tbl) {
+        tbl = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
+    return tbl;
+}
+
+static void dyn_dispose_template(GObject* obj) {
+    GType t = G_OBJECT_TYPE(obj);
+    /* Walk up from concrete type to find our DynamicTypeData owning the template */
+    for (GType cur = t; cur != G_TYPE_INVALID && cur != G_TYPE_OBJECT; cur = g_type_parent(cur)) {
+        DynamicTypeData* data = g_hash_table_lookup(dyn_type_data_table(), (gpointer)cur);
+        if (data && data->has_template) {
+            GtkWidgetDisposeTemplateFn dispose_fn =
+                (GtkWidgetDisposeTemplateFn)dlsym(RTLD_DEFAULT, "gtk_widget_dispose_template");
+            if (dispose_fn) {
+                dispose_fn(obj, cur);
+            }
+            if (data->parent_dispose) {
+                data->parent_dispose(obj);
+                return;
+            }
+            break;
+        }
+    }
+    GObjectClass* parent_cls = g_type_class_peek_parent(G_OBJECT_GET_CLASS(obj));
+    if (parent_cls && parent_cls->dispose) {
+        parent_cls->dispose(obj);
+    }
+}
+
+static void dyn_instance_init(GTypeInstance* instance, gpointer g_class) {
+    GType this_type = G_TYPE_FROM_CLASS(g_class);
+    DynamicTypeData* data = g_hash_table_lookup(dyn_type_data_table(), (gpointer)this_type);
+    if (data && data->has_template) {
+        GtkWidgetInitTemplateFn init_fn =
+            (GtkWidgetInitTemplateFn)dlsym(RTLD_DEFAULT, "gtk_widget_init_template");
+        if (init_fn) {
+            init_fn(instance);
+        }
+    }
+}
 
 static GQuark dyn_props_quark(void) {
     static GQuark q = 0;
@@ -2845,6 +2934,55 @@ static void dyn_class_init(gpointer g_class, gpointer class_data) {
     }
 
     GType this_type = G_TYPE_FROM_CLASS(g_class);
+    data->registered_type = this_type;
+    g_hash_table_insert(dyn_type_data_table(), (gpointer)this_type, data);
+
+    if (data->css_name && data->css_name[0]) {
+        GtkWidgetClassSetCssNameFn set_css =
+            (GtkWidgetClassSetCssNameFn)dlsym(RTLD_DEFAULT, "gtk_widget_class_set_css_name");
+        if (set_css) {
+            set_css(g_class, data->css_name);
+        }
+    }
+
+    if (data->has_template) {
+        if (data->template_resource && data->template_resource[0]) {
+            GtkWidgetClassSetTemplateFromResourceFn set_res =
+                (GtkWidgetClassSetTemplateFromResourceFn)dlsym(
+                    RTLD_DEFAULT, "gtk_widget_class_set_template_from_resource");
+            if (set_res) {
+                set_res(g_class, data->template_resource);
+            }
+        } else if (data->template_bytes && data->template_len > 0) {
+            GtkWidgetClassSetTemplateFn set_tmpl =
+                (GtkWidgetClassSetTemplateFn)dlsym(RTLD_DEFAULT, "gtk_widget_class_set_template");
+            if (set_tmpl) {
+                GBytes* bytes = g_bytes_new(data->template_bytes, data->template_len);
+                set_tmpl(g_class, bytes);
+                g_bytes_unref(bytes);
+            }
+        }
+
+        GtkWidgetClassBindTemplateChildFullFn bind_child =
+            (GtkWidgetClassBindTemplateChildFullFn)dlsym(
+                RTLD_DEFAULT, "gtk_widget_class_bind_template_child_full");
+        if (bind_child) {
+            for (size_t i = 0; i < data->n_children; ++i) {
+                if (data->children[i]) {
+                    bind_child(g_class, data->children[i], FALSE, 0);
+                }
+            }
+            for (size_t i = 0; i < data->n_internal_children; ++i) {
+                if (data->internal_children[i]) {
+                    bind_child(g_class, data->internal_children[i], TRUE, 0);
+                }
+            }
+        }
+
+        data->parent_dispose = obj_class->dispose;
+        obj_class->dispose = dyn_dispose_template;
+    }
+
     for (size_t i = 0; i < data->n_signals; ++i) {
         StoredSignalSpec* ss = &data->signals[i];
         g_signal_newv(ss->name,
@@ -2866,6 +3004,21 @@ uint64_t gi_bridge_register_gtype(const char* type_name,
                                   const uint64_t* iface_gtypes,
                                   size_t n_ifaces,
                                   char** out_err) {
+    return gi_bridge_register_gtype_ex(type_name, parent_gtype, props, n_props,
+                                       signals, n_signals, iface_gtypes, n_ifaces,
+                                       NULL, out_err);
+}
+
+uint64_t gi_bridge_register_gtype_ex(const char* type_name,
+                                     uint64_t parent_gtype,
+                                     const GiBridgePropDef* props,
+                                     size_t n_props,
+                                     const GiBridgeSignalDef* signals,
+                                     size_t n_signals,
+                                     const uint64_t* iface_gtypes,
+                                     size_t n_ifaces,
+                                     const GiBridgeTemplateDef* tmpl,
+                                     char** out_err) {
     if (!type_name || !type_name[0]) {
         set_err(out_err, "GTypeName cannot be empty");
         return G_TYPE_INVALID;
@@ -2924,12 +3077,44 @@ uint64_t gi_bridge_register_gtype(const char* type_name,
         }
     }
 
+    if (tmpl) {
+        if (tmpl->css_name && tmpl->css_name[0]) {
+            data->css_name = g_strdup(tmpl->css_name);
+        }
+        if (tmpl->template_resource && tmpl->template_resource[0]) {
+            data->has_template = true;
+            data->template_resource = g_strdup(tmpl->template_resource);
+        } else if (tmpl->template_bytes && tmpl->template_len > 0) {
+            data->has_template = true;
+            data->template_bytes = g_malloc(tmpl->template_len);
+            memcpy(data->template_bytes, tmpl->template_bytes, tmpl->template_len);
+            data->template_len = tmpl->template_len;
+        }
+        if (tmpl->children && tmpl->n_children > 0) {
+            data->n_children = tmpl->n_children;
+            data->children = g_new0(char*, tmpl->n_children);
+            for (size_t i = 0; i < tmpl->n_children; ++i) {
+                data->children[i] = g_strdup(tmpl->children[i]);
+            }
+        }
+        if (tmpl->internal_children && tmpl->n_internal_children > 0) {
+            data->n_internal_children = tmpl->n_internal_children;
+            data->internal_children = g_new0(char*, tmpl->n_internal_children);
+            for (size_t i = 0; i < tmpl->n_internal_children; ++i) {
+                data->internal_children[i] = g_strdup(tmpl->internal_children[i]);
+            }
+        }
+    }
+
     GTypeInfo tinfo;
     memset(&tinfo, 0, sizeof(tinfo));
     tinfo.class_size = (guint16)q.class_size;
     tinfo.class_init = dyn_class_init;
     tinfo.class_data = data;
     tinfo.instance_size = (guint16)q.instance_size;
+    if (data->has_template) {
+        tinfo.instance_init = dyn_instance_init;
+    }
 
     GType registered = g_type_register_static(parent, type_name, &tinfo, 0);
     if (registered == G_TYPE_INVALID) {
@@ -2949,6 +3134,45 @@ uint64_t gi_bridge_register_gtype(const char* type_name,
     }
 
     return (uint64_t)registered;
+}
+
+void* gi_bridge_widget_get_template_child(void* widget, uint64_t widget_gtype, const char* child_name) {
+    if (!widget || widget_gtype == G_TYPE_INVALID || !child_name) return NULL;
+    GtkWidgetGetTemplateChildFn get_child =
+        (GtkWidgetGetTemplateChildFn)dlsym(RTLD_DEFAULT, "gtk_widget_get_template_child");
+    if (!get_child) return NULL;
+    return get_child(widget, (GType)widget_gtype, child_name);
+}
+
+void* gi_bridge_gtk_closure_expression_new(uint64_t value_gtype,
+                                           GiBridgeSignalFn cb,
+                                           void* userdata,
+                                           GiBridgeDestroyFn destroy_cb,
+                                           void* const* params,
+                                           size_t n_params) {
+    GtkClosureExpressionNewFn new_fn =
+        (GtkClosureExpressionNewFn)dlsym(RTLD_DEFAULT, "gtk_closure_expression_new");
+    if (!new_fn || !cb) {
+        if (destroy_cb && userdata) destroy_cb(userdata);
+        return NULL;
+    }
+    GClosure* closure = g_closure_new_simple(sizeof(BridgeSignalClosure), NULL);
+    BridgeSignalClosure* bc = (BridgeSignalClosure*)closure;
+    bc->cb = cb;
+    bc->userdata = userdata;
+    bc->destroy_cb = destroy_cb;
+    g_closure_set_marshal(closure, bridge_signal_marshal);
+    g_closure_add_invalidate_notifier(closure, NULL, bridge_signal_invalidate);
+    return new_fn((GType)value_gtype, closure, (guint)n_params, (void**)params);
+}
+
+void gi_bridge_gtk_expression_unref(void* expr) {
+    if (!expr) return;
+    GtkExpressionUnrefFn unref_fn =
+        (GtkExpressionUnrefFn)dlsym(RTLD_DEFAULT, "gtk_expression_unref");
+    if (unref_fn) {
+        unref_fn(expr);
+    }
 }
 
 /* ---------------- GLib.Variant Helpers ---------------- */
