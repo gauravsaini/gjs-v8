@@ -91,7 +91,6 @@ struct GiContextInner {
     /// For `GObject.ParamSpec.jsobject` properties: gtype -> Vec<(kebab_name, WeakMap handle)>
     jsobject_props_by_gtype: HashMap<u64, Vec<(String, GjsValueHandle)>>,
     weakref_make_fn: Option<GjsValueHandle>,
-    weakref_deref_fn: Option<GjsValueHandle>,
     cached_null: Option<GjsValueHandle>,
     loaded_namespace_names: Vec<String>,
 }
@@ -225,7 +224,7 @@ impl GiContextState {
                 build_enum_object(ctx, namespace, item_name, gtype)
             }
             GiBridgeInfoKind::Function => {
-                self.make_gi_function(ctx, namespace, None, item_name, false)
+                self.make_gi_function(ctx, namespace, None, item_name, false, false)
             }
             GiBridgeInfoKind::Struct | GiBridgeInfoKind::Union => {
                 self.build_struct_class(ctx, namespace, item_name, gtype)
@@ -927,6 +926,7 @@ impl GiContextState {
                 Some(struct_name),
                 &mname,
                 is_method && !is_ctor,
+                false,
             )?;
             if is_method && !is_ctor {
                 let _ = proto.set_property(&mname, &fn_val);
@@ -1698,6 +1698,7 @@ impl GiContextState {
                 Some(obj_name),
                 &mname,
                 is_method && !is_ctor,
+                true,
             )?;
             if is_method && !is_ctor {
                 let _ = proto.set_property(&mname, &fn_val);
@@ -1721,6 +1722,29 @@ impl GiContextState {
                 "<gjs-gtk-widget-iter>",
             )?;
             let _ = ctx.call(&install_iter, None, &[&proto]);
+        } else if namespace == "Gio" && obj_name == "SimpleAction" && ctx.info().has_fast_api() {
+            if let Ok(fast_act_null) = ctx.make_fast_void_method(
+                "__gjs_activate_null",
+                CLASS_TAG_GOBJECT,
+                |ptr| unsafe { gi_bridge_gaction_activate_null(ptr, std::ptr::null_mut()) },
+            ) {
+                if let Ok(slow_act) = proto.get_property("activate") {
+                    if let Ok(wrap_act) = ctx.eval_script(
+                        r#"(function(proto, fastNull, slowAct) {
+                            proto.__gjs_activate_null = fastNull;
+                            proto.activate = function activate(parameter) {
+                                if (parameter === null || parameter === undefined) {
+                                    return this.__gjs_activate_null();
+                                }
+                                return slowAct.call(this, parameter);
+                            };
+                        })"#,
+                        "<gjs-fast-action-activate>",
+                    ) {
+                        let _ = ctx.call(&wrap_act, None, &[&proto, &fast_act_null, &slow_act]);
+                    }
+                }
+            }
         } else if namespace == "Gio" && obj_name == "DBusConnection" {
             let gi_own = self.clone();
             let f_own = ctx.make_function("own_name", move |inv| {
@@ -1785,12 +1809,26 @@ impl GiContextState {
             );
         }
 
+        let has_fast_api = ctx.info().has_fast_api();
+        let t_bool = unsafe { gi_bridge_gtype_boolean() };
+        let t_int = unsafe { gi_bridge_gtype_int() };
+        let t_double = unsafe { gi_bridge_gtype_double() };
+
         for (kebab, readable, writable) in props {
+            if !readable && !writable {
+                continue;
+            }
             let c_kebab = CString::new(kebab.as_str()).unwrap_or_default();
-            let pspec_addr = unsafe { gi_bridge_gobject_find_pspec(gtype, c_kebab.as_ptr()) } as usize;
+            let pspec_ptr = unsafe { gi_bridge_gobject_find_pspec(gtype, c_kebab.as_ptr()) };
+            let pspec_addr = pspec_ptr as usize;
             if pspec_addr == 0 {
                 continue;
             }
+            let val_type = if has_fast_api {
+                unsafe { gi_bridge_pspec_value_type(pspec_ptr) }
+            } else {
+                0
+            };
 
             let snake = kebab_to_snake(&kebab);
             let camel = kebab_to_camel(&kebab);
@@ -1806,6 +1844,51 @@ impl GiContextState {
                 if matches!(alias.as_str(), "constructor" | "__proto__" | "prototype") {
                     continue;
                 }
+
+                // ABI v3 zero-handle direct C fast accessors for bool / i32 / f64 properties!
+                if has_fast_api && (val_type == t_bool || val_type == t_int || val_type == t_double) {
+                    let c_alias = CString::new(alias.as_str()).unwrap_or_default();
+                    let st = unsafe {
+                        if val_type == t_bool {
+                            (ctx.vt().object_define_fast_bool_accessor)(
+                                ctx.raw(),
+                                proto.raw(),
+                                c_alias.as_ptr(),
+                                CLASS_TAG_GOBJECT,
+                                if readable { Some(gi_bridge_gobject_get_bool_fast) } else { None },
+                                if writable { Some(gi_bridge_gobject_set_bool_fast) } else { None },
+                                pspec_ptr,
+                                None,
+                            )
+                        } else if val_type == t_int {
+                            (ctx.vt().object_define_fast_i32_accessor)(
+                                ctx.raw(),
+                                proto.raw(),
+                                c_alias.as_ptr(),
+                                CLASS_TAG_GOBJECT,
+                                if readable { Some(gi_bridge_gobject_get_i32_fast) } else { None },
+                                if writable { Some(gi_bridge_gobject_set_i32_fast) } else { None },
+                                pspec_ptr,
+                                None,
+                            )
+                        } else {
+                            (ctx.vt().object_define_fast_f64_accessor)(
+                                ctx.raw(),
+                                proto.raw(),
+                                c_alias.as_ptr(),
+                                CLASS_TAG_GOBJECT,
+                                if readable { Some(gi_bridge_gobject_get_f64_fast) } else { None },
+                                if writable { Some(gi_bridge_gobject_set_f64_fast) } else { None },
+                                pspec_ptr,
+                                None,
+                            )
+                        }
+                    };
+                    if st == GjsStatus::Ok {
+                        continue;
+                    }
+                }
+
                 let gi_g = self.clone();
                 let getter = if readable {
                     Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
@@ -1876,10 +1959,22 @@ impl GiContextState {
         owner: Option<&str>,
         func_name: &str,
         is_method: bool,
+        is_gobject_owner: bool,
     ) -> EngineResult<JsValue> {
         let c_ns = CString::new(namespace).unwrap_or_default();
         let c_owner = owner.map(|s| CString::new(s).unwrap_or_default());
         let c_fn = CString::new(func_name).unwrap_or_default();
+
+        // ABI v3 V8 Fast API (`v8::CFunction`) & zero-handle SpiderMonkey fast path
+        // for zero-arg non-throwing INT64 GI leaf functions (e.g. GLib.get_monotonic_time, GLib.get_real_time)
+        if !is_method && owner.is_none() && ctx.info().has_fast_api() {
+            if let Some(raw_fn) = unsafe { gi_bridge_get_fast_i64_0_fn_ptr(c_ns.as_ptr(), c_fn.as_ptr()) } {
+                let safe_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(raw_fn) };
+                if let Ok(fast_val) = ctx.make_fast_i64_0(func_name, safe_fn) {
+                    return Ok(fast_val);
+                }
+            }
+        }
 
         // Precompile & cache GI function descriptor ONCE at wrapper creation time!
         let cfn_ptr = unsafe {
@@ -1894,6 +1989,23 @@ impl GiContextState {
         let has_async = unsafe { gi_bridge_compiled_has_async_cb(cfn_ptr) };
         let needs_mainloop_drain = (namespace == "GLib" && owner == Some("MainLoop") && func_name == "run")
             || ((namespace == "Gio" || namespace == "Gtk") && owner == Some("Application") && func_name == "run");
+
+        // ABI v3 zero-handle fast void method for 0-arg non-throwing void GObject methods
+        if is_method && is_gobject_owner && !has_out && !has_async && !needs_mainloop_drain && ctx.info().has_fast_api() {
+            if let Some(ref c_own) = c_owner {
+                let raw_fn = unsafe {
+                    gi_bridge_get_fast_void_method_0_fn_ptr(c_ns.as_ptr(), c_own.as_ptr(), c_fn.as_ptr())
+                };
+                if !raw_fn.is_null() {
+                    let fn_addr = raw_fn as usize;
+                    if let Ok(fast_m) = ctx.make_fast_void_method(func_name, CLASS_TAG_GOBJECT, move |ptr| unsafe {
+                        gi_bridge_invoke_fast_void_method_0(ptr, fn_addr as *mut c_void);
+                    }) {
+                        return Ok(fast_m);
+                    }
+                }
+            }
+        }
 
         let fn_display = func_name.to_string();
         let gi = self.clone();
@@ -3087,24 +3199,38 @@ impl GiContextState {
         Ok(())
     }
 
-    fn ensure_weakref_helpers(&self, ctx: &EngineContext) -> EngineResult<(GjsValueHandle, GjsValueHandle, GjsValueHandle)> {
+    fn ensure_weakref_helpers(&self, ctx: &EngineContext) -> EngineResult<(GjsValueHandle, GjsValueHandle)> {
         {
             let inner = self.inner.borrow();
-            if let (Some(m), Some(d), Some(n)) = (inner.weakref_make_fn, inner.weakref_deref_fn, inner.cached_null) {
-                return Ok((m, d, n));
+            if let (Some(w), Some(n)) = (inner.weakref_make_fn, inner.cached_null) {
+                return Ok((w, n));
             }
         }
-        let make_fn = ctx.eval_script("(function(o) { return new WeakRef(o); })", "<gjs-wr-make>")?;
-        let deref_fn = ctx.eval_script("(function(w) { return w.deref(); })", "<gjs-wr-deref>")?;
+        // Fused WeakRef emitter wrapper: eliminates the second C->JS roundtrip per signal emission
+        // while keeping zero strong-ref cycles between GObject GClosure and JS wrapper.
+        let wrap_fn = ctx.eval_script(
+            r#"(function(cb, emitter) {
+                const wr = new WeakRef(emitter);
+                return function(p1, p2, p3) {
+                    const self = wr.deref();
+                    switch (arguments.length) {
+                        case 0: return cb(self);
+                        case 1: return cb(self, p1);
+                        case 2: return cb(self, p1, p2);
+                        case 3: return cb(self, p1, p2, p3);
+                        default: return cb(self, ...arguments);
+                    }
+                };
+            })"#,
+            "<gjs-sig-wrap>",
+        )?;
         let null_v = ctx.null()?;
-        let mh = make_fn.into_raw();
-        let dh = deref_fn.into_raw();
+        let wh = wrap_fn.into_raw();
         let nh = null_v.into_raw();
         let mut inner = self.inner.borrow_mut();
-        inner.weakref_make_fn = Some(mh);
-        inner.weakref_deref_fn = Some(dh);
+        inner.weakref_make_fn = Some(wh);
         inner.cached_null = Some(nh);
-        Ok((mh, dh, nh))
+        Ok((wh, nh))
     }
 
     fn connect_signal_js(
@@ -3120,9 +3246,8 @@ impl GiContextState {
             ctx_weak: WeakEngineContext,
             gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
             cb_handle: GjsValueHandle,
+            wrapped_cb_handle: GjsValueHandle,
             emitter_ptr: *mut c_void,
-            emitter_weakref: GjsValueHandle,
-            deref_fn: GjsValueHandle,
             cached_null_h: GjsValueHandle,
         }
 
@@ -3131,8 +3256,8 @@ impl GiContextState {
                 if let Some(ctx) = self.ctx_weak.upgrade() {
                     unsafe {
                         (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
-                        if self.emitter_weakref != GJS_VALUE_HANDLE_INVALID {
-                            (ctx.vt().value_release)(ctx.raw(), self.emitter_weakref);
+                        if self.wrapped_cb_handle != GJS_VALUE_HANDLE_INVALID {
+                            (ctx.vt().value_release)(ctx.raw(), self.wrapped_cb_handle);
                         }
                     }
                 }
@@ -3160,42 +3285,29 @@ impl GiContextState {
             };
             let vt = ctx.vt();
             let raw_ctx = ctx.raw();
+
+            let use_fused = state.wrapped_cb_handle != GJS_VALUE_HANDLE_INVALID
+                && !slice.is_empty()
+                && slice[0].tag == GiBridgeValTag::GObject
+                && slice[0].ptr_val == state.emitter_ptr;
+
+            let call_fn = if use_fused {
+                state.wrapped_cb_handle
+            } else {
+                state.cb_handle
+            };
+            let param_slice = if use_fused { &slice[1..] } else { slice };
+
             let mut raw_handles = [GJS_VALUE_HANDLE_INVALID; 16];
             let mut owned_handles = [GJS_VALUE_HANDLE_INVALID; 16];
             let mut argc = 0usize;
             let mut n_owned = 0usize;
 
-            for pv in slice {
+            for pv in param_slice {
                 if pv.tag == GiBridgeValTag::Null && state.cached_null_h != GJS_VALUE_HANDLE_INVALID {
                     raw_handles[argc] = state.cached_null_h;
                     argc += 1;
                     continue;
-                }
-                if pv.tag == GiBridgeValTag::GObject
-                    && pv.ptr_val == state.emitter_ptr
-                    && state.emitter_weakref != GJS_VALUE_HANDLE_INVALID
-                {
-                    let mut deref_h = GJS_VALUE_HANDLE_INVALID;
-                    let wr_arg = [state.emitter_weakref];
-                    let st = (vt.value_call)(
-                        raw_ctx,
-                        state.deref_fn,
-                        GJS_VALUE_HANDLE_INVALID,
-                        1,
-                        wr_arg.as_ptr(),
-                        &mut deref_h,
-                    );
-                    if st == GjsStatus::Ok && deref_h != GJS_VALUE_HANDLE_INVALID {
-                        let kind = (vt.value_typeof)(raw_ctx, deref_h);
-                        if kind != GjsValueKind::Undefined && kind != GjsValueKind::Invalid {
-                            raw_handles[argc] = deref_h;
-                            owned_handles[n_owned] = deref_h;
-                            n_owned += 1;
-                            argc += 1;
-                            continue;
-                        }
-                        (vt.value_release)(raw_ctx, deref_h);
-                    }
                 }
                 if let Ok(jv) = gi.bridge_val_to_js(&ctx, pv) {
                     let h = jv.into_raw();
@@ -3206,10 +3318,11 @@ impl GiContextState {
                 }
             }
 
+            let want_ret = !out_ret.is_null();
             let mut out_h = GJS_VALUE_HANDLE_INVALID;
             let st = (vt.value_call)(
                 raw_ctx,
-                state.cb_handle,
+                call_fn,
                 GJS_VALUE_HANDLE_INVALID,
                 argc,
                 if argc == 0 {
@@ -3217,7 +3330,7 @@ impl GiContextState {
                 } else {
                     raw_handles.as_ptr()
                 },
-                &mut out_h,
+                if want_ret { &mut out_h } else { std::ptr::null_mut() },
             );
             for h in &owned_handles[..n_owned] {
                 (vt.value_release)(raw_ctx, *h);
@@ -3225,14 +3338,12 @@ impl GiContextState {
 
             if st == GjsStatus::Ok {
                 let _ = ctx.drain_microtasks();
-                if out_h != GJS_VALUE_HANDLE_INVALID {
-                    if !out_ret.is_null() {
-                        let kind = (vt.value_typeof)(raw_ctx, out_h);
-                        if kind != GjsValueKind::Undefined {
-                            if let Ok(rv) = ctx.wrap_retained(out_h) {
-                                if let Ok((bv, _keep)) = gi.js_to_bridge_val(&rv) {
-                                    *out_ret = bv;
-                                }
+                if want_ret && out_h != GJS_VALUE_HANDLE_INVALID {
+                    let kind = (vt.value_typeof)(raw_ctx, out_h);
+                    if kind != GjsValueKind::Undefined {
+                        if let Ok(rv) = ctx.wrap_retained(out_h) {
+                            if let Ok((bv, _keep)) = gi.js_to_bridge_val(&rv) {
+                                *out_ret = bv;
                             }
                         }
                     }
@@ -3249,36 +3360,36 @@ impl GiContextState {
             }
         }
 
-        let (emitter_weakref, deref_fn, cached_null_h) = match self.ensure_weakref_helpers(ctx) {
-            Ok((make_h, deref_h, null_h)) => {
-                let mut wr_h = GJS_VALUE_HANDLE_INVALID;
-                let arg = [emitter_js.raw()];
+        let cb_raw = cb_fn.into_raw();
+        let (wrapped_cb_handle, cached_null_h) = match self.ensure_weakref_helpers(ctx) {
+            Ok((wrap_h, null_h)) => {
+                let mut wcb_h = GJS_VALUE_HANDLE_INVALID;
+                let args = [cb_raw, emitter_js.raw()];
                 let st = unsafe {
                     (ctx.vt().value_call)(
                         ctx.raw(),
-                        make_h,
+                        wrap_h,
                         GJS_VALUE_HANDLE_INVALID,
-                        1,
-                        arg.as_ptr(),
-                        &mut wr_h,
+                        2,
+                        args.as_ptr(),
+                        &mut wcb_h,
                     )
                 };
                 if st == GjsStatus::Ok {
-                    (wr_h, deref_h, null_h)
+                    (wcb_h, null_h)
                 } else {
-                    (GJS_VALUE_HANDLE_INVALID, GJS_VALUE_HANDLE_INVALID, null_h)
+                    (GJS_VALUE_HANDLE_INVALID, null_h)
                 }
             }
-            Err(_) => (GJS_VALUE_HANDLE_INVALID, GJS_VALUE_HANDLE_INVALID, GJS_VALUE_HANDLE_INVALID),
+            Err(_) => (GJS_VALUE_HANDLE_INVALID, GJS_VALUE_HANDLE_INVALID),
         };
 
         let state = Box::new(SignalCbState {
             ctx_weak: ctx.downgrade(),
             gi_weak: Rc::downgrade(&self.inner),
-            cb_handle: cb_fn.into_raw(),
+            cb_handle: cb_raw,
+            wrapped_cb_handle,
             emitter_ptr: gobj,
-            emitter_weakref,
-            deref_fn,
             cached_null_h,
         });
         let raw_state = Box::into_raw(state) as *mut c_void;

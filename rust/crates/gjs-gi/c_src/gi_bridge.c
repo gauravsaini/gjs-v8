@@ -2052,6 +2052,13 @@ void gi_bridge_invoke_fast_void_method_0(void* native_ptr, void* fn_ptr) {
     }
 }
 
+void gi_bridge_gaction_activate_null(void* obj, void* unused) {
+    (void)unused;
+    if (G_LIKELY(obj != NULL)) {
+        g_action_activate(G_ACTION(obj), NULL);
+    }
+}
+
 uint64_t gi_bridge_pspec_value_type(void* pspec_ptr) {
     if (!pspec_ptr) return (uint64_t)G_TYPE_INVALID;
     GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
@@ -2319,14 +2326,17 @@ static void bridge_signal_marshal(GClosure* closure,
         gvalue_to_bval_ex(&param_values[i], &params[i], true);
     }
 
+    bool has_ret = (return_value != NULL && G_IS_VALUE(return_value));
     GiBridgeVal ret;
-    ret.tag = GI_BVAL_VOID;
-    ret.owned = false;
-    ret.str_val = NULL;
-    ret.ptr_val = NULL;
-    bc->cb(bc->userdata, params, n, &ret);
+    if (has_ret) {
+        ret.tag = GI_BVAL_VOID;
+        ret.owned = false;
+        ret.str_val = NULL;
+        ret.ptr_val = NULL;
+    }
+    bc->cb(bc->userdata, params, n, has_ret ? &ret : NULL);
 
-    if (return_value && G_IS_VALUE(return_value) && ret.tag != GI_BVAL_VOID) {
+    if (has_ret && ret.tag != GI_BVAL_VOID) {
         GValue tmp = G_VALUE_INIT;
         if (bval_to_gvalue(&ret, G_VALUE_TYPE(return_value), &tmp)) {
             g_value_copy(&tmp, return_value);
@@ -2334,7 +2344,7 @@ static void bridge_signal_marshal(GClosure* closure,
         }
     }
 
-    if (ret.owned || (ret.tag == GI_BVAL_BOXED && ret.str_val)) {
+    if (has_ret && (ret.owned || (ret.tag == GI_BVAL_BOXED && ret.str_val))) {
         gi_bridge_val_clear(&ret);
     }
 }

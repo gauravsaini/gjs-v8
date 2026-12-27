@@ -173,6 +173,7 @@ void* gi_bridge_get_fast_void_method_0_fn_ptr(const char* ns,
                                               const char* owner_name,
                                               const char* func_name);
 void gi_bridge_invoke_fast_void_method_0(void* native_ptr, void* fn_ptr);
+void gi_bridge_gaction_activate_null(void* obj, void* unused);
 uint64_t gi_bridge_pspec_value_type(void* pspec);
 bool gi_bridge_gobject_get_bool_fast(void* obj, void* pspec);
 void gi_bridge_gobject_set_bool_fast(void* obj, bool value, void* pspec);
