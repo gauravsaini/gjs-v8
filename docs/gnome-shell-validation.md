@@ -1,6 +1,6 @@
 # GJS-V8 Live GNOME Shell 49 Readiness Validation Report
 
-Generated: `2026-12-27 17:16:33 AEDT`
+Generated: `2026-12-27 22:42:53 AEDT`
 
 ## 1. Reference Environment
 
@@ -20,40 +20,40 @@ All tests run non-destructively with `GSETTINGS_BACKEND=memory`, `GDK_BACKEND=x1
 
 | Check | Description | `/usr/bin/gjs` 1.86 | `gjs-v8` (V8) | `gjs-v8` (SpiderMonkey) | Notes |
 |---|---|---|---|---|---|
-| `Shell-1a` | Meta/Clutter/Cogl/Mtk/Shell/St-17 typelibs, enums, classes & subclasses | **PASS** (120.8 ms) | **FAIL** (184.5 ms) | **FAIL** (129.5 ms) | v8: `line 13: expected 'MTK_RECT_DICT=10,20,300,400' got 'MTK_RECT_DICT=0,0,0,0'`; spidermonkey: `line 13: expected 'MTK_RECT_DICT=10,20,300,400' got 'MTK_RECT_DICT=0,0,0,0'` |
-| `Shell-1b` | Headless Mutter 17 MetaContext + real St.Label & St.BoxLayout | **PASS** (192.7 ms) | **PASS** (228.1 ms) | **PASS** (194.3 ms) | Exact oracle parity |
-| `Shell-2a` | Real org.gnome.Extensions.{src,data}.gresource & GTK4 ExtensionRow | **PASS** (252.8 ms) | **PASS** (288.1 ms) | **PASS** (253.0 ms) | Exact oracle parity |
-| `Shell-2b` | Real libshell-17.so core JS (params, signalTracker, extensionUtils, Extension) | **PASS** (54.8 ms) | **PASS** (59.5 ms) | **PASS** (30.7 ms) | Exact oracle parity |
+| `Shell-1a` | Meta/Clutter/Cogl/Mtk/Shell/St-17 typelibs, enums, classes & subclasses | **PASS** (122.1 ms) | **PASS** (186.3 ms) | **PASS** (137.9 ms) | Exact oracle parity |
+| `Shell-1b` | Headless Mutter 17 MetaContext + real St.Label & St.BoxLayout | **PASS** (195.9 ms) | **PASS** (238.1 ms) | **PASS** (214.5 ms) | Exact oracle parity |
+| `Shell-2a` | Real org.gnome.Extensions.{src,data}.gresource & GTK4 ExtensionRow | **PASS** (259.1 ms) | **PASS** (385.6 ms) | **PASS** (315.4 ms) | Exact oracle parity |
+| `Shell-2b` | Real libshell-17.so core JS (params, signalTracker, extensionUtils, Extension) | **PASS** (60.2 ms) | **PASS** (62.6 ms) | **PASS** (33.9 ms) | Exact oracle parity |
 
 ## 3. Shell-3 — All 20 Real Installed GNOME 49 `extension.js` Files
 
 - **Total discovered**: **20** extensions (`19` user + `1` system; `1` pre-GNOME-45 legacy `bigSur-StatusArea@korpsvart`)
-- **ESM Load + `Extension` Instantiation**: Oracle **16/20** | **V8 15/16** of oracle-loading (`17/20` total) | **SpiderMonkey 15/16** of oracle-loading (`17/20` total)
+- **ESM Load + `Extension` Instantiation**: Oracle **16/20** | **V8 16/16** of oracle-loading (`18/20` total) | **SpiderMonkey 16/16** of oracle-loading (`18/20` total)
 - **Headless `enable()`/`disable()` Lifecycle**: Oracle **5/20** | **V8 5/5** | **SpiderMonkey 5/5**
-- **Exact Stage Parity vs Oracle (all 20)**: **V8 17/20** | **SpiderMonkey 17/20**
+- **Exact Stage Parity vs Oracle (all 20)**: **V8 18/20** | **SpiderMonkey 18/20**
 
 | Extension UUID | Origin | `/usr/bin/gjs` 1.86 | `gjs-v8` (V8) | `gjs-v8` (SM) | Notes |
 |---|---|---|---|---|---|
 | `CoverflowAltTab@palatis.blogspot.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of null (reading 'connect')) |
 | `Vitals@CoreCoding.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
-| `appindicatorsupport@rgcjonas.gmail.com` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: Error: undefined has no method named read) |
+| `appindicatorsupport@rgcjonas.gmail.com` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: TypeError: Gio.DBus.session.watch_name is not a function) |
 | `bigSur-StatusArea@korpsvart` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: TypeError: Cannot read properties of undefined (reading 'main')) |
-| `blur-my-shell@aunetx` | user | **LOAD_ONLY** | **FAIL** | **FAIL** | V8: `Uncaught exception: TypeError: Cannot read properties of undefined (reading 'tweener')`; SM: `Uncaught exception: file:///home/gsai/.local/share/gnome-shell/extensions/blur-my-shell@aunetx/components/appfolders.js:9: can't access property "twee` |
+| `blur-my-shell@aunetx` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
 | `caffeine@patapon.info` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 | `clipboard-indicator@tudmotu.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
-| `compiz-alike-magic-lamp-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (148.4ms) |
-| `compiz-windows-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (150.6ms) |
+| `compiz-alike-magic-lamp-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (265.4ms) |
+| `compiz-windows-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (269.0ms) |
 | `dash2dock-lite@icedman.github.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot set properties of undefined (setting 'reactive')) |
 | `focused-window-dbus@flexagoon.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 | `freon@UshakovVasilii_Github.yahoo.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
 | `gnome-ui-tune@itstime.tech` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of null (reading 'ease')) |
 | `just-perfection-desktop@just-perfection` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: bannerBin.get_y_align is not a function) |
 | `keylightd-control@jmylchreest.github.io` | user | **FAIL** | **LOAD_ONLY** | **LOAD_ONLY** | V8: `loaded; enable() SIGSEGV (rc=139)`; SM: `loaded; enable() SIGSEGV (rc=139)` |
-| `notification-configurator@exposedcat` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (149.9ms) |
+| `notification-configurator@exposedcat` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (284.7ms) |
 | `space-bar@luchrioh` | user | **FAIL** | **LOAD_ONLY** | **LOAD_ONLY** | V8: `loaded; enable() SIGSEGV (rc=139)`; SM: `loaded; enable() SIGSEGV (rc=139)` |
-| `super-key@tommimon.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (152.4ms) |
-| `user-theme@gnome-shell-extensions.gcampax.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (137.5ms) |
-| `snapd-prompting@canonical.com` | system | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of undefined (reading 'gobject_prototype_symbol')) |
+| `super-key@tommimon.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (282.9ms) |
+| `user-theme@gnome-shell-extensions.gcampax.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (277.7ms) |
+| `snapd-prompting@canonical.com` | system | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 
 ## 4. Shell-4 — Real Ubuntu GNOME Shell 49 `nm -D -u` `gjs_*` Symbol Audit
 
@@ -74,10 +74,10 @@ Ubuntu 25.10's `/usr/bin/gnome-shell` (`6` imports) and `/usr/lib/gnome-shell/li
 | `gjs_profiler_start` | `/usr/bin/gnome-shell` | **YES** | **YES** |
 | `gjs_profiler_stop` | `/usr/bin/gnome-shell` | **YES** | **YES** |
 
-## 5. Standalone Regression Test & Remaining Gaps
+## 5. Standalone Regression Test & Gap Resolution
 
 - **Standalone regression (`tests/shell/test_gnome_shell49_lifecycle.mjs`)**: Verifies GNOME Shell 49 `Extension`, `SignalTracker`, `TransientSignalHolder`, `InjectionManager`, and `GObject.registerClass` subclassing lifecycle. Passes on `/usr/bin/gjs`, V8, and SpiderMonkey with zero GLib/GObject warnings.
-- **Remaining minor gaps vs `/usr/bin/gjs` 1.86.0**:
-  1. `new Mtk.Rectangle({ x, y, width, height })` initializes fields to `0` when the boxed struct also exposes a positional C constructor (`mtk_rectangle_new`); field mutation (`r.x = 5`) works on both engines.
-  2. Legacy `imports.tweener.tweener` (referenced by `blur-my-shell@aunetx/components/appfolders.js`) is not bundled.
-  3. Private `imports._gi.{gobject_prototype_symbol, hook_up_vfunc_symbol}` (used by `InjectionManager.overrideMethod` for `vfunc_*` hooks) is not exposed.
+- **Previously tracked GNOME Shell 49 gaps — all resolved (0 remaining vs `/usr/bin/gjs` 1.86.0)**:
+  1. `new Mtk.Rectangle({ x, y, width, height })` now initializes boxed struct fields from plain JS dictionaries even when the struct also exposes a positional C constructor (`mtk_rectangle_new`).
+  2. Legacy `imports.tweener.tweener` (referenced by `blur-my-shell@aunetx/components/appfolders.js`) is implemented in `gjs-runtime`, bringing extension load parity to 16/16 oracle-loading extensions.
+  3. Private `imports._gi.{gobject_prototype_symbol, hook_up_vfunc_symbol}` and `GObject.Object.prototype[hook_up_vfunc_symbol]` are exposed for `InjectionManager.overrideMethod` `vfunc_*` hooks.

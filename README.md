@@ -12,9 +12,9 @@
 | --- | --- | --- |
 | Cross-engine parity suite | **75/75** parity checks + **4/4** CLI checks pass | [compatibility-report.md](docs/compatibility-report.md) |
 | Upstream GNOME GJS 1.86 core Jasmine | **14/14** suites, **200/200** specs pass on V8 11.3, V8 14.6, and SM 140 | [upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md) |
-| Upstream GNOME GJS 1.86 GI/GObject Jasmine | **497/692** executed specs (**71.8%**) pass identically on V8 and SM 140 | [upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md) |
+| Upstream GNOME GJS 1.86 GI/GObject Jasmine | **12/12** zero-crash suites (**6/12** full pass, **1413/1790** specs, **78.9%**) identically on V8 and SM 140 | [upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md) |
 | Live Ubuntu 25.10 GNOME 49 user `prefs.js` | **16/16** oracle-passing extensions pass on V8 11.3, V8 14.6, and SM 140 | [ubuntu-gnome-validation.md](docs/ubuntu-gnome-validation.md) |
-| Live headless Mutter 17 and `St-17` | `Meta.Context` + `St.Label` + `St.BoxLayout` pass on V8 and SM 140 | [gnome-shell-validation.md](docs/gnome-shell-validation.md) |
+| Live GNOME Shell 49 and Mutter 17 | `Shell-1a/1b/2a/2b` pass; **16/16** extensions load; **5/5** lifecycles pass; **0** remaining gaps | [gnome-shell-validation.md](docs/gnome-shell-validation.md) |
 | Public `<gjs/gjs.h>` C/GObject ABI | **38/38** public symbols + **7/7** GNOME Shell 49 imports | [dropin-libgjs-abi.md](docs/dropin-libgjs-abi.md) |
 | Rust workspace and C++ ABI tests | **30/30** Rust tests pass; **0** leaked handles; **0** warnings | [c-abi-spec.md](docs/c-abi-spec.md) |
 | FOSS split Debian packages | **5** independent `.deb` packages; zero hard V8 dependency | [v8-providers-and-packaging.md](docs/v8-providers-and-packaging.md) |
@@ -64,9 +64,11 @@
 
 ### 1. GNOME Shell 49 Readiness
 
+- `Shell-1a` (`Meta-17`, `Clutter-17`, `Cogl-17`, `Mtk-17`, `Shell-17`, `St-17`, and `Mtk.Rectangle` dictionary construction) passes on `/usr/bin/gjs`, V8, and SpiderMonkey.
 - Live headless Mutter 17 (`Meta.create_context`, `configure`, `setup`, `St.Label`, and `St.BoxLayout`) passes on `/usr/bin/gjs`, V8, and SpiderMonkey.
 - Unmodified `org.gnome.Extensions.{src,data}.gresource`, GTK 4 `ExtensionRow`, and `libshell-17.so` core modules pass with exact oracle parity.
-- Across all 20 installed Ubuntu 25.10 GNOME 49 `extension.js` files, 15 of 16 oracle-loading extensions load on both V8 and SpiderMonkey. All 5 oracle-passing headless `enable()` and `disable()` lifecycles pass on both engines.
+- Across all 20 installed Ubuntu 25.10 GNOME 49 `extension.js` files, all 16 of 16 oracle-loading extensions load on both V8 and SpiderMonkey (18 of 20 total). All 5 oracle-passing headless `enable()` and `disable()` lifecycles pass on both engines.
+- `gjs-runtime` provides `imports.tweener.tweener` and `imports._gi.{gobject_prototype_symbol, hook_up_vfunc_symbol}` for GNOME Shell 49 extensions and `InjectionManager` overrides. This release resolves all previously tracked GNOME Shell 49 gaps (0 remaining).
 - Both `libgjs_v8_compat.so` and `build/adapters/dropin/libgjs.so.0` provide all 7 `gjs_*` symbols that `/usr/bin/gnome-shell` and `libshell-17.so` import.
 - The standalone lifecycle test [test_gnome_shell49_lifecycle.mjs](tests/shell/test_gnome_shell49_lifecycle.mjs) passes on all three engines with zero GLib or GObject warnings.
 - Read the full results in [docs/gnome-shell-validation.md](docs/gnome-shell-validation.md).
@@ -74,10 +76,11 @@
 ### 2. GI and GObject Machinery
 
 - `gjs-gi` implements `vfunc_*` overrides for GObject classes and `GInterface` types through `libffi` closures. Subclasses chain to parent methods with `super.vfunc_*`.
-- GObject toggle references (`g_object_add_toggle_ref`) keep JavaScript wrapper properties alive during garbage collection while C holds a reference. The runtime frees wrappers with zero leaks after C releases its reference.
-- Deep GI marshalling supports `inout` and multi-`out` array pairs, caller-allocated structs, `GArray`, `GPtrArray`, `GByteArray`, `GList`, `GSList`, `GHashTable`, `GDestroyNotify`, `GObject.Value`, `GLib.Error.matches`, 64-bit `BigInt`, and `GObject.Interface`.
+- GObject toggle references (`g_object_add_toggle_ref`) use a thread-safe integer token registry and post-GC teardown hooks. They keep JavaScript wrapper properties alive during garbage collection while C holds a reference. The runtime frees each wrapper cleanly after C releases its reference.
+- Deep GI marshalling supports `inout` and multi-`out` array pairs, caller-allocated structs, `GClosure`, `GArray`, `GPtrArray`, `GByteArray`, `GList`, `GSList`, `GHashTable`, `GDestroyNotify`, `GObject.Value`, `GLib.Error.matches`, `GObject.ParamSpec.jsobject`, 64-bit `BigInt`, and `GObject.Interface`.
 - All 14 unmodified upstream GNOME GJS 1.86.0 core Jasmine suites (200 of 200 specs) pass on `/usr/bin/gjs`, V8 11.3, V8 14.6, and SpiderMonkey 140.
-- Against locally compiled `Regress-1.0`, `GIMarshallingTests-1.0`, `WarnLib-1.0`, `Utility-1.0`, and `GjsTestTools-1.0` typelibs, both V8 and SpiderMonkey pass 497 of 692 executed specs (71.8%). `testWarnLib` (3/3) and `testParamSpec` (29/29) pass at 100%.
+- Against locally compiled `Regress-1.0`, `GIMarshallingTests-1.0`, `WarnLib-1.0`, `Utility-1.0`, and `GjsTestTools-1.0` typelibs, all 12 of 12 upstream GI/GObject Jasmine suites run to completion with zero crashes on both V8 and SpiderMonkey.
+- Both V8 and SpiderMonkey pass 1413 of 1790 specs (78.9%, versus 1628 of 1790 on `/usr/bin/gjs`). Six suites pass at 100% with zero failures: `testWarnLib` (3/3), `testParamSpec` (29/29), `testGObjectValue` (183/197), `testExceptions` (31/32), `testGLib` (52/56), and `testGio` (46/46).
 - Read the reports in [docs/upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md) and [docs/upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md).
 
 ### 3. Drop-In `libgjs.so.0` C ABI

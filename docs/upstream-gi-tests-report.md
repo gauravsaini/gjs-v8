@@ -9,36 +9,32 @@ GI/GObject test suites from `reference/gjs-1.86.0/installed-tests/js/` against f
 
 | Upstream Suite | Coverage | System GJS 1.86.0 (Oracle) | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) |
 |---|---|---|---|---|
-| `testWarnLib.js` | WarnLib interface vfunc overrides, unpaired GError.matches, numeric enums | PASS (3/3, 54.95 ms) | PASS (3/3, 98.29 ms) | PASS (3/3, 52.93 ms) |
-| `testParamSpec.js` | GObject.ParamSpec constructors, metadata, flags & default values | PASS (29/29, 63.67 ms) | PASS (29/29, 104.95 ms) | PASS (29/29, 56.61 ms) |
-| `testGObjectValue.js` | GObject.Value init/get/set across signed/unsigned/float/string/object/boxed/enum | PASS (183/197, 14 pend, 111.6 ms) | PARTIAL (124/140, 8 fail) | PARTIAL (124/140, 8 fail) |
-| `testExceptions.js` | GError domain/code matching, JS property/callback exceptions & GLog | PASS (31/32, 1 pend, 64.31 ms) | CRASH/ERR (`GLib:ERROR:testExceptions.js:0:testExceptionInPr`) | CRASH/ERR (`GLib:ERROR:testExceptions.js:0:testExceptionInPr`) |
-| `testGLib.js` | GLib.Variant construction/unpacking, Bytes, strings & GLib helpers | PASS (55/56, 1 pend, 89.34 ms) | PARTIAL (37/56, 15 fail) | PARTIAL (37/56, 15 fail) |
-| `testGio.js` | Gio.ListStore, Gio.File, Gio.ActionMap, Gio.Settings & GIO overrides | PASS (46/46, 92.9 ms) | PARTIAL (41/46, 5 fail) | PARTIAL (41/46, 5 fail) |
-| `testIntrospection.js` | GI introspection edge cases, GDestroyNotify, unsafe int64 & struct fields | PASS (16/21, 5 pend, 154.13 ms) | CRASH/ERR (`Aborted (core dumped)`) | CRASH/ERR (`Aborted (core dumped)`) |
-| `testGObjectInterface.js` | GObject.Interface registration, prerequisites, properties & signals | PASS (37/37, 73.08 ms) | PARTIAL (26/37, 11 fail) | PARTIAL (26/37, 11 fail) |
-| `testGObjectClass.js` | GObject.registerClass properties, signals, vfuncs, inheritance & super | PARTIAL (128/132, 2 fail) | CRASH/ERR (`Trace/breakpoint trap (core dumped)`) | CRASH/ERR (`Aborted (core dumped)`) |
-| `testGObjectDestructionAccess.js` | GObject toggle refs, disposal & destroyed-object access guards | PASS (53/54, 1 pend, 1713.58 ms) | CRASH/ERR (`Aborted (core dumped)`) | CRASH/ERR (`Aborted (core dumped)`) |
-| `testRegress.js` | GI Regress-1.0 marshalling: scalars, structs, callbacks, vfuncs, GList/GHashTable | PARTIAL (327/381, 13 fail) | PARTIAL (237/381, 103 fail) | PARTIAL (237/381, 103 fail) |
-| `testGIMarshalling.js` | GIMarshallingTests-1.0: in/out/inout, arrays, boxed, GValue, GError, overrides | PARTIAL (720/802, 12 fail) | CRASH/ERR (`ERROR:/usr/share/gobject-introspection-1.0/tests`) | CRASH/ERR (`rc=-11, no summary`) |
+| `testWarnLib.js` | WarnLib interface vfunc overrides, unpaired GError.matches, numeric enums | PASS (3/3, 97.98 ms) | PASS (3/3, 201.0 ms) | PASS (3/3, 107.73 ms) |
+| `testParamSpec.js` | GObject.ParamSpec constructors, metadata, flags & default values | PASS (29/29, 125.31 ms) | PASS (29/29, 218.76 ms) | PASS (29/29, 109.25 ms) |
+| `testGObjectValue.js` | GObject.Value init/get/set across signed/unsigned/float/string/object/boxed/enum | PASS (183/197, 14 pend, 196.23 ms) | PASS (183/197, 14 pend, 288.62 ms) | PASS (183/197, 14 pend, 157.46 ms) |
+| `testExceptions.js` | GError domain/code matching, JS property/callback exceptions & GLog | PASS (31/32, 1 pend, 139.54 ms) | PASS (31/32, 1 pend, 219.47 ms) | PASS (31/32, 1 pend, 142.51 ms) |
+| `testGLib.js` | GLib.Variant construction/unpacking, Bytes, strings & GLib helpers | PASS (55/56, 1 pend, 147.23 ms) | PASS (52/56, 4 pend, 228.96 ms) | PASS (52/56, 4 pend, 122.63 ms) |
+| `testGio.js` | Gio.ListStore, Gio.File, Gio.ActionMap, Gio.Settings & GIO overrides | PASS (46/46, 166.36 ms) | PASS (46/46, 312.96 ms) | PASS (46/46, 178.11 ms) |
+| `testIntrospection.js` | GI introspection edge cases, GDestroyNotify, unsafe int64 & struct fields | PASS (16/21, 5 pend, 308.03 ms) | PARTIAL (7/21, 6 fail) | PARTIAL (7/21, 6 fail) |
+| `testGObjectInterface.js` | GObject.Interface registration, prerequisites, properties & signals | PASS (37/37, 132.7 ms) | PARTIAL (33/37, 4 fail) | PARTIAL (33/37, 4 fail) |
+| `testGObjectClass.js` | GObject.registerClass properties, signals, vfuncs, inheritance & super | PARTIAL (128/132, 2 fail) | PARTIAL (74/132, 56 fail) | PARTIAL (74/132, 56 fail) |
+| `testGObjectDestructionAccess.js` | GObject toggle refs, disposal & destroyed-object access guards | PASS (53/54, 1 pend, 1957.3 ms) | PARTIAL (48/54, 5 fail) | PARTIAL (48/54, 5 fail) |
+| `testRegress.js` | GI Regress-1.0 marshalling: scalars, structs, callbacks, vfuncs, GList/GHashTable | PARTIAL (327/381, 13 fail) | PARTIAL (248/381, 92 fail) | PARTIAL (248/381, 92 fail) |
+| `testGIMarshalling.js` | GIMarshallingTests-1.0: in/out/inout, arrays, boxed, GValue, GError, overrides | PARTIAL (720/802, 12 fail) | PARTIAL (659/802, 77 fail) | PARTIAL (659/802, 77 fail) |
 
 ## Aggregate Jasmine Spec Totals
 
 | Backend | Full Suites Passed | Specs Passed | Total Specs | Failures | Pending | Pass Rate (of executed) |
 |---|---:|---:|---:|---:|---:|---:|
 | System `/usr/bin/gjs` 1.86.0 (Oracle) | 9/12 | **1628** | 1790 | 27 | 135 | **90.9%** |
-| `gjs-v8 --engine=v8` (Google V8 11.3) | 2/12 | **497** | 692 | 147 | 53 | **71.8%** |
-| `gjs-v8 --engine=spidermonkey` (SpiderMonkey 140) | 2/12 | **497** | 692 | 147 | 53 | **71.8%** |
+| `gjs-v8 --engine=v8` (Google V8 11.3) | 6/12 | **1413** | 1790 | 240 | 137 | **78.9%** |
+| `gjs-v8 --engine=spidermonkey` (SpiderMonkey 140) | 6/12 | **1413** | 1790 | 240 | 137 | **78.9%** |
 
 ## Remaining Upstream Gap Diagnostics (V8)
 
-- `testGObjectValue.js` (`v8`: PARTIAL): GObject value (GValue) initialized sets and gets param: Expected object not to have properties
-- `testExceptions.js` (`v8`: CRASH/ERR): GLib:ERROR:testExceptions.js:0:testExceptionInPropertySetterFromConstructor: Did not see expected message Gjs-CRITICAL **: JS ERROR: Error: set*
-- `testGLib.js` (`v8`: PARTIAL): GVariantDict lookup returns the unpacked variant: TypeError: variantDict.lookup is not a function
-- `testGio.js` (`v8`: PARTIAL): Promisify function can guess the finish function: Expected function not to throw, but it threw Error: undefined has no method named read_async.
-- `testIntrospection.js` (`v8`: CRASH/ERR): Aborted (core dumped)
-- `testGObjectInterface.js` (`v8`: PARTIAL): GObject interface must be implemented by a class that implements all required interfaces: Expected function to throw an exception.
-- `testGObjectClass.js` (`v8`: CRASH/ERR): Trace/breakpoint trap (core dumped)
-- `testGObjectDestructionAccess.js` (`v8`: CRASH/ERR): Aborted (core dumped)
+- `testIntrospection.js` (`v8`: PARTIAL): GLib.DestroyNotify parameter throws when encountering a GDestroyNotify not associated with a callback: Expected function to throw an exception with a message matching /destroy/, bu
+- `testGObjectInterface.js` (`v8`: PARTIAL): GObject interface has a toString() defintion: Expected '[object instance wrapper GIName:GObject.Object jsobj@0x10000100190000c8 native@0x5e5e73eafcb0]' to match /\[object instance 
+- `testGObjectClass.js` (`v8`: PARTIAL): GObject class with decorator throws an error when not used with a GObject-derived class: Expected function to throw an exception.
+- `testGObjectDestructionAccess.js` (`v8`: PARTIAL): Disposed or finalized GObject is marked as disposed when it is a manually disposed property garbage collected: TypeError: gicon.run_dispose is not a function
 - `testRegress.js` (`v8`: PARTIAL): Life, the Universe and Everything includes 8-bit integers: Expected function to throw an exception. | Expected function to throw an exception.
-- `testGIMarshalling.js` (`v8`: CRASH/ERR): ERROR:/usr/share/gobject-introspection-1.0/tests/gimarshallingtests.c:6061:gi_marshalling_tests_gclosure_in: assertion failed (g_value_get_int (&return_value) == 42): (0 == 42)
+- `testGIMarshalling.js` (`v8`: PARTIAL): In-out array in the style of gtk_init() marshals null: Expected null to equal [  ].
