@@ -1,0 +1,1057 @@
+{
+  "source_audit": {
+    "dir_stats": {
+      ".": {
+        "cpp_files": 0,
+        "cpp_loc": 0,
+        "js_files": 1,
+        "js_loc": 214
+      },
+      "examples": {
+        "cpp_files": 0,
+        "cpp_loc": 0,
+        "js_files": 17,
+        "js_loc": 1323
+      },
+      "gi": {
+        "cpp_files": 50,
+        "cpp_loc": 27903,
+        "js_files": 0,
+        "js_loc": 0
+      },
+      "gjs": {
+        "cpp_files": 55,
+        "cpp_loc": 13931,
+        "js_files": 0,
+        "js_loc": 0
+      },
+      "installed-tests": {
+        "cpp_files": 3,
+        "cpp_loc": 623,
+        "js_files": 109,
+        "js_loc": 28718
+      },
+      "libgjs-private": {
+        "cpp_files": 6,
+        "cpp_loc": 1739,
+        "js_files": 0,
+        "js_loc": 0
+      },
+      "modules": {
+        "cpp_files": 23,
+        "cpp_loc": 4683,
+        "js_files": 45,
+        "js_loc": 12046
+      },
+      "test": {
+        "cpp_files": 13,
+        "cpp_loc": 5131,
+        "js_files": 13,
+        "js_loc": 58
+      },
+      "tools": {
+        "cpp_files": 0,
+        "cpp_loc": 0,
+        "js_files": 1,
+        "js_loc": 214
+      },
+      "util": {
+        "cpp_files": 6,
+        "cpp_loc": 642,
+        "js_files": 0,
+        "js_loc": 0
+      }
+    },
+    "pattern_totals": {
+      "js_namespace_call": 2860,
+      "JSContext": 1329,
+      "js_c_api_call": 1039,
+      "JS_Handle": 845,
+      "JS_Rooted": 679,
+      "JSObject": 326,
+      "JS_Value": 271,
+      "ObjectInstance": 176,
+      "ToggleQueue": 175,
+      "Profiler": 129,
+      "js_internal_call": 120,
+      "JSClass": 103,
+      "Promise": 63,
+      "JSTracer": 38,
+      "GjsMaybeOwned": 28,
+      "JS_Heap": 22,
+      "Debugger": 11,
+      "JS_PersistentRooted": 5
+    },
+    "pattern_by_dir": {
+      "gi": {
+        "js_namespace_call": 1321,
+        "js_c_api_call": 302,
+        "JSContext": 807,
+        "JS_Value": 118,
+        "JS_Rooted": 315,
+        "JS_Handle": 564,
+        "ObjectInstance": 159,
+        "JSObject": 144,
+        "JSClass": 64,
+        "JSTracer": 21,
+        "js_internal_call": 28,
+        "JS_Heap": 4,
+        "GjsMaybeOwned": 3,
+        "Profiler": 3,
+        "ToggleQueue": 44
+      },
+      "gjs": {
+        "js_namespace_call": 1135,
+        "js_c_api_call": 406,
+        "JSContext": 361,
+        "JS_Rooted": 268,
+        "JS_Heap": 18,
+        "JSTracer": 15,
+        "JS_Handle": 257,
+        "js_internal_call": 70,
+        "JSObject": 134,
+        "JS_Value": 79,
+        "Debugger": 11,
+        "Profiler": 113,
+        "Promise": 63,
+        "JS_PersistentRooted": 5,
+        "ObjectInstance": 2,
+        "GjsMaybeOwned": 12,
+        "JSClass": 25
+      },
+      "modules": {
+        "js_namespace_call": 317,
+        "js_c_api_call": 256,
+        "JSContext": 150,
+        "JSObject": 46,
+        "JS_Value": 73,
+        "JS_Rooted": 64,
+        "JS_Handle": 22,
+        "js_internal_call": 22,
+        "JSClass": 14,
+        "Profiler": 4
+      },
+      "test": {
+        "js_namespace_call": 87,
+        "js_c_api_call": 75,
+        "JSContext": 11,
+        "JS_Value": 1,
+        "JS_Rooted": 32,
+        "JS_Handle": 2,
+        "JSObject": 2,
+        "JSTracer": 2,
+        "GjsMaybeOwned": 13,
+        "ToggleQueue": 131,
+        "ObjectInstance": 15,
+        "Profiler": 9
+      }
+    },
+    "top_js_namespace_symbols": [
+      [
+        "JS::RootedObject",
+        370
+      ],
+      [
+        "JS::HandleObject",
+        313
+      ],
+      [
+        "JS::Value",
+        271
+      ],
+      [
+        "JS::HandleValue",
+        209
+      ],
+      [
+        "JS::RootedValue",
+        168
+      ],
+      [
+        "JS::CallArgs",
+        153
+      ],
+      [
+        "JS::MutableHandleValue",
+        134
+      ],
+      [
+        "JS::UniqueChars",
+        109
+      ],
+      [
+        "JS::RootedString",
+        73
+      ],
+      [
+        "JS::HandleId",
+        68
+      ],
+      [
+        "JS::CallArgsFromVp",
+        68
+      ],
+      [
+        "JS::MutableHandleObject",
+        62
+      ],
+      [
+        "JS::ObjectValue",
+        33
+      ],
+      [
+        "JS::GCContext",
+        33
+      ],
+      [
+        "JS::Heap",
+        22
+      ],
+      [
+        "JS::HandleString",
+        18
+      ],
+      [
+        "JS::NewArrayObject",
+        18
+      ],
+      [
+        "JS::Rooted",
+        17
+      ],
+      [
+        "JS::RootedId",
+        17
+      ],
+      [
+        "JS::CanonicalizeNaN",
+        16
+      ],
+      [
+        "JS::AutoSaveExceptionState",
+        16
+      ],
+      [
+        "JS::CurrentGlobalOrNull",
+        16
+      ],
+      [
+        "JS::PropertyKey",
+        15
+      ],
+      [
+        "JS::HandleValueArray",
+        15
+      ],
+      [
+        "JS::InformalValueTypeName",
+        14
+      ],
+      [
+        "JS::GCReason",
+        14
+      ],
+      [
+        "JS::Ok",
+        14
+      ],
+      [
+        "JS::RootedValueVector",
+        13
+      ],
+      [
+        "JS::GetClass",
+        13
+      ],
+      [
+        "JS::MutableHandleIdVector",
+        12
+      ],
+      [
+        "JS::RootedValueArray",
+        12
+      ],
+      [
+        "JS::ConstUTF8CharsZ",
+        12
+      ],
+      [
+        "JS::ToString",
+        11
+      ],
+      [
+        "JS::SourceText",
+        11
+      ],
+      [
+        "JS::SourceOwnership",
+        11
+      ]
+    ],
+    "top_js_c_symbols": [
+      [
+        "JS_FN",
+        200
+      ],
+      [
+        "JS_NewPlainObject",
+        45
+      ],
+      [
+        "JS_GetPropertyById",
+        42
+      ],
+      [
+        "JS_ReportOutOfMemory",
+        41
+      ],
+      [
+        "JS_DefinePropertyById",
+        37
+      ],
+      [
+        "JS_DefineProperty",
+        35
+      ],
+      [
+        "JS_NewObjectWithGivenProto",
+        34
+      ],
+      [
+        "JS_EncodeStringToUTF8",
+        31
+      ],
+      [
+        "JS_FS_END",
+        30
+      ],
+      [
+        "JS_PS_END",
+        26
+      ],
+      [
+        "JS_STRING_SYM_PS",
+        21
+      ],
+      [
+        "JS_GetFunctionObject",
+        20
+      ],
+      [
+        "JS_DefineFunctions",
+        19
+      ],
+      [
+        "JS_IsExceptionPending",
+        19
+      ],
+      [
+        "JS_GetProperty",
+        18
+      ],
+      [
+        "JS_ClearPendingException",
+        17
+      ],
+      [
+        "JS_GetElement",
+        15
+      ],
+      [
+        "JS_NewStringCopyZ",
+        15
+      ],
+      [
+        "JS_PSG",
+        14
+      ],
+      [
+        "JS_NewStringCopyUTF8Z",
+        14
+      ],
+      [
+        "JS_DefineFunctionById",
+        12
+      ],
+      [
+        "JS_SetPropertyById",
+        12
+      ],
+      [
+        "JS_GetPendingException",
+        11
+      ],
+      [
+        "JS_GC",
+        11
+      ],
+      [
+        "JS_InstanceOf",
+        10
+      ],
+      [
+        "JS_DefineProperties",
+        9
+      ],
+      [
+        "JS_IsUint8Array",
+        8
+      ],
+      [
+        "JS_HasPropertyById",
+        8
+      ],
+      [
+        "JS_SetElement",
+        8
+      ],
+      [
+        "JS_Enumerate",
+        7
+      ],
+      [
+        "JS_CallFunctionValue",
+        7
+      ],
+      [
+        "JS_GetObjectFunction",
+        7
+      ],
+      [
+        "JS_NewObject",
+        7
+      ],
+      [
+        "JS_GetPrototype",
+        7
+      ],
+      [
+        "JS_HasOwnPropertyById",
+        6
+      ]
+    ],
+    "top_spidermonkey_headers": [
+      [
+        "js/TypeDecls.h",
+        109
+      ],
+      [
+        "js/RootingAPI.h",
+        69
+      ],
+      [
+        "jsapi.h",
+        46
+      ],
+      [
+        "js/Value.h",
+        42
+      ],
+      [
+        "js/Utility.h",
+        37
+      ],
+      [
+        "js/CallArgs.h",
+        37
+      ],
+      [
+        "js/PropertyAndElement.h",
+        34
+      ],
+      [
+        "js/PropertySpec.h",
+        29
+      ],
+      [
+        "js/PropertyDescriptor.h",
+        28
+      ],
+      [
+        "js/ErrorReport.h",
+        26
+      ],
+      [
+        "mozilla/Maybe.h",
+        25
+      ],
+      [
+        "js/Class.h",
+        21
+      ],
+      [
+        "js/Exception.h",
+        19
+      ],
+      [
+        "js/CharacterEncoding.h",
+        18
+      ],
+      [
+        "js/Id.h",
+        18
+      ],
+      [
+        "js/ValueArray.h",
+        17
+      ],
+      [
+        "js/String.h",
+        16
+      ],
+      [
+        "js/GCAPI.h",
+        16
+      ],
+      [
+        "js/GCVector.h",
+        15
+      ],
+      [
+        "jspubtd.h",
+        14
+      ],
+      [
+        "js/Object.h",
+        14
+      ],
+      [
+        "js/CallAndConstruct.h",
+        14
+      ],
+      [
+        "js/Realm.h",
+        13
+      ],
+      [
+        "js/Conversions.h",
+        11
+      ],
+      [
+        "jsfriendapi.h",
+        11
+      ],
+      [
+        "js/GCHashTable.h",
+        9
+      ],
+      [
+        "js/Array.h",
+        8
+      ],
+      [
+        "js/GlobalObject.h",
+        8
+      ],
+      [
+        "js/ComparisonOperators.h",
+        8
+      ],
+      [
+        "mozilla/Span.h",
+        7
+      ]
+    ],
+    "top_coupled_files": [
+      {
+        "file": "gi/object.cpp",
+        "loc": 4000,
+        "total_jsapi_refs": 273,
+        "breakdown": {
+          "js_namespace_call": 201,
+          "js_c_api_call": 66,
+          "js_internal_call": 6,
+          "JSContext": 71,
+          "JSObject": 21,
+          "JS_Value": 21,
+          "JS_Rooted": 70,
+          "JS_Heap": 1,
+          "JS_Handle": 44,
+          "JSClass": 2,
+          "ToggleQueue": 14,
+          "ObjectInstance": 111,
+          "Profiler": 1,
+          "JSTracer": 5,
+          "GjsMaybeOwned": 1
+        }
+      },
+      {
+        "file": "gi/arg.cpp",
+        "loc": 4347,
+        "total_jsapi_refs": 202,
+        "breakdown": {
+          "js_namespace_call": 161,
+          "js_c_api_call": 41,
+          "JSContext": 75,
+          "JSObject": 22,
+          "JS_Value": 19,
+          "JS_Rooted": 52,
+          "JS_Handle": 55,
+          "ObjectInstance": 1
+        }
+      },
+      {
+        "file": "gjs/module.cpp",
+        "loc": 767,
+        "total_jsapi_refs": 170,
+        "breakdown": {
+          "js_namespace_call": 134,
+          "js_c_api_call": 31,
+          "js_internal_call": 5,
+          "JSContext": 24,
+          "JSObject": 17,
+          "JS_Value": 7,
+          "JS_Rooted": 51,
+          "JS_Handle": 22,
+          "JSClass": 3,
+          "Promise": 2
+        }
+      },
+      {
+        "file": "gjs/context.cpp",
+        "loc": 1959,
+        "total_jsapi_refs": 169,
+        "breakdown": {
+          "js_namespace_call": 116,
+          "js_c_api_call": 45,
+          "js_internal_call": 8,
+          "JSContext": 16,
+          "JSObject": 7,
+          "JS_Value": 3,
+          "JS_Rooted": 34,
+          "JS_PersistentRooted": 1,
+          "JS_Handle": 19,
+          "ObjectInstance": 2,
+          "Promise": 5,
+          "Debugger": 4,
+          "Profiler": 17,
+          "JSTracer": 1,
+          "GjsMaybeOwned": 1
+        }
+      },
+      {
+        "file": "modules/cairo-context.cpp",
+        "loc": 981,
+        "total_jsapi_refs": 161,
+        "breakdown": {
+          "js_namespace_call": 59,
+          "js_c_api_call": 102,
+          "JSContext": 21,
+          "JSObject": 7,
+          "JS_Value": 18,
+          "JS_Rooted": 16,
+          "JS_Handle": 1
+        }
+      },
+      {
+        "file": "gjs/jsapi-util.cpp",
+        "loc": 742,
+        "total_jsapi_refs": 145,
+        "breakdown": {
+          "js_namespace_call": 97,
+          "js_c_api_call": 44,
+          "js_internal_call": 4,
+          "JSContext": 25,
+          "JSObject": 4,
+          "JS_Rooted": 33,
+          "JS_Handle": 27,
+          "JSClass": 3
+        }
+      },
+      {
+        "file": "gi/arg-cache.cpp",
+        "loc": 3792,
+        "total_jsapi_refs": 141,
+        "breakdown": {
+          "js_namespace_call": 137,
+          "js_c_api_call": 4,
+          "JSContext": 179,
+          "JS_Value": 1,
+          "JS_Rooted": 12,
+          "JS_Handle": 119,
+          "ObjectInstance": 1
+        }
+      },
+      {
+        "file": "gjs/internal.cpp",
+        "loc": 650,
+        "total_jsapi_refs": 138,
+        "breakdown": {
+          "js_namespace_call": 103,
+          "js_c_api_call": 30,
+          "js_internal_call": 5,
+          "JSContext": 22,
+          "JSObject": 2,
+          "JS_Value": 15,
+          "JS_Rooted": 32,
+          "JS_PersistentRooted": 2,
+          "JS_Handle": 5,
+          "Promise": 11
+        }
+      },
+      {
+        "file": "gjs/importer.cpp",
+        "loc": 932,
+        "total_jsapi_refs": 132,
+        "breakdown": {
+          "js_namespace_call": 86,
+          "js_c_api_call": 46,
+          "JSContext": 22,
+          "JSObject": 6,
+          "JS_Value": 3,
+          "JS_Rooted": 34,
+          "JS_Handle": 25,
+          "JSClass": 4
+        }
+      },
+      {
+        "file": "gjs/global.cpp",
+        "loc": 609,
+        "total_jsapi_refs": 128,
+        "breakdown": {
+          "js_namespace_call": 91,
+          "js_c_api_call": 37,
+          "JSContext": 27,
+          "JSObject": 14,
+          "JS_Value": 7,
+          "JS_Rooted": 16,
+          "JS_Handle": 17,
+          "JSClass": 7,
+          "Debugger": 1
+        }
+      },
+      {
+        "file": "gjs/jsapi-util-string.cpp",
+        "loc": 680,
+        "total_jsapi_refs": 112,
+        "breakdown": {
+          "js_namespace_call": 79,
+          "js_c_api_call": 28,
+          "js_internal_call": 5,
+          "JSContext": 22,
+          "JSObject": 2,
+          "JS_Value": 7,
+          "JS_Rooted": 7,
+          "JS_Handle": 11,
+          "JSClass": 1,
+          "Promise": 9
+        }
+      },
+      {
+        "file": "gi/private.cpp",
+        "loc": 631,
+        "total_jsapi_refs": 102,
+        "breakdown": {
+          "js_namespace_call": 79,
+          "js_c_api_call": 23,
+          "JSContext": 16,
+          "JS_Value": 9,
+          "JS_Rooted": 26,
+          "JS_Handle": 12,
+          "JSClass": 4,
+          "ObjectInstance": 2
+        }
+      },
+      {
+        "file": "gi/repo.cpp",
+        "loc": 570,
+        "total_jsapi_refs": 83,
+        "breakdown": {
+          "js_namespace_call": 57,
+          "js_c_api_call": 26,
+          "JSContext": 18,
+          "JSObject": 9,
+          "JS_Rooted": 29,
+          "JS_Handle": 18,
+          "JSClass": 2
+        }
+      },
+      {
+        "file": "modules/system.cpp",
+        "loc": 359,
+        "total_jsapi_refs": 79,
+        "breakdown": {
+          "js_namespace_call": 50,
+          "js_c_api_call": 22,
+          "js_internal_call": 7,
+          "JSContext": 11,
+          "JS_Value": 10,
+          "JS_Rooted": 12,
+          "JS_Handle": 1,
+          "Profiler": 4
+        }
+      },
+      {
+        "file": "gjs/text-encoding.cpp",
+        "loc": 565,
+        "total_jsapi_refs": 79,
+        "breakdown": {
+          "js_namespace_call": 42,
+          "js_c_api_call": 32,
+          "js_internal_call": 5,
+          "JSContext": 10,
+          "JSObject": 2,
+          "JS_Value": 3,
+          "JS_Rooted": 13,
+          "JS_Handle": 6,
+          "JSClass": 1
+        }
+      },
+      {
+        "file": "gi/cwrapper.h",
+        "loc": 547,
+        "total_jsapi_refs": 78,
+        "breakdown": {
+          "js_namespace_call": 51,
+          "js_c_api_call": 17,
+          "js_internal_call": 10,
+          "JSContext": 19,
+          "JSObject": 11,
+          "JS_Value": 2,
+          "JS_Rooted": 10,
+          "JS_Handle": 16,
+          "JSClass": 7
+        }
+      },
+      {
+        "file": "gi/object.h",
+        "loc": 536,
+        "total_jsapi_refs": 78,
+        "breakdown": {
+          "js_namespace_call": 75,
+          "js_internal_call": 3,
+          "JSContext": 64,
+          "JSObject": 3,
+          "JS_Value": 19,
+          "JS_Heap": 1,
+          "JS_Handle": 40,
+          "JSClass": 5,
+          "ObjectInstance": 22,
+          "JSTracer": 6,
+          "GjsMaybeOwned": 1
+        }
+      },
+      {
+        "file": "test/gjs-tests.cpp",
+        "loc": 1389,
+        "total_jsapi_refs": 72,
+        "breakdown": {
+          "js_namespace_call": 48,
+          "js_c_api_call": 24,
+          "JSContext": 2,
+          "JS_Rooted": 18,
+          "Profiler": 9
+        }
+      },
+      {
+        "file": "gi/function.cpp",
+        "loc": 1431,
+        "total_jsapi_refs": 68,
+        "breakdown": {
+          "js_namespace_call": 52,
+          "js_c_api_call": 14,
+          "js_internal_call": 2,
+          "JSContext": 27,
+          "JSObject": 5,
+          "JS_Value": 8,
+          "JS_Rooted": 14,
+          "JS_Handle": 12,
+          "JSClass": 3,
+          "ObjectInstance": 2,
+          "Profiler": 1
+        }
+      },
+      {
+        "file": "gi/gerror.cpp",
+        "loc": 548,
+        "total_jsapi_refs": 67,
+        "breakdown": {
+          "js_namespace_call": 47,
+          "js_c_api_call": 20,
+          "JSContext": 18,
+          "JSObject": 3,
+          "JS_Value": 5,
+          "JS_Rooted": 17,
+          "JS_Handle": 10,
+          "JSClass": 2
+        }
+      },
+      {
+        "file": "gi/wrapperutils.h",
+        "loc": 1206,
+        "total_jsapi_refs": 66,
+        "breakdown": {
+          "js_namespace_call": 51,
+          "js_c_api_call": 15,
+          "JSContext": 27,
+          "JSObject": 11,
+          "JS_Value": 2,
+          "JS_Rooted": 7,
+          "JS_Handle": 32,
+          "JSClass": 7,
+          "ObjectInstance": 1,
+          "Profiler": 1,
+          "JSTracer": 5
+        }
+      },
+      {
+        "file": "modules/print.cpp",
+        "loc": 256,
+        "total_jsapi_refs": 63,
+        "breakdown": {
+          "js_namespace_call": 43,
+          "js_c_api_call": 20,
+          "JSContext": 9,
+          "JS_Value": 11,
+          "JS_Rooted": 4,
+          "JS_Handle": 1
+        }
+      },
+      {
+        "file": "test/gjs-test-call-args.cpp",
+        "loc": 452,
+        "total_jsapi_refs": 62,
+        "breakdown": {
+          "js_namespace_call": 30,
+          "js_c_api_call": 32,
+          "JSContext": 1,
+          "JS_Value": 1,
+          "JS_Rooted": 12,
+          "JS_Handle": 2
+        }
+      },
+      {
+        "file": "gjs/jsapi-dynamic-class.cpp",
+        "loc": 278,
+        "total_jsapi_refs": 60,
+        "breakdown": {
+          "js_namespace_call": 28,
+          "js_c_api_call": 29,
+          "js_internal_call": 3,
+          "JSContext": 7,
+          "JSObject": 4,
+          "JS_Value": 3,
+          "JS_Rooted": 7,
+          "JS_Handle": 14,
+          "JSClass": 3
+        }
+      },
+      {
+        "file": "gi/boxed.cpp",
+        "loc": 1039,
+        "total_jsapi_refs": 56,
+        "breakdown": {
+          "js_namespace_call": 47,
+          "js_c_api_call": 9,
+          "JSContext": 25,
+          "JSObject": 6,
+          "JS_Value": 5,
+          "JS_Rooted": 15,
+          "JS_Handle": 15,
+          "JSClass": 2,
+          "JSTracer": 1
+        }
+      },
+      {
+        "file": "gi/value.cpp",
+        "loc": 1272,
+        "total_jsapi_refs": 53,
+        "breakdown": {
+          "js_namespace_call": 48,
+          "js_c_api_call": 5,
+          "JSContext": 12,
+          "JSObject": 3,
+          "JS_Value": 5,
+          "JS_Rooted": 19,
+          "JS_Handle": 8,
+          "ObjectInstance": 1
+        }
+      },
+      {
+        "file": "gi/js-value-inl.h",
+        "loc": 431,
+        "total_jsapi_refs": 52,
+        "breakdown": {
+          "js_namespace_call": 50,
+          "js_c_api_call": 2,
+          "JSContext": 26,
+          "JS_Rooted": 2,
+          "JS_Handle": 26
+        }
+      },
+      {
+        "file": "gjs/jsapi-util-args.h",
+        "loc": 406,
+        "total_jsapi_refs": 49,
+        "breakdown": {
+          "js_namespace_call": 48,
+          "js_c_api_call": 1,
+          "JSContext": 14,
+          "JSObject": 1,
+          "JS_Value": 1,
+          "JS_Rooted": 1,
+          "JS_Handle": 17
+        }
+      },
+      {
+        "file": "gjs/jsapi-util.h",
+        "loc": 305,
+        "total_jsapi_refs": 49,
+        "breakdown": {
+          "js_namespace_call": 49,
+          "JSContext": 36,
+          "JSObject": 4,
+          "JS_Value": 4,
+          "JS_Rooted": 2,
+          "JS_Handle": 25
+        }
+      },
+      {
+        "file": "modules/cairo-region.cpp",
+        "loc": 286,
+        "total_jsapi_refs": 47,
+        "breakdown": {
+          "js_namespace_call": 24,
+          "js_c_api_call": 23,
+          "JSContext": 11,
+          "JSObject": 3,
+          "JS_Value": 5,
+          "JS_Rooted": 6,
+          "JS_Handle": 3
+        }
+      }
+    ],
+    "total_coupled_files": 109
+  },
+  "baseline_benchmarks": {
+    "gjs_version": "gjs 1.86.0",
+    "js_version": "JavaScript-C140.3.0",
+    "startup_esm": {
+      "median_ms": 29.23,
+      "min_ms": 28.64,
+      "max_ms": 32.84,
+      "median_rss_kb": 29568
+    },
+    "gi_import_esm": {
+      "median_ms": 40.19,
+      "min_ms": 38.46,
+      "max_ms": 46.5,
+      "median_rss_kb": 31460
+    },
+    "js_compute_2m": {
+      "acc": -1424670976,
+      "dt_ms": 4
+    },
+    "js_compute_2m_wall": {
+      "median_ms": 33.91,
+      "min_ms": 32.47,
+      "max_ms": 35.05,
+      "median_rss_kb": 29532
+    },
+    "gi_10k_calls": {
+      "calls": 10000,
+      "dt_ms": 1.867,
+      "s": 5007
+    }
+  }
+}

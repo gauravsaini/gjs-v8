@@ -1,0 +1,12 @@
+/target/
+/build/
+/dist-stage/
+/third_party/
+/reference/
+*.o
+*.so
+*.a
+*.deb
+__pycache__/
+*.pyc
+.DS_Store
