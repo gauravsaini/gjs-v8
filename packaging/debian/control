@@ -1,0 +1,23 @@
+Source: gjs-v8
+Section: interpreters
+Priority: optional
+Maintainer: GJS-V8 Maintainers <dev@gjs-v8.local>
+Build-Depends: debhelper-compat (= 13), cmake, ninja-build, cargo, rustc, g++, pkg-config, libglib2.0-dev, libgirepository-2.0-dev, libffi-dev, libnode-dev, libmozjs-140-dev, libgjs-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/gauravsaini/gjs-v8
+
+Package: gjs-v8
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, libnode115 | libmozjs-140-0, libgirepository-2.0-0
+Description: Engine-neutral GNOME GJS runtime with pluggable V8 and SpiderMonkey backends
+ Incremental compatibility layer enabling GNOME JavaScript applications and
+ GNOME Shell extensions to execute on Google V8 while retaining SpiderMonkey
+ and legacy libgjs adapters as runtime fallbacks.
+
+Package: gjs-v8-dev
+Architecture: any
+Section: libdevel
+Depends: gjs-v8 (= ${binary:Version}), ${misc:Depends}
+Description: Development headers and pkg-config metadata for the gjs-v8 engine C ABI
+ Contains the engine-neutral C11 ABI header (gjs_engine_abi.h) and C++17 RAII
+ wrapper (gjs_engine_cpp.hpp) for building custom JavaScript engine adapters.

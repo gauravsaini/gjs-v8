@@ -1,0 +1,21 @@
+#!/usr/bin/make -f
+
+export CARGO_HOME = $(CURDIR)/debian/.cargo
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+override_dh_auto_build:
+	cmake --build build
+	cargo build --release --workspace
+
+override_dh_auto_test:
+	./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so
+	./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_spidermonkey.so
+	cargo test --workspace -- --test-threads=1
+
+override_dh_auto_install:
+	PREFIX=$(CURDIR)/debian/tmp/usr bash scripts/install_stage.sh --no-smoke
