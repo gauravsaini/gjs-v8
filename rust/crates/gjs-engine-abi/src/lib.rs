@@ -41,6 +41,15 @@ impl EngineInfo {
     pub fn has_native_gjs_builtins(&self) -> bool {
         (self.caps & GJS_CAP_NATIVE_GJS_BUILTINS) != 0
     }
+    pub fn has_profiler(&self) -> bool {
+        (self.caps & GJS_CAP_PROFILER) != 0
+    }
+    pub fn has_debugger(&self) -> bool {
+        (self.caps & GJS_CAP_DEBUGGER) != 0
+    }
+    pub fn has_typed_arrays(&self) -> bool {
+        (self.caps & GJS_CAP_TYPED_ARRAYS) != 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +282,32 @@ impl EngineRuntime {
         Ok(stats)
     }
 
+    pub fn profiler_start(&self, title: &str) -> EngineResult<()> {
+        let c_title = CString::new(title).unwrap_or_default();
+        let st = unsafe {
+            (self.inner.adapter.vtable().profiler_start)(self.inner.raw, c_title.as_ptr())
+        };
+        match st {
+            GjsStatus::Ok => Ok(()),
+            GjsStatus::ErrUnsupported => Err(EngineError::Unsupported("profiler_start".into())),
+            other => Err(EngineError::Status(other, "profiler_start failed".into())),
+        }
+    }
+
+    pub fn profiler_stop(&self) -> EngineResult<String> {
+        let mut out = GjsOwnedString {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st =
+            unsafe { (self.inner.adapter.vtable().profiler_stop)(self.inner.raw, &mut out) };
+        match st {
+            GjsStatus::Ok => Ok(take_owned_string(self.inner.adapter.vtable(), out)),
+            GjsStatus::ErrUnsupported => Err(EngineError::Unsupported("profiler_stop".into())),
+            other => Err(EngineError::Status(other, "profiler_stop failed".into())),
+        }
+    }
+
     pub fn create_context(&self) -> EngineResult<EngineContext> {
         let mut raw_ctx: *mut GjsEngineContext = std::ptr::null_mut();
         let st = unsafe {
@@ -367,6 +402,19 @@ fn take_owned_string(vt: &GjsEngineVTable, s: GjsOwnedString) -> String {
     let slice = unsafe { std::slice::from_raw_parts(s.data as *const u8, s.len) };
     let out = String::from_utf8_lossy(slice).into_owned();
     unsafe { (vt.free_string)(s) };
+    out
+}
+
+fn take_owned_bytes(vt: &GjsEngineVTable, b: GjsOwnedBytes) -> Vec<u8> {
+    if b.data.is_null() || b.len == 0 {
+        if !b.data.is_null() {
+            unsafe { (vt.free_bytes)(b) };
+        }
+        return Vec::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(b.data, b.len) };
+    let out = slice.to_vec();
+    unsafe { (vt.free_bytes)(b) };
     out
 }
 
@@ -814,6 +862,62 @@ impl EngineContext {
         let st = unsafe { (self.vt().value_make_array)(self.raw(), len, &mut h) };
         self.check_status(st, "value_make_array")?;
         Ok(self.wrap(h))
+    }
+
+    pub fn make_uint8_array(&self, bytes: &[u8]) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let ptr = if bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            bytes.as_ptr()
+        };
+        let st = unsafe { (self.vt().value_make_uint8_array)(self.raw(), ptr, bytes.len(), &mut h) };
+        self.check_status(st, "value_make_uint8_array")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn instanceof(&self, obj: &JsValue, ctor: &JsValue) -> EngineResult<bool> {
+        let mut out = false;
+        let st = unsafe {
+            (self.vt().value_instanceof)(self.raw(), obj.raw(), ctor.raw(), &mut out)
+        };
+        self.check_status(st, "value_instanceof")?;
+        Ok(out)
+    }
+
+    pub fn profiler_start(&self, title: &str) -> EngineResult<()> {
+        self.runtime().profiler_start(title)
+    }
+
+    pub fn profiler_stop(&self) -> EngineResult<String> {
+        self.runtime().profiler_stop()
+    }
+
+    pub fn debugger_eval_inspect(&self, expr: &str) -> EngineResult<String> {
+        let mut out = GjsOwnedString {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st = unsafe {
+            (self.vt().debugger_eval_inspect)(
+                self.raw(),
+                expr.as_ptr() as *const c_char,
+                expr.len(),
+                &mut out,
+            )
+        };
+        self.check_status(st, "debugger_eval_inspect")?;
+        Ok(take_owned_string(self.vt(), out))
+    }
+
+    pub fn debugger_get_stack(&self) -> EngineResult<String> {
+        let mut out = GjsOwnedString {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st = unsafe { (self.vt().debugger_get_stack)(self.raw(), &mut out) };
+        self.check_status(st, "debugger_get_stack")?;
+        Ok(take_owned_string(self.vt(), out))
     }
 
     pub fn make_function<F>(&self, name: &str, f: F) -> EngineResult<JsValue>
@@ -1273,6 +1377,25 @@ impl JsValue {
         matches!(self.kind(), GjsValueKind::Undefined | GjsValueKind::Null)
     }
 
+    pub fn is_uint8_array(&self) -> bool {
+        self.kind() == GjsValueKind::Uint8Array
+    }
+
+    pub fn as_uint8_array(&self) -> EngineResult<Vec<u8>> {
+        let ctx = self.context();
+        let mut out = GjsOwnedBytes {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st = unsafe { (ctx.vt().value_get_uint8_array)(ctx.raw(), self.handle, &mut out) };
+        ctx.check_status(st, "value_get_uint8_array")?;
+        Ok(take_owned_bytes(ctx.vt(), out))
+    }
+
+    pub fn instanceof(&self, ctor: &JsValue) -> EngineResult<bool> {
+        self.context().instanceof(self, ctor)
+    }
+
     pub fn as_bool(&self) -> EngineResult<bool> {
         let ctx = self.context();
         let mut out = false;
@@ -1407,6 +1530,82 @@ mod tests {
         .expect("eval_module");
         let got = ctx.eval_script("globalThis.got", "check.js").expect("check");
         assert_eq!(got.as_i32().unwrap(), 99);
+
+        // ABI v2: Capabilities
+        let info = ctx.info();
+        assert_eq!(info.abi_version, GJS_ENGINE_ABI_VERSION);
+        assert!(info.has_profiler());
+        assert!(info.has_debugger());
+        assert!(info.has_typed_arrays());
+
+        // ABI v2: Uint8Array round-trip
+        let payload = vec![0u8, 1, 42, 128, 255];
+        let u8_val = ctx.make_uint8_array(&payload).expect("make_uint8_array");
+        assert_eq!(u8_val.kind(), GjsValueKind::Uint8Array);
+        assert!(u8_val.is_uint8_array());
+        assert_eq!(u8_val.as_uint8_array().expect("as_uint8_array"), payload);
+
+        // ABI v2: instanceof
+        ctx.eval_script(
+            "globalThis._B = class {}; globalThis._S = class extends _B {}; globalThis._i = new _S();",
+            "inst.js",
+        )
+        .expect("eval instanceof setup");
+        let g = ctx.global().unwrap();
+        let b = g.get_property("_B").unwrap();
+        let s = g.get_property("_S").unwrap();
+        let inst = g.get_property("_i").unwrap();
+        assert!(inst.instanceof(&s).expect("inst instanceof S"));
+        assert!(inst.instanceof(&b).expect("inst instanceof B"));
+        assert!(!ctx.make_object().unwrap().instanceof(&b).unwrap());
+
+        // ABI v2: CPU profiler JSON
+        rt.profiler_start("rust-abi-test").expect("profiler_start");
+        ctx.eval_script(
+            "function spin(){ let x = 0; for (let i = 0; i < 50000; i++) x += i; return x; } spin();",
+            "spin.js",
+        )
+        .expect("spin");
+        let prof_json = rt.profiler_stop().expect("profiler_stop");
+        assert!(prof_json.contains("\"nodes\""));
+        assert!(prof_json.contains("\"startTime\""));
+        assert!(prof_json.contains("\"endTime\""));
+        assert!(prof_json.contains("\"samples\""));
+
+        // ABI v2: Debugger eval_inspect & get_stack
+        let inspect = ctx
+            .debugger_eval_inspect("({ ok: true, n: 7 })")
+            .expect("debugger_eval_inspect");
+        assert!(inspect.contains("\"type\":\"object\""));
+        assert!(inspect.contains("\"ok\""));
+
+        let stack_fn = ctx
+            .make_function("rustCaptureStack", |inv| {
+                let s = inv.ctx.debugger_get_stack()?;
+                inv.ctx.make_string(&s)
+            })
+            .expect("make stack_fn");
+        g.set_property("rustCaptureStack", &stack_fn).unwrap();
+        let stack_res = ctx
+            .eval_script("function alpha(){ return rustCaptureStack(); } alpha();", "st.js")
+            .expect("eval stack");
+        let stack_json = stack_res.as_string().unwrap();
+        assert!(stack_json.contains("\"frames\""));
+        assert!(stack_json.contains("alpha"));
+
+        drop(stack_res);
+        drop(stack_fn);
+        drop(inst);
+        drop(s);
+        drop(b);
+        drop(g);
+        drop(u8_val);
+        drop(got);
+        drop(res);
+        drop(mul);
+        drop(glob);
+        let stats = rt.memory_stats().expect("memory_stats");
+        assert_eq!(stats.live_handles, 0);
     }
 
     #[test]

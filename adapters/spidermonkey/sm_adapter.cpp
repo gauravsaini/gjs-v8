@@ -21,21 +21,30 @@
 #include <js/GCVector.h>
 #include <js/GlobalObject.h>
 #include <js/Initialization.h>
+#include <js/JSON.h>
 #include <js/Modules.h>
 #include <js/Object.h>
 #include <js/Promise.h>
 #include <js/PropertyAndElement.h>
 #include <js/Realm.h>
 #include <js/RootingAPI.h>
+#include <js/SavedFrameAPI.h>
 #include <js/SourceText.h>
+#include <js/Stack.h>
 #include <js/Symbol.h>
+#include <js/TracingAPI.h>
 #include <js/Utility.h>
+#include <js/experimental/TypedData.h>
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -89,9 +98,62 @@ JSString* utf8_to_js_str(JSContext* cx, const char* utf8, size_t len) {
 struct SmRuntime;
 struct SmContext;
 
-struct HandleEntry {
-    std::unique_ptr<JS::PersistentRooted<JS::Value>> value;
-    uint32_t refcount = 1;
+struct HandleSlot {
+    JS::Heap<JS::Value> value;
+    uint32_t refcount = 0;
+    uint16_t generation = 1;
+
+    HandleSlot() = default;
+    HandleSlot(HandleSlot&& other) noexcept
+        : value(std::move(other.value)),
+          refcount(other.refcount),
+          generation(other.generation) {
+        other.value.set(JS::UndefinedValue());
+        other.refcount = 0;
+    }
+    HandleSlot& operator=(HandleSlot&& other) noexcept {
+        if (this != &other) {
+            value = std::move(other.value);
+            refcount = other.refcount;
+            generation = other.generation;
+            other.value.set(JS::UndefinedValue());
+            other.refcount = 0;
+        }
+        return *this;
+    }
+    HandleSlot(const HandleSlot&) = delete;
+    HandleSlot& operator=(const HandleSlot&) = delete;
+};
+
+constexpr uint32_t kMaxSlabSlots = 0xFFFFFFu;
+
+inline uint64_t pack_slab_local_id(uint32_t slot_index, uint16_t generation) {
+    return ((static_cast<uint64_t>(generation) & 0xFFFFull) << 24) |
+           (static_cast<uint64_t>(slot_index) & 0xFFFFFFull);
+}
+
+inline uint32_t unpack_slab_index(uint64_t local_id) {
+    return static_cast<uint32_t>(local_id & 0xFFFFFFull);
+}
+
+inline uint16_t unpack_slab_generation(uint64_t local_id) {
+    return static_cast<uint16_t>((local_id >> 24) & 0xFFFFull);
+}
+
+inline uint16_t bump_generation(uint16_t gen) {
+    return gen == 0xFFFFu ? 1u : static_cast<uint16_t>(gen + 1u);
+}
+
+inline int64_t monotonic_micros() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct SmProfileSample {
+    std::string function_name;
+    std::string url;
+    int32_t line = 0;
+    int64_t timestamp_us = 0;
 };
 
 struct NativeBox {
@@ -129,6 +191,11 @@ struct SmRuntime {
     JSContext* cx = nullptr;
     uint64_t gc_count = 0;
     bool diagnostics = false;
+    bool profiling_active = false;
+    std::string active_profile_title;
+    int64_t profile_start_us = 0;
+    uint64_t profile_start_gc_count = 0;
+    std::vector<SmProfileSample> profile_samples;
     std::unordered_set<SmContext*> contexts;
     std::unordered_map<JSObject*, SmContext*> ctx_by_global;
 };
@@ -139,8 +206,9 @@ struct SmContext {
     std::unique_ptr<JS::PersistentRooted<JSObject*>> global;
     std::unique_ptr<JS::PersistentRooted<JS::Symbol*>> native_sym;
 
-    uint64_t next_handle_id = 1;
-    std::unordered_map<uint64_t, HandleEntry> handles;
+    std::vector<HandleSlot> handle_slab;
+    std::vector<uint32_t> free_list;
+    uint64_t live_handle_count = 0;
 
     std::unordered_set<NativeBox*> live_natives;
     std::vector<std::unique_ptr<CallbackBox>> live_callbacks;
@@ -218,35 +286,72 @@ static const JSClass kNativeObjClass = {
     nullptr,
 };
 
+void sm_trace_handle_slab(JSTracer* trc, void* data) {
+    auto* ctx = static_cast<SmContext*>(data);
+    if (!ctx) return;
+    for (auto& slot : ctx->handle_slab) {
+        if (slot.refcount > 0) {
+            JS::TraceEdge(trc, &slot.value, "gjs-handle-slab");
+        }
+    }
+}
+
 GjsValueHandle alloc_handle(SmContext* ctx, const JS::Value& val) {
-    uint64_t local_id = ctx->next_handle_id++;
-    GjsValueHandle h = gjs_handle_make(ctx->context_id, local_id);
-    HandleEntry entry;
-    entry.value = std::make_unique<JS::PersistentRooted<JS::Value>>(ctx->rt->cx, val);
-    entry.refcount = 1;
-    ctx->handles.emplace(h, std::move(entry));
-    return h;
+    uint32_t idx = 0;
+    if (!ctx->free_list.empty()) {
+        idx = ctx->free_list.back();
+        ctx->free_list.pop_back();
+    } else {
+        if (ctx->handle_slab.size() >= kMaxSlabSlots) {
+            return GJS_VALUE_HANDLE_INVALID;
+        }
+        idx = static_cast<uint32_t>(ctx->handle_slab.size());
+        ctx->handle_slab.emplace_back();
+    }
+    HandleSlot& slot = ctx->handle_slab[idx];
+    slot.value.set(val);
+    slot.refcount = 1;
+    ctx->live_handle_count++;
+    return gjs_handle_make(ctx->context_id, pack_slab_local_id(idx, slot.generation));
 }
 
 GjsStatus lookup_handle(SmContext* ctx, GjsValueHandle h, JS::MutableHandleValue out) {
     if (h == GJS_VALUE_HANDLE_INVALID) return GJS_ERR_INVALID_ARG;
     if (gjs_handle_context_id(h) != ctx->context_id) return GJS_ERR_CROSS_ENGINE;
-    auto it = ctx->handles.find(h);
-    if (it == ctx->handles.end() || !it->second.value) return GJS_ERR_INVALID_ARG;
-    out.set(it->second.value->get());
+    uint64_t local_id = gjs_handle_local_id(h);
+    uint32_t idx = unpack_slab_index(local_id);
+    uint16_t gen = unpack_slab_generation(local_id);
+    if (idx >= ctx->handle_slab.size()) return GJS_ERR_INVALID_ARG;
+    HandleSlot& slot = ctx->handle_slab[idx];
+    if (slot.refcount == 0 || slot.generation != gen) return GJS_ERR_INVALID_ARG;
+    out.set(slot.value.get());
     return GJS_OK;
 }
 
 void release_handle_internal(SmContext* ctx, GjsValueHandle h) {
     if (!ctx || h == GJS_VALUE_HANDLE_INVALID) return;
     if (gjs_handle_context_id(h) != ctx->context_id) return;
-    auto it = ctx->handles.find(h);
-    if (it == ctx->handles.end()) return;
-    if (it->second.refcount > 1) {
-        it->second.refcount--;
+    uint64_t local_id = gjs_handle_local_id(h);
+    uint32_t idx = unpack_slab_index(local_id);
+    uint16_t gen = unpack_slab_generation(local_id);
+    if (idx >= ctx->handle_slab.size()) return;
+    HandleSlot& slot = ctx->handle_slab[idx];
+    if (slot.refcount == 0 || slot.generation != gen) return;
+    if (slot.refcount > 1) {
+        slot.refcount--;
     } else {
-        ctx->handles.erase(it);
+        slot.value.set(JS::UndefinedValue());
+        slot.refcount = 0;
+        slot.generation = bump_generation(slot.generation);
+        ctx->free_list.push_back(idx);
+        ctx->live_handle_count--;
     }
+}
+
+void sm_record_profile_sample(SmRuntime* rt, const std::string& fn_name,
+                              const std::string& url, int32_t line) {
+    if (!rt || !rt->profiling_active) return;
+    rt->profile_samples.push_back(SmProfileSample{fn_name, url, line, monotonic_micros()});
 }
 
 void capture_pending_exception(SmContext* ctx) {
@@ -463,15 +568,27 @@ bool sm_get_synthetic_helper(JSContext* cx, unsigned argc, JS::Value* vp) {
 }
 
 std::string json_escape_str(const std::string& s) {
-    std::string out = "\"";
-    for (char ch : s) {
-        if (ch == '\\' || ch == '"') {
-            out.push_back('\\');
-            out.push_back(ch);
-        } else if (ch == '\n') {
-            out += "\\n";
-        } else {
-            out.push_back(ch);
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char ch : s) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
         }
     }
     out.push_back('"');
@@ -681,7 +798,8 @@ void sm_get_engine_info(GjsEngineInfo* out_info) {
     out_info->abi_version = GJS_ENGINE_ABI_VERSION;
     out_info->kind = GJS_ENGINE_SPIDERMONKEY;
     out_info->caps = GJS_CAP_VALUE_API | GJS_CAP_ESM | GJS_CAP_SYNTHETIC_MODULES |
-                     GJS_CAP_PROMISES | GJS_CAP_WEAK_FINALIZERS;
+                     GJS_CAP_PROMISES | GJS_CAP_WEAK_FINALIZERS |
+                     GJS_CAP_PROFILER | GJS_CAP_DEBUGGER | GJS_CAP_TYPED_ARRAYS;
     out_info->engine_name = "Mozilla SpiderMonkey";
     out_info->engine_version = JS_GetImplementationVersion();
 }
@@ -758,7 +876,7 @@ GjsStatus sm_runtime_memory_stats(GjsEngineRuntime* r, GjsMemoryStats* out_stats
     uint64_t handles = 0;
     uint64_t natives = 0;
     for (SmContext* ctx : rt->contexts) {
-        handles += ctx->handles.size();
+        handles += ctx->live_handle_count;
         natives += ctx->live_natives.size();
     }
 
@@ -799,8 +917,15 @@ GjsStatus sm_context_create(GjsEngineRuntime* r, GjsEngineContext** out_ctx) {
     auto* ctx = new SmContext();
     ctx->rt = rt;
     ctx->context_id = kSmContextIdBase + (g_next_ctx_seq.fetch_add(1) & 0xFFFFFu);
+    ctx->handle_slab.reserve(256);
+    ctx->free_list.reserve(64);
     ctx->global = std::make_unique<JS::PersistentRooted<JSObject*>>(cx, global);
     ctx->native_sym = std::make_unique<JS::PersistentRooted<JS::Symbol*>>(cx, nsym);
+
+    if (!JS_AddExtraGCRootsTracer(cx, sm_trace_handle_slab, ctx)) {
+        delete ctx;
+        return GJS_ERR_INTERNAL;
+    }
 
     rt->contexts.insert(ctx);
     rt->ctx_by_global[global.get()] = ctx;
@@ -817,7 +942,16 @@ void sm_context_destroy(GjsEngineContext* c) {
         ctx->rt->ctx_by_global.erase(ctx->global->get());
     }
 
-    ctx->handles.clear();
+    for (auto& slot : ctx->handle_slab) {
+        slot.value.set(JS::UndefinedValue());
+        slot.refcount = 0;
+    }
+    ctx->handle_slab.clear();
+    ctx->free_list.clear();
+    ctx->live_handle_count = 0;
+    if (ctx->rt && ctx->rt->cx) {
+        JS_RemoveExtraGCRootsTracer(ctx->rt->cx, sm_trace_handle_slab, ctx);
+    }
     ctx->modules_by_spec.clear();
     ctx->synthetic_exports_by_spec.clear();
     ctx->native_sym.reset();
@@ -868,9 +1002,13 @@ GjsStatus sm_value_retain(GjsEngineContext* c, GjsValueHandle h) {
     auto* ctx = smctx(c);
     if (!ctx || h == GJS_VALUE_HANDLE_INVALID) return GJS_ERR_INVALID_ARG;
     if (gjs_handle_context_id(h) != ctx->context_id) return GJS_ERR_CROSS_ENGINE;
-    auto it = ctx->handles.find(h);
-    if (it == ctx->handles.end()) return GJS_ERR_INVALID_ARG;
-    it->second.refcount++;
+    uint64_t local_id = gjs_handle_local_id(h);
+    uint32_t idx = unpack_slab_index(local_id);
+    uint16_t gen = unpack_slab_generation(local_id);
+    if (idx >= ctx->handle_slab.size()) return GJS_ERR_INVALID_ARG;
+    HandleSlot& slot = ctx->handle_slab[idx];
+    if (slot.refcount == 0 || slot.generation != gen) return GJS_ERR_INVALID_ARG;
+    slot.refcount++;
     return GJS_OK;
 }
 
@@ -894,6 +1032,7 @@ GjsValueKind sm_value_typeof(GjsEngineContext* c, GjsValueHandle h) {
     if (v.isString()) return GJS_VAL_STRING;
     if (v.isObject()) {
         JS::RootedObject obj(cx, &v.toObject());
+        if (JS_IsUint8Array(obj)) return GJS_VAL_UINT8_ARRAY;
         if (JS::IsPromiseObject(obj)) return GJS_VAL_PROMISE;
         if (JS_ObjectIsFunction(obj)) return GJS_VAL_FUNCTION;
         bool is_arr = false;
@@ -1455,6 +1594,22 @@ GjsStatus sm_value_call(GjsEngineContext* c, GjsValueHandle func_h, GjsValueHand
         if (!args.append(av)) return GJS_ERR_INTERNAL;
     }
 
+    if (ctx->rt->profiling_active) {
+        std::string fn_name = "<anonymous>";
+        JS::RootedObject fobj(cx, &fv.toObject());
+        JS::RootedFunction jfn(cx, JS_GetObjectFunction(fobj));
+        if (jfn) {
+            JS::RootedString id(cx);
+            if (JS_GetFunctionDisplayId(cx, jfn, &id) && id) {
+                std::string s = js_str_to_utf8(cx, id);
+                if (!s.empty()) fn_name = std::move(s);
+            } else if (JS_IsExceptionPending(cx)) {
+                JS_ClearPendingException(cx);
+            }
+        }
+        sm_record_profile_sample(ctx->rt, fn_name, "<call>", 0);
+    }
+
     JS::RootedValue rval(cx);
     if (!JS::Call(cx, rv, fv, args, &rval)) {
         capture_pending_exception(ctx);
@@ -1503,8 +1658,11 @@ GjsStatus sm_eval_script(GjsEngineContext* c, const char* source, size_t len,
     JSContext* cx = ctx->rt->cx;
     JSAutoRealm ar(cx, *ctx->global);
 
+    const char* fname = filename ? filename : "<eval>";
+    sm_record_profile_sample(ctx->rt, "(script)", fname, 1);
+
     JS::CompileOptions opts(cx);
-    opts.setFileAndLine(filename ? filename : "<eval>", 1);
+    opts.setFileAndLine(fname, 1);
     JS::SourceText<mozilla::Utf8Unit> src_buf;
     if (!src_buf.init(cx, source, len, JS::SourceOwnership::Borrowed)) {
         capture_pending_exception(ctx);
@@ -1541,6 +1699,8 @@ GjsStatus sm_eval_module(GjsEngineContext* c, const char* source, size_t len,
     if (!ctx || !source || !specifier) return GJS_ERR_INVALID_ARG;
     JSContext* cx = ctx->rt->cx;
     JSAutoRealm ar(cx, *ctx->global);
+
+    sm_record_profile_sample(ctx->rt, "(module)", specifier, 1);
 
     JS::RootedObject mod(cx, compile_sm_module(ctx, specifier, source, len));
     if (!mod) {
@@ -1690,6 +1850,419 @@ GjsStatus sm_set_unhandled_rejection_hook(GjsEngineContext* c,
     return GJS_OK;
 }
 
+/* ---------------- ABI v2: Uint8Array, instanceof, Profiler & Debugger ---------------- */
+
+void sm_free_bytes(GjsOwnedBytes bytes) {
+    if (bytes.data) std::free(bytes.data);
+}
+
+GjsStatus sm_value_make_uint8_array(GjsEngineContext* c, const uint8_t* bytes,
+                                    size_t len, GjsValueHandle* out) {
+    auto* ctx = smctx(c);
+    if (!ctx || !out || (len > 0 && !bytes)) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+
+    JS::RootedObject u8(cx, JS_NewUint8Array(cx, len));
+    if (!u8) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_INTERNAL;
+    }
+    if (len > 0 && bytes) {
+        JS::AutoCheckCannotGC nogc;
+        bool is_shared = false;
+        uint8_t* dst = JS_GetUint8ArrayData(u8, &is_shared, nogc);
+        if (!dst) return GJS_ERR_INTERNAL;
+        std::memcpy(dst, bytes, len);
+    }
+    *out = alloc_handle(ctx, JS::ObjectValue(*u8));
+    return *out != GJS_VALUE_HANDLE_INVALID ? GJS_OK : GJS_ERR_INTERNAL;
+}
+
+GjsStatus sm_value_get_uint8_array(GjsEngineContext* c, GjsValueHandle h,
+                                   GjsOwnedBytes* out_buf) {
+    auto* ctx = smctx(c);
+    if (!ctx || !out_buf) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+    JS::RootedValue v(cx);
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    if (!v.isObject()) return GJS_ERR_TYPE;
+
+    JS::RootedObject obj(cx, &v.toObject());
+    size_t len = 0;
+    bool is_shared = false;
+    uint8_t* src = nullptr;
+    {
+        JS::AutoCheckCannotGC nogc;
+        if (!JS_GetObjectAsUint8Array(obj, &len, &is_shared, &src)) {
+            return GJS_ERR_TYPE;
+        }
+        if (len == 0) {
+            out_buf->data = nullptr;
+            out_buf->len = 0;
+            return GJS_OK;
+        }
+        auto* buf = static_cast<uint8_t*>(std::malloc(len));
+        if (!buf) return GJS_ERR_INTERNAL;
+        if (src) {
+            std::memcpy(buf, src, len);
+        } else {
+            std::memset(buf, 0, len);
+        }
+        out_buf->data = buf;
+        out_buf->len = len;
+    }
+    return GJS_OK;
+}
+
+GjsStatus sm_value_instanceof(GjsEngineContext* c, GjsValueHandle obj_h,
+                              GjsValueHandle ctor_h, bool* out_bool) {
+    auto* ctx = smctx(c);
+    if (!ctx || !out_bool) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+    JS::RootedValue ov(cx), cv(cx);
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    st = lookup_handle(ctx, ctor_h, &cv);
+    if (st != GJS_OK) return st;
+    if (!cv.isObject()) return GJS_ERR_TYPE;
+    JS::RootedObject ctor_obj(cx, &cv.toObject());
+    bool res = false;
+    if (!JS_HasInstance(cx, ctor_obj, ov, &res)) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out_bool = res;
+    return GJS_OK;
+}
+
+GjsStatus sm_profiler_start(GjsEngineRuntime* r, const char* title) {
+    auto* rt = smrt(r);
+    if (!rt || !rt->cx) return GJS_ERR_INVALID_ARG;
+    if (rt->profiling_active) return GJS_ERR_INVALID_ARG;
+    rt->profiling_active = true;
+    rt->active_profile_title = (title && title[0] != '\0')
+        ? std::string(title) : std::string("gjs-spidermonkey-profile");
+    rt->profile_start_us = monotonic_micros();
+    rt->profile_start_gc_count = rt->gc_count;
+    rt->profile_samples.clear();
+    return GJS_OK;
+}
+
+GjsStatus sm_profiler_stop(GjsEngineRuntime* r, GjsOwnedString* out_json) {
+    auto* rt = smrt(r);
+    if (!rt || !rt->cx || !out_json) return GJS_ERR_INVALID_ARG;
+    if (!rt->profiling_active) return GJS_ERR_INVALID_ARG;
+
+    int64_t end_us = monotonic_micros();
+    rt->profiling_active = false;
+
+    struct NodeAgg {
+        uint32_t id = 0;
+        std::string function_name;
+        std::string url;
+        int32_t line = -1;
+        uint32_t hit_count = 0;
+    };
+    std::vector<NodeAgg> nodes;
+    std::unordered_map<std::string, size_t> key_to_idx;
+    std::vector<uint32_t> sample_node_ids;
+    std::vector<int64_t> time_deltas;
+
+    int64_t prev_ts = rt->profile_start_us;
+    for (const auto& s : rt->profile_samples) {
+        std::string key = s.function_name + "\x1f" + s.url + "\x1f" + std::to_string(s.line);
+        auto it = key_to_idx.find(key);
+        size_t idx = 0;
+        if (it == key_to_idx.end()) {
+            idx = nodes.size();
+            uint32_t node_id = static_cast<uint32_t>(idx + 2);
+            nodes.push_back(NodeAgg{node_id, s.function_name, s.url, s.line > 0 ? s.line - 1 : -1, 0});
+            key_to_idx.emplace(std::move(key), idx);
+        } else {
+            idx = it->second;
+        }
+        nodes[idx].hit_count++;
+        sample_node_ids.push_back(nodes[idx].id);
+        int64_t delta = s.timestamp_us >= prev_ts ? (s.timestamp_us - prev_ts) : 0;
+        time_deltas.push_back(delta);
+        prev_ts = s.timestamp_us;
+    }
+
+    size_t used_heap = JS_GetGCParameter(rt->cx, JSGC_BYTES);
+    size_t total_heap = JS_GetGCParameter(rt->cx, JSGC_MAX_BYTES);
+    uint64_t gc_delta = rt->gc_count - rt->profile_start_gc_count;
+
+    std::ostringstream os;
+    os << "{\"title\":" << json_escape_str(rt->active_profile_title)
+       << ",\"engine\":\"spidermonkey\""
+       << ",\"startTime\":" << rt->profile_start_us
+       << ",\"endTime\":" << end_us
+       << ",\"nodes\":[{\"id\":1,\"callFrame\":{\"functionName\":\"(root)\",\"scriptId\":\"0\",\"url\":\"\",\"lineNumber\":-1,\"columnNumber\":-1},\"hitCount\":0";
+    if (!nodes.empty()) {
+        os << ",\"children\":[";
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (i > 0) os << ',';
+            os << nodes[i].id;
+        }
+        os << ']';
+    }
+    os << '}';
+    for (const auto& n : nodes) {
+        os << ",{\"id\":" << n.id
+           << ",\"callFrame\":{\"functionName\":" << json_escape_str(n.function_name)
+           << ",\"scriptId\":\"0\""
+           << ",\"url\":" << json_escape_str(n.url)
+           << ",\"lineNumber\":" << n.line
+           << ",\"columnNumber\":-1}"
+           << ",\"hitCount\":" << n.hit_count << '}';
+    }
+    os << "],\"samples\":[";
+    for (size_t i = 0; i < sample_node_ids.size(); ++i) {
+        if (i > 0) os << ',';
+        os << sample_node_ids[i];
+    }
+    os << "],\"timeDeltas\":[";
+    for (size_t i = 0; i < time_deltas.size(); ++i) {
+        if (i > 0) os << ',';
+        os << time_deltas[i];
+    }
+    os << "],\"gcStats\":{\"gcCount\":" << gc_delta
+       << ",\"totalGcCount\":" << rt->gc_count
+       << ",\"usedHeapBytes\":" << used_heap
+       << ",\"totalHeapBytes\":" << total_heap << "}}";
+
+    rt->profile_samples.clear();
+    *out_json = make_owned_string(os.str());
+    return GJS_OK;
+}
+
+bool sm_json_write_cb(const char16_t* buf, uint32_t len, void* data) {
+    auto* out = static_cast<std::string*>(data);
+    for (uint32_t i = 0; i < len; ++i) {
+        uint32_t cp = buf[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && (i + 1) < len) {
+            uint32_t lo = buf[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                ++i;
+            }
+        }
+        if (cp < 0x80) {
+            out->push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return true;
+}
+
+std::string sm_value_type_name(JSContext* cx, JS::HandleValue v) {
+    if (v.isUndefined()) return "undefined";
+    if (v.isNull()) return "null";
+    if (v.isBoolean()) return "boolean";
+    if (v.isNumber()) return "number";
+    if (v.isString()) return "string";
+    if (v.isObject()) {
+        JS::RootedObject obj(cx, &v.toObject());
+        if (JS_IsUint8Array(obj)) return "uint8array";
+        if (JS::IsPromiseObject(obj)) return "promise";
+        if (JS_ObjectIsFunction(obj)) return "function";
+        bool is_arr = false;
+        if (JS::IsArrayObject(cx, obj, &is_arr) && is_arr) return "array";
+        if (JS_ErrorFromException(cx, obj)) return "error";
+        return "object";
+    }
+    return "unknown";
+}
+
+GjsStatus sm_debugger_eval_inspect(GjsEngineContext* c, const char* expr, size_t len,
+                                   GjsOwnedString* out_json) {
+    auto* ctx = smctx(c);
+    if (!ctx || !expr || !out_json) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+
+    JS::CompileOptions opts(cx);
+    opts.setFileAndLine("<debugger-inspect>", 1);
+    JS::SourceText<mozilla::Utf8Unit> src_buf;
+    if (!src_buf.init(cx, expr, len, JS::SourceOwnership::Borrowed)) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_EXCEPTION;
+    }
+
+    JS::RootedValue val(cx);
+    if (!JS::Evaluate(cx, opts, src_buf, &val)) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_EXCEPTION;
+    }
+    js::RunJobs(cx);
+    if (JS_IsExceptionPending(cx)) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_EXCEPTION;
+    }
+
+    std::string type_str = sm_value_type_name(cx, val);
+    std::string desc;
+    if (val.isUndefined()) {
+        desc = "undefined";
+    } else if (val.isNull()) {
+        desc = "null";
+    } else {
+        JS::RootedString s(cx, JS::ToString(cx, val));
+        if (s) {
+            desc = js_str_to_utf8(cx, s);
+        } else {
+            JS_ClearPendingException(cx);
+        }
+    }
+
+    std::string json_val;
+    bool has_json_val = false;
+    if (!val.isUndefined() && !(val.isObject() && JS_ObjectIsFunction(&val.toObject()))) {
+        JS::RootedValue copy_v(cx, val);
+        JS::RootedObject replacer(cx, nullptr);
+        JS::RootedValue space(cx, JS::UndefinedValue());
+        if (JS::ToJSON(cx, copy_v, replacer, space, sm_json_write_cb, &json_val)) {
+            has_json_val = !json_val.empty();
+        } else {
+            JS_ClearPendingException(cx);
+        }
+    }
+
+    std::ostringstream os;
+    os << "{\"type\":" << json_escape_str(type_str);
+    if (val.isObject()) {
+        JS::RootedObject obj(cx, &val.toObject());
+        const JSClass* clasp = JS::GetClass(obj);
+        if (clasp && clasp->name) {
+            os << ",\"className\":" << json_escape_str(clasp->name);
+        }
+    }
+    os << ",\"description\":" << json_escape_str(desc);
+    if (has_json_val) {
+        os << ",\"value\":" << json_val;
+    }
+    if (val.isObject()) {
+        JS::RootedObject obj(cx, &val.toObject());
+        JS::Rooted<JS::IdVector> ids(cx, JS::IdVector(cx));
+        os << ",\"preview\":{\"properties\":[";
+        if (JS_Enumerate(cx, obj, &ids)) {
+            size_t limit = ids.get().length() < 32u ? ids.get().length() : 32u;
+            bool first = true;
+            for (size_t i = 0; i < limit; ++i) {
+                JS::RootedId id(cx, ids.get()[i]);
+                JS::RootedValue kv(cx), pv(cx);
+                if (!JS_IdToValue(cx, id, &kv)) {
+                    JS_ClearPendingException(cx);
+                    continue;
+                }
+                JS::RootedString ks(cx, JS::ToString(cx, kv));
+                if (!ks) {
+                    JS_ClearPendingException(cx);
+                    continue;
+                }
+                if (!JS_GetPropertyById(cx, obj, id, &pv)) {
+                    JS_ClearPendingException(cx);
+                    continue;
+                }
+                if (!first) os << ',';
+                first = false;
+                std::string kstr = js_str_to_utf8(cx, ks);
+                std::string ptype = sm_value_type_name(cx, pv);
+                std::string pdesc;
+                if (pv.isUndefined()) {
+                    pdesc = "undefined";
+                } else if (pv.isNull()) {
+                    pdesc = "null";
+                } else {
+                    JS::RootedString ps(cx, JS::ToString(cx, pv));
+                    if (ps) {
+                        pdesc = js_str_to_utf8(cx, ps);
+                    } else {
+                        JS_ClearPendingException(cx);
+                    }
+                }
+                os << "{\"name\":" << json_escape_str(kstr)
+                   << ",\"type\":" << json_escape_str(ptype)
+                   << ",\"value\":" << json_escape_str(pdesc) << '}';
+            }
+        } else {
+            JS_ClearPendingException(cx);
+        }
+        os << "]}";
+    }
+    os << '}';
+    *out_json = make_owned_string(os.str());
+    return GJS_OK;
+}
+
+GjsStatus sm_debugger_get_stack(GjsEngineContext* c, GjsOwnedString* out_json) {
+    auto* ctx = smctx(c);
+    if (!ctx || !out_json) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+
+    JS::RootedObject saved_frame(cx);
+    if (!JS::CaptureCurrentStack(cx, &saved_frame, JS::StackCapture(JS::MaxFrames(64)))) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_EXCEPTION;
+    }
+
+    std::ostringstream os;
+    os << "{\"engine\":\"spidermonkey\",\"frames\":[";
+    bool first = true;
+    JS::RootedObject cur(cx, saved_frame);
+    while (cur) {
+        JS::RootedString fn_str(cx);
+        JS::RootedString src_str(cx);
+        uint32_t src_id = 0;
+        uint32_t line = 0;
+        JS::TaggedColumnNumberOneOrigin col;
+        JS::GetSavedFrameFunctionDisplayName(cx, nullptr, cur, &fn_str, JS::SavedFrameSelfHosted::Exclude);
+        JS::GetSavedFrameSource(cx, nullptr, cur, &src_str, JS::SavedFrameSelfHosted::Exclude);
+        JS::GetSavedFrameSourceId(cx, nullptr, cur, &src_id, JS::SavedFrameSelfHosted::Exclude);
+        JS::GetSavedFrameLine(cx, nullptr, cur, &line, JS::SavedFrameSelfHosted::Exclude);
+        JS::GetSavedFrameColumn(cx, nullptr, cur, &col, JS::SavedFrameSelfHosted::Exclude);
+
+        std::string fn = fn_str ? js_str_to_utf8(cx, fn_str) : "";
+        std::string url = src_str ? js_str_to_utf8(cx, src_str) : "";
+
+        if (!first) os << ',';
+        first = false;
+        os << "{\"functionName\":" << json_escape_str(fn)
+           << ",\"url\":" << json_escape_str(url)
+           << ",\"lineNumber\":" << line
+           << ",\"columnNumber\":" << col.oneOriginValue()
+           << ",\"scriptId\":" << src_id
+           << ",\"isEval\":false"
+           << ",\"isConstructor\":false}";
+
+        JS::RootedObject parent(cx);
+        if (JS::GetSavedFrameParent(cx, nullptr, cur, &parent, JS::SavedFrameSelfHosted::Exclude) !=
+            JS::SavedFrameResult::Ok) {
+            break;
+        }
+        cur = parent;
+    }
+    os << "]}";
+    *out_json = make_owned_string(os.str());
+    return GJS_OK;
+}
+
 const GjsEngineVTable kSmVTable = {
     GJS_ENGINE_ABI_VERSION,
     sm_get_engine_info,
@@ -1742,6 +2315,14 @@ const GjsEngineVTable kSmVTable = {
     sm_promise_new,
     sm_drain_microtasks,
     sm_set_unhandled_rejection_hook,
+    sm_free_bytes,
+    sm_value_make_uint8_array,
+    sm_value_get_uint8_array,
+    sm_value_instanceof,
+    sm_profiler_start,
+    sm_profiler_stop,
+    sm_debugger_eval_inspect,
+    sm_debugger_get_stack,
 };
 
 }  // namespace

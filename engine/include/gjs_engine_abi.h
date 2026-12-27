@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define GJS_ENGINE_ABI_VERSION 1u
+#define GJS_ENGINE_ABI_VERSION 2u
 
 typedef enum GjsEngineKind {
     GJS_ENGINE_UNKNOWN = 0,
@@ -34,7 +34,10 @@ typedef enum GjsEngineCaps {
     GJS_CAP_SYNTHETIC_MODULES = 1u << 2,
     GJS_CAP_PROMISES = 1u << 3,
     GJS_CAP_NATIVE_GJS_BUILTINS = 1u << 4,
-    GJS_CAP_WEAK_FINALIZERS = 1u << 5
+    GJS_CAP_WEAK_FINALIZERS = 1u << 5,
+    GJS_CAP_PROFILER = 1u << 6,
+    GJS_CAP_DEBUGGER = 1u << 7,
+    GJS_CAP_TYPED_ARRAYS = 1u << 8
 } GjsEngineCaps;
 
 typedef enum GjsStatus {
@@ -60,7 +63,8 @@ typedef enum GjsValueKind {
     GJS_VAL_ARRAY = 8,
     GJS_VAL_FUNCTION = 9,
     GJS_VAL_PROMISE = 10,
-    GJS_VAL_ERROR = 11
+    GJS_VAL_ERROR = 11,
+    GJS_VAL_UINT8_ARRAY = 12
 } GjsValueKind;
 
 typedef enum GjsErrorKind {
@@ -107,6 +111,12 @@ typedef struct GjsOwnedString {
     char* data;
     size_t len;
 } GjsOwnedString;
+
+/* Raw byte buffer allocated by the adapter; always release with vtable->free_bytes. */
+typedef struct GjsOwnedBytes {
+    uint8_t* data;
+    size_t len;
+} GjsOwnedBytes;
 
 typedef struct GjsEngineInfo {
     uint32_t abi_version;
@@ -334,6 +344,34 @@ typedef struct GjsEngineVTable {
     GjsStatus (*set_unhandled_rejection_hook)(GjsEngineContext* ctx,
                                               GjsUnhandledRejectionCallback cb,
                                               void* userdata);
+
+    /* ABI v2: Byte buffers & TypedArrays (Uint8Array) */
+    void (*free_bytes)(GjsOwnedBytes bytes);
+    GjsStatus (*value_make_uint8_array)(GjsEngineContext* ctx,
+                                        const uint8_t* bytes,
+                                        size_t len,
+                                        GjsValueHandle* out);
+    GjsStatus (*value_get_uint8_array)(GjsEngineContext* ctx,
+                                       GjsValueHandle h,
+                                       GjsOwnedBytes* out_buf);
+
+    /* ABI v2: Prototype / instanceof operator */
+    GjsStatus (*value_instanceof)(GjsEngineContext* ctx,
+                                  GjsValueHandle obj,
+                                  GjsValueHandle ctor,
+                                  bool* out_bool);
+
+    /* ABI v2: CPU Profiler (Chrome DevTools / Sysprof-compatible JSON) */
+    GjsStatus (*profiler_start)(GjsEngineRuntime* rt, const char* title);
+    GjsStatus (*profiler_stop)(GjsEngineRuntime* rt, GjsOwnedString* out_json);
+
+    /* ABI v2: Debugger inspection & stack capture (JSON) */
+    GjsStatus (*debugger_eval_inspect)(GjsEngineContext* ctx,
+                                       const char* expr,
+                                       size_t len,
+                                       GjsOwnedString* out_json);
+    GjsStatus (*debugger_get_stack)(GjsEngineContext* ctx,
+                                    GjsOwnedString* out_json);
 } GjsEngineVTable;
 
 /* Symbol exported by every dynamically loadable C++ engine adapter (.so). */

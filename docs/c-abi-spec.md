@@ -1,4 +1,4 @@
-# GJS-V8 Engine Abstraction C ABI Specification (v1)
+# GJS-V8 Engine Abstraction C ABI Specification (v2)
 
 **Header**: [`engine/include/gjs_engine_abi.h`](../engine/include/gjs_engine_abi.h)
 **C++ RAII Wrapper**: [`engine/include/gjs_engine_cpp.hpp`](../engine/include/gjs_engine_cpp.hpp)
@@ -10,7 +10,7 @@
    ```c
    const GjsEngineVTable* gjs_engine_adapter_vtable(void);
    ```
-3. **Cross-Engine Safety by Construction**: Every `GjsValueHandle` encodes a globally unique 24-bit `context_id` in bits `[63:40]` and a 40-bit context-local slot ID in bits `[39:0]`. Any adapter function receiving a handle with a mismatched `context_id` immediately returns `GJS_ERR_CROSS_ENGINE` without dereferencing any engine state.
+3. **Cross-Engine Safety & O(1) Slab Handles by Construction**: Every `GjsValueHandle` encodes a globally unique 24-bit `context_id` in bits `[63:40]` and a 40-bit context-local slab token in bits `[39:0]` (16-bit non-zero `generation` in `[39:24]` + 24-bit `slot_index` in `[23:0]`). Any adapter function receiving a handle with a mismatched `context_id` immediately returns `GJS_ERR_CROSS_ENGINE` without dereferencing any engine state, and stale/released handles are rejected in O(1) via generation mismatch.
 
 ## 2. Handle Ownership & Refcounting Contract
 
@@ -22,6 +22,7 @@
 | `GjsNativeCallback` arguments (`this_val`, `argv[i]`) | Borrowed by the callback for the duration of the call. Call `value_retain` to persist beyond return (e.g., JS callback stored in a GLib timer or GObject signal `GClosure`). |
 | `GjsNativeCallback` return (`*out_result`) | Transfers 1 reference to the adapter. Adapter unboxes the JS value and calls `value_release(ctx, *out_result)`. Leaving `*out_result = 0` returns JS `undefined`. |
 | `GjsOwnedString` | Allocated by adapter; must be freed via `vtable->free_string(str)`. |
+| `GjsOwnedBytes` | Raw `uint8_t*` buffer allocated by adapter; must be freed via `vtable->free_bytes(bytes)`. |
 
 ## 3. Native Object Attachments & Finalizers
 
@@ -44,3 +45,25 @@ When `eval_module` (or dynamic `import()`) encounters an import specifier:
 - `has_exception(ctx)` inspects whether a pending exception is present; `take_exception(ctx, &info)` retrieves and clears it.
 - Inside a `GjsNativeCallback`, call `throw_error(ctx, kind, msg)` and return `GJS_ERR_EXCEPTION` to propagate a native error as a JS exception.
 - Microtasks are drained explicitly via `drain_microtasks(ctx)` at the end of `eval_script`, `eval_module`, and after every native GLib/GObject callback invocation.
+
+## 6. ABI v2 Extensions (Capabilities, TypedArrays, `instanceof`, Profiler & Debugger)
+
+### Capability Flags (`GjsEngineCaps`)
+- `GJS_CAP_PROFILER = 1u << 6`: Adapter implements `profiler_start` / `profiler_stop`.
+- `GJS_CAP_DEBUGGER = 1u << 7`: Adapter implements `debugger_eval_inspect` / `debugger_get_stack`.
+- `GJS_CAP_TYPED_ARRAYS = 1u << 8`: Adapter implements `GJS_VAL_UINT8_ARRAY`, `value_make_uint8_array`, and `value_get_uint8_array`.
+
+### `Uint8Array` & `instanceof`
+- `GJS_VAL_UINT8_ARRAY = 12` is returned by `value_typeof` for `Uint8Array` instances (detected prior to generic `GJS_VAL_OBJECT`/`GJS_VAL_ARRAY`).
+- `value_make_uint8_array(ctx, bytes, len, out)` creates a new `Uint8Array` copying `len` bytes from `bytes` (`bytes` may be `NULL` when `len == 0`).
+- `value_get_uint8_array(ctx, h, out_buf)` copies the view's bytes into a `GjsOwnedBytes` buffer (released with `free_bytes`), respecting `byteOffset` and `byteLength`.
+- `value_instanceof(ctx, obj, ctor, out_bool)` evaluates ECMAScript `obj instanceof ctor` (honoring prototype chains and `Symbol.hasInstance`).
+
+### CPU Profiler
+- `profiler_start(rt, title)` starts CPU profiling on the runtime.
+- `profiler_stop(rt, out_json)` stops profiling and returns Chrome DevTools / Sysprof-compatible `.cpuprofile` JSON (`title`, `engine`, `startTime`, `endTime`, `nodes`, `samples`, `timeDeltas`) in a `GjsOwnedString`.
+- Adapters lacking `GJS_CAP_PROFILER` (such as `gjs_legacy`) return `GJS_ERR_UNSUPPORTED`.
+
+### Debugger / Inspector
+- `debugger_eval_inspect(ctx, expr, len, out_json)` evaluates `expr` and returns a structured JSON preview (`type`, `className`, `description`, `value`, `preview`) in a `GjsOwnedString`.
+- `debugger_get_stack(ctx, out_json)` captures the current JavaScript call stack (`engine`, `frames: [{functionName, url, lineNumber, columnNumber, scriptId, isEval, isConstructor}]`) as JSON in a `GjsOwnedString`.
