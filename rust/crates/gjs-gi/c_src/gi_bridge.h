@@ -186,6 +186,7 @@ void gi_bridge_gobject_set_f64_fast(void* obj, double value, void* pspec);
 uint64_t gi_bridge_struct_get_gtype(const char* ns, const char* struct_name);
 void gi_bridge_struct_list_methods(const char* ns, const char* struct_name,
                                    GiBridgeMemberVisitor cb, void* userdata);
+void* gi_bridge_struct_alloc_zero(const char* ns, const char* struct_name, uint64_t* out_gtype);
 void* gi_bridge_boxed_copy(uint64_t gtype, void* ptr);
 void gi_bridge_boxed_free(uint64_t gtype, void* ptr);
 
@@ -293,6 +294,8 @@ uint32_t gi_bridge_timeout_add_seconds(int32_t priority, uint32_t interval_sec,
                                        GiBridgeDestroyFn destroy_cb);
 uint32_t gi_bridge_idle_add(int32_t priority, GiBridgeSourceFn cb,
                             void* userdata, GiBridgeDestroyFn destroy_cb);
+bool gi_bridge_source_set_closure(void* source, GiBridgeSourceFn cb,
+                                  void* userdata, GiBridgeDestroyFn destroy_cb);
 bool gi_bridge_source_remove(uint32_t source_id);
 bool gi_bridge_main_context_iteration(bool may_block);
 

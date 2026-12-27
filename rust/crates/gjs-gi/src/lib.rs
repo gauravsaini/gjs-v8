@@ -40,8 +40,12 @@ unsafe extern "C" fn gobject_finalizer(ptr: *mut c_void, _ud: *mut c_void) {
 unsafe extern "C" fn boxed_finalizer(ptr: *mut c_void, _ud: *mut c_void) {
     if !ptr.is_null() {
         let holder = Box::from_raw(ptr as *mut BoxedHolder);
-        if holder.owned && !holder.ptr.is_null() && holder.gtype != 0 {
-            gi_bridge_boxed_free(holder.gtype, holder.ptr);
+        if holder.owned && !holder.ptr.is_null() {
+            if holder.gtype != 0 {
+                gi_bridge_boxed_free(holder.gtype, holder.ptr);
+            } else {
+                gi_bridge_free_str(holder.ptr as *mut c_char);
+            }
         }
     }
 }
@@ -801,6 +805,20 @@ impl GiContextState {
             let mut ret = GiBridgeVal::default();
             let mut out_cnt = 0usize;
             let mut err: *mut c_char = std::ptr::null_mut();
+            if compiled_new == 0 {
+                // Zero-initialize boxed/plain GIR structs that have no `new` constructor
+                // (e.g. `new giCairo.RectangleInt()`).
+                let c_ns2 = CString::new(ns_s.as_str()).unwrap_or_default();
+                let c_owner2 = CString::new(name_s.as_str()).unwrap_or_default();
+                let mut alloc_gt = 0u64;
+                let raw_ptr = unsafe {
+                    gi_bridge_struct_alloc_zero(c_ns2.as_ptr(), c_owner2.as_ptr(), &mut alloc_gt)
+                };
+                if !raw_ptr.is_null() {
+                    let skey = format!("{ns_s}.{name_s}");
+                    return gi.wrap_boxed(inv.ctx, alloc_gt, Some(&skey), raw_ptr, true);
+                }
+            }
             let ok = if compiled_new != 0 {
                 unsafe {
                     gi_bridge_invoke_compiled(
@@ -2755,6 +2773,51 @@ impl GiContextState {
         })?;
         gobj.set_property("signal_handler_unblock", &f_unblock)?;
 
+        // GObject.source_set_closure(source, callback)
+        let f_source_closure = ctx.make_function("source_set_closure", |inv| {
+            if inv.args.len() < 2 {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "GObject.source_set_closure(source, callback) requires 2 arguments".into(),
+                ));
+            }
+            let hp = inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_BOXED)?;
+            let src_ptr = unsafe { (*(hp as *const BoxedHolder)).ptr };
+            if src_ptr.is_null() {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "GObject.source_set_closure: source is null".into(),
+                ));
+            }
+            let cb = inv.args[1].clone();
+            if cb.kind() != GjsValueKind::Function {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrType,
+                    "GObject.source_set_closure: callback must be a function".into(),
+                ));
+            }
+            let state = Box::into_raw(Box::new(SourceCbState {
+                ctx_weak: inv.ctx.downgrade(),
+                cb_handle: cb.into_raw(),
+            })) as *mut c_void;
+            let ok = unsafe {
+                gi_bridge_source_set_closure(
+                    src_ptr,
+                    source_cb_trampoline,
+                    state,
+                    source_cb_destroy,
+                )
+            };
+            if !ok {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrException,
+                    "g_source_set_closure failed".into(),
+                ));
+            }
+            inv.ctx.undefined()
+        })?;
+        gobj.set_property("source_set_closure", &f_source_closure)?;
+
         // ParamSpec helpers: int, uint, int64, uint64, boolean, double, string, object, boxed, jsobject, enum, flags
         let ps = ctx.make_object()?;
 
@@ -3744,6 +3807,9 @@ unsafe extern "C" fn source_cb_trampoline(ud: *mut c_void) -> bool {
     let Some(ctx) = state.ctx_weak.upgrade() else {
         return false;
     };
+    // Drain pending JS Promise microtasks BEFORE firing any GLib macrotask source
+    // (matches GNOME GJS microtask checkpoint ordering across all GSource priorities).
+    let _ = ctx.drain_microtasks();
     let Ok(cb_fn) = ctx.wrap_retained(state.cb_handle) else {
         return false;
     };
