@@ -52,14 +52,14 @@
   - **CLI Tooling**: `--profile=*.json` (Chrome DevTools CPU profile), `--profile=*.syscap` (real binary GNOME Sysprof capture with `0xFDCA975E` magic), `--inspect-stdio` & `--inspect[=127.0.0.1:9229]` (real `v8_inspector` CDP), and interactive stdin REPL
 - **Real Upstream GNOME GJS 1.86.0 Jasmine Suite (`docs/upstream-gjs-tests-report.md`)**:
   - Executes unmodified upstream `jasmine.js` (3.6.0) + 14 self-contained upstream GNOME GJS 1.86.0 test suites (200/200 specs on system `/usr/bin/gjs` oracle).
-  - **7/14 full suites 100% PASS** (`testself`, `testGlobal`, `testMainloop`, `testSignals`, `testLang`, `testFormat`, `testGettext`) + `testTimers` (11/16) & `testCairoModule` (1/3) = **100/119 executed specs (84.0%)** with **100% identical V8 <-> SpiderMonkey parity**.
+  - **10/14 full suites 100% PASS** (`testself` 6/6, `testGlobal` 10/10, `testMainloop` 8/8, `testSignals` 42/42, `testLang` 9/9, `testFormat` 12/12, `testGettext` 1/1, `testCairoModule` 3/3, `testAsync` 10/10, `testTimers` 16/16) = **117/129 executed specs (90.7%)** with **100% identical V8 <-> SpiderMonkey parity**.
 - **M7 ABI v3 V8 Fast API Performance & Stability (`docs/benchmarks/baseline-vs-v8.md`)**:
-  - Wiring ABI v3 V8 Fast API (`v8::CFunction::Make`) + zero-handle direct C `bool`/`i32`/`f64` GObject property accessors + fused `WeakRef` signal dispatch slashed GI/GObject/signal latency by **2.5x–5.7x** over v0.2.0 (**6.3x–14.3x** over M1):
-    - `gi_fn_10k`: **`2.08 ms`** on V8 (down from `7.50 ms`), **`1.74 ms`** on SpiderMonkey (faster than system `/usr/bin/gjs` `1.83 ms`)
-    - `gobject_prop_10k`: **`4.37 ms`** on V8 (5.7x faster than v0.2.0's `25.01 ms`, approaching system GJS `3.56 ms`)
-    - `gobject_signal_5k`: **`10.57 ms`** on V8 (down from `26.16 ms`), **`8.62 ms`** on SpiderMonkey (faster than system GJS `9.17 ms`)
-    - `js_compute_5m`: **`5.51 ms`** on V8 (faster than system GJS `6.45 ms`)
-  - 50-cycle GI+Signal+MainLoop+GC stability stress passes with **0 errors** and flat RSS (`42,068 -> 42,164 KB` V8, `24,948 -> 25,096 KB` SpiderMonkey).
+  - Wiring ABI v3 V8 Fast API (`v8::CFunction::Make`) + zero-handle direct C `bool`/`i32`/`f64` GObject property accessors + fused `WeakRef` signal dispatch slashed GI/GObject/signal latency by **2.5x–5.9x** over v0.2.0 (**6.5x–14.7x** over M1):
+    - `gi_fn_10k`: **`2.24 ms`** on V8 (down from `7.50 ms`), **`1.72 ms`** on SpiderMonkey (faster than system `/usr/bin/gjs` `1.80 ms`)
+    - `gobject_prop_10k`: **`4.24 ms`** on V8 (5.9x faster than v0.2.0's `25.01 ms`, approaching system GJS `3.35 ms`)
+    - `gobject_signal_5k`: **`10.30 ms`** on V8 (down from `26.16 ms`), **`8.56 ms`** on SpiderMonkey (faster than system GJS `9.38 ms`)
+    - `js_compute_5m`: **`5.60 ms`** on V8 (faster than system GJS `6.57 ms`)
+  - 50-cycle GI+Signal+MainLoop+GC stability stress passes with **0 errors** and flat RSS (`42,212 -> 42,276 KB` V8, `24,920 -> 25,116 KB` SpiderMonkey).
 - **Drop-In `GjsContext` Shim & C11 Embedder**:
   - `libgjs_v8_compat.so` implements upstream `<gjs/gjs.h>` `GjsContext` GObject ABI backed by `libgjs_v8_embed.so` (verified by `tests/embedder/test_gjs_dropin_host.c` with zero `libgjs.so.0` linkage on V8 & SpiderMonkey).
 - **Reproducible Debian Packaging**: `scripts/build_deb.sh` builds and smoke-tests `dist-stage/gjs-v8_0.3.0_amd64.deb` (including `libgjs_v8_compat.so`) and `dist-stage/gjs-v8-dev_0.3.0_amd64.deb` with zero root privileges required.
