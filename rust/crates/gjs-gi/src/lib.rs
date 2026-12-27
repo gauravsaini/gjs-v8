@@ -897,6 +897,7 @@ struct GiContextInner {
     glib_error_ctor: Option<GjsValueHandle>,
     throw_trampoline_fn: Option<GjsValueHandle>,
     throw_sentinel_fn: Option<GjsValueHandle>,
+    vfunc_invoke_fn: Option<GjsValueHandle>,
     error_domain_ctors: HashMap<u32, GjsValueHandle>,
     /// Cached `GObject.Interface` base class constructor
     gobject_iface_ctor: Option<GjsValueHandle>,
@@ -3888,6 +3889,7 @@ impl GiContextState {
                         return new GError(domain, code, message);
                     }
                 }
+                Object.defineProperty(GError.prototype, '__gjs_is_gerror', { value: true });
                 Object.defineProperty(GError, 'name', { value: 'GLib.Error', configurable: true });
                 return GError;
             })"#,
@@ -3930,6 +3932,55 @@ impl GiContextState {
         inner.throw_trampoline_fn = Some(wrap_fn.clone().into_raw());
         inner.throw_sentinel_fn = Some(sentinel_fn.clone().into_raw());
         Ok((wrap_fn, sentinel_fn))
+    }
+
+    fn ensure_vfunc_invoke_helper(&self, ctx: &EngineContext) -> EngineResult<JsValue> {
+        if let Some(h) = self.inner.borrow().vfunc_invoke_fn {
+            return ctx.wrap_retained(h);
+        }
+        let helper = ctx.eval_script(
+            r#"(function(fn, self, args) {
+                try {
+                    return { ok: true, value: fn.apply(self, args) };
+                } catch (e) {
+                    if (e && e.__gjs_is_gerror === true) {
+                        return {
+                            ok: false,
+                            isGError: true,
+                            domain: (Number(e.domain) >>> 0),
+                            code: (Number(e.code) | 0),
+                            message: e.message !== undefined && e.message !== null ? String(e.message) : ''
+                        };
+                    }
+                    if (e instanceof TypeError) return { ok: false, message: 'TypeError: ' + String(e.message ?? '') };
+                    if (e instanceof ReferenceError) return { ok: false, message: 'ReferenceError: ' + String(e.message ?? '') };
+                    if (e instanceof RangeError) return { ok: false, message: 'RangeError: ' + String(e.message ?? '') };
+                    if (e instanceof SyntaxError) return { ok: false, message: 'SyntaxError: ' + String(e.message ?? '') };
+                    if (e instanceof Error) return { ok: false, message: String(e.message ?? '') };
+                    if (e === null) return { ok: false, message: 'null' };
+                    if (e === undefined) return { ok: false, message: 'undefined' };
+                    if (typeof e === 'string') return { ok: false, message: JSON.stringify(e) };
+                    if (typeof e === 'bigint') return { ok: false, message: e.toString() + 'n' };
+                    if (typeof e === 'symbol') {
+                        return { ok: false, message: 'Symbol(' + (e.description !== undefined ? JSON.stringify(e.description) : '') + ')' };
+                    }
+                    if (typeof e === 'object') {
+                        if (typeof e.name === 'string' && typeof e.message === 'string') {
+                            if (e.name === 'TypeError' || e.name === 'ReferenceError' ||
+                                e.name === 'RangeError' || e.name === 'SyntaxError') {
+                                return { ok: false, message: e.name + ': ' + e.message };
+                            }
+                            return { ok: false, message: e.message };
+                        }
+                        return { ok: false, message: Object.prototype.toString.call(e) };
+                    }
+                    return { ok: false, message: String(e) };
+                }
+            })"#,
+            "<gjs-vfunc-invoke>",
+        )?;
+        self.inner.borrow_mut().vfunc_invoke_fn = Some(helper.clone().into_raw());
+        Ok(helper)
     }
 
     fn make_gerror_js(
@@ -6331,6 +6382,7 @@ impl GiContextState {
 
                 // ABI v3 zero-handle direct C fast accessors for bool / i32 / f64 properties!
                 if has_fast_api
+                    && writable
                     && !is_deprecated
                     && !has_gi_accessor_fn
                     && (val_type == t_bool || val_type == t_int || val_type == t_double)
@@ -6428,37 +6480,40 @@ impl GiContextState {
 
                 let gi_s = self.clone();
                 let dep_s = deprecated_msg.clone();
-                let setter = if writable {
-                    Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
-                        let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
-                        if let Some(ref dmsg) = dep_s {
-                            unsafe { gi_bridge_log_gjs_warning(dmsg.as_ptr()) };
-                        }
-                        if gi_s.warn_if_disposed(ptr, "set any property on it") == DisposedState::Finalized {
-                            return inv.ctx.undefined();
-                        }
-                        let val = inv.args.first().ok_or_else(|| {
-                            EngineError::Status(GjsStatus::ErrInvalidArg, "missing setter value".into())
-                        })?;
-                        let (bval, _keep) = gi_s.js_to_bridge_val(val)?;
-                        let mut err: *mut c_char = std::ptr::null_mut();
-                        let ok = unsafe {
-                            gi_bridge_gobject_set_property_pspec(
-                                ptr,
-                                pspec_addr as *mut c_void,
-                                &bval,
-                                &mut err,
-                            )
-                        };
-                        if !ok {
-                            let msg = unsafe { take_c_err(err) };
-                            return Err(EngineError::Status(GjsStatus::ErrException, msg));
-                        }
-                        inv.ctx.undefined()
-                    })
-                } else {
-                    None
-                };
+                let prop_s = alias.clone();
+                let setter = Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
+                    let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                    if !writable {
+                        return Err(EngineError::Status(
+                            GjsStatus::ErrException,
+                            format!("TypeError: Property {prop_s} is not writable"),
+                        ));
+                    }
+                    if let Some(ref dmsg) = dep_s {
+                        unsafe { gi_bridge_log_gjs_warning(dmsg.as_ptr()) };
+                    }
+                    if gi_s.warn_if_disposed(ptr, "set any property on it") == DisposedState::Finalized {
+                        return inv.ctx.undefined();
+                    }
+                    let val = inv.args.first().ok_or_else(|| {
+                        EngineError::Status(GjsStatus::ErrInvalidArg, "missing setter value".into())
+                    })?;
+                    let (bval, _keep) = gi_s.js_to_bridge_val(val)?;
+                    let mut err: *mut c_char = std::ptr::null_mut();
+                    let ok = unsafe {
+                        gi_bridge_gobject_set_property_pspec(
+                            ptr,
+                            pspec_addr as *mut c_void,
+                            &bval,
+                            &mut err,
+                        )
+                    };
+                    if !ok {
+                        let msg = unsafe { take_c_err(err) };
+                        return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                    }
+                    inv.ctx.undefined()
+                });
 
                 if getter.is_some() || setter.is_some() {
                     let _ = ctx.define_accessor(proto, &alias, getter, setter);
@@ -6851,7 +6906,7 @@ impl GiContextState {
                     unsafe { CStr::from_ptr(gerr.message).to_string_lossy().into_owned() }
                 };
                 unsafe { gi_bridge_gerror_clear(&mut gerr) };
-                if throws && domain != 0 {
+                if throws && domain != 0 && domain != unsafe { gi_bridge_js_error_quark() } {
                     let err_js = gi.make_gerror_js(inv.ctx, domain, code, &msg)?;
                     let (_, sentinel_fn) = gi.ensure_throw_helpers(inv.ctx)?;
                     return inv.ctx.call(&sentinel_fn, None, &[&err_js]);
@@ -7148,8 +7203,8 @@ impl GiContextState {
             args: *const GiBridgeVal,
             n_args: usize,
             out_ret: *mut GiBridgeVal,
-            _out_vals: *mut GiBridgeVal,
-            _max_out: usize,
+            out_vals: *mut GiBridgeVal,
+            max_out: usize,
             out_count: *mut usize,
             out_gerr: *mut GiBridgeGError,
         ) -> bool {
@@ -7174,7 +7229,17 @@ impl GiContextState {
             if !args.is_null() && n_args > 0 {
                 let slice = std::slice::from_raw_parts(args, n_args);
                 for bv in slice {
-                    match gi.bridge_val_to_js(&ctx, bv) {
+                    let converted = if bv.tag == GiBridgeValTag::Boxed && !bv.owned && !bv.ptr_val.is_null() {
+                        let skey = if !bv.str_val.is_null() {
+                            Some(CStr::from_ptr(bv.str_val).to_string_lossy().into_owned())
+                        } else {
+                            None
+                        };
+                        gi.wrap_boxed(&ctx, bv.gtype_val, skey.as_deref(), bv.ptr_val, false)
+                    } else {
+                        gi.bridge_val_to_js(&ctx, bv)
+                    };
+                    match converted {
                         Ok(v) => js_args.push(v),
                         Err(_) => {
                             if let Ok(u) = ctx.undefined() {
@@ -7188,7 +7253,24 @@ impl GiContextState {
             match ctx.call(&cb_fn, None, &arg_refs) {
                 Ok(res) => {
                     let _ = ctx.drain_microtasks();
-                    if !out_ret.is_null() && !res.is_undefined() {
+                    if !out_vals.is_null() && max_out > 0 && res.kind() == GjsValueKind::Array {
+                        let len = res.array_length().unwrap_or(0).min(max_out);
+                        for i in 0..len {
+                            if let Ok(elem) = res.array_get(i) {
+                                if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&elem) {
+                                    if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                        bv.str_val = gi_bridge_strdup(bv.str_val);
+                                        bv.owned = true;
+                                    }
+                                    *out_vals.add(i) = bv;
+                                    drop(keep);
+                                }
+                            }
+                        }
+                        if !out_count.is_null() {
+                            *out_count = len;
+                        }
+                    } else if !out_ret.is_null() && !res.is_undefined() {
                         if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&res) {
                             if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
                                 bv.str_val = gi_bridge_strdup(bv.str_val);
@@ -9588,10 +9670,61 @@ impl GiContextState {
                         }
                     }
                 }
-                let arg_refs: Vec<&JsValue> = js_args.iter().collect();
-                match ctx.call(&fn_js, Some(&this_js), &arg_refs) {
-                    Ok(res) => {
+                let js_args_arr = match ctx.make_array(js_args.len()) {
+                    Ok(a) => {
+                        for (idx, a_val) in js_args.iter().enumerate() {
+                            let _ = a.array_set(idx, a_val);
+                        }
+                        a
+                    }
+                    Err(_) => return false,
+                };
+                let invoke_res = gi
+                    .ensure_vfunc_invoke_helper(&ctx)
+                    .and_then(|helper| ctx.call(&helper, None, &[&fn_js, &this_js, &js_args_arr]));
+                match invoke_res {
+                    Ok(outcome) => {
                         let _ = ctx.drain_microtasks();
+                        let is_ok = outcome
+                            .get_property("ok")
+                            .ok()
+                            .and_then(|v| v.as_bool().ok())
+                            .unwrap_or(false);
+                        if !is_ok {
+                            if !out_gerr.is_null() {
+                                let is_gerr = outcome
+                                    .get_property("isGError")
+                                    .ok()
+                                    .and_then(|v| v.as_bool().ok())
+                                    .unwrap_or(false);
+                                let msg = outcome
+                                    .get_property("message")
+                                    .ok()
+                                    .and_then(|v| v.to_js_string().ok())
+                                    .unwrap_or_else(|| "JS vfunc error".into());
+                                let c_msg = CString::new(msg).unwrap_or_default();
+                                if is_gerr {
+                                    (*out_gerr).domain = outcome
+                                        .get_property("domain")
+                                        .ok()
+                                        .and_then(|v| v.as_f64().ok())
+                                        .unwrap_or(0.0) as u32;
+                                    (*out_gerr).code = outcome
+                                        .get_property("code")
+                                        .ok()
+                                        .and_then(|v| v.as_f64().ok())
+                                        .unwrap_or(0.0) as i32;
+                                } else {
+                                    (*out_gerr).domain = 0;
+                                    (*out_gerr).code = 0;
+                                }
+                                (*out_gerr).message = gi_bridge_strdup(c_msg.as_ptr());
+                            }
+                            return false;
+                        }
+                        let Ok(res) = outcome.get_property("value") else {
+                            return true;
+                        };
                         if !out_vals.is_null() && max_out > 0 && res.kind() == GjsValueKind::Array {
                             let len = res.array_length().unwrap_or(0).min(max_out);
                             for i in 0..len {
@@ -9677,7 +9810,7 @@ impl GiContextState {
                             if !exists {
                                 return Err(EngineError::Status(
                                     GjsStatus::ErrException,
-                                    format!("Static virtual function vfunc_{vname} does not exist on {type_name}"),
+                                    format!("Could not find definition of virtual function {vname}"),
                                 ));
                             }
                             if !is_static {
@@ -10874,6 +11007,19 @@ impl GiContextState {
                         bv.u64_val = u;
                         return Ok((bv, BridgeKeeper::None));
                     }
+                    if trimmed.starts_with('-')
+                        && trimmed.len() > 1
+                        && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+                    {
+                        bv.tag = GiBridgeValTag::Double;
+                        bv.f64_val = -1e30;
+                        return Ok((bv, BridgeKeeper::None));
+                    }
+                    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        bv.tag = GiBridgeValTag::Double;
+                        bv.f64_val = 1e30;
+                        return Ok((bv, BridgeKeeper::None));
+                    }
                 }
                 bv.tag = GiBridgeValTag::Void;
                 Ok((bv, BridgeKeeper::None))
@@ -10951,7 +11097,7 @@ impl GiContextState {
                     Ok((bv, BridgeKeeper::Strv(cstrs, ptrs)))
                 }
             }
-            GjsValueKind::Object | GjsValueKind::Function => {
+            GjsValueKind::Object | GjsValueKind::Function | GjsValueKind::Error => {
                 if let Ok(gt_ptr) = ctx.get_native_ptr(v, CLASS_TAG_GTYPE) {
                     bv.tag = GiBridgeValTag::GType;
                     bv.gtype_val = gt_ptr as usize as u64;
@@ -10995,6 +11141,34 @@ impl GiContextState {
                     };
                     bv.len = bytes.len();
                     Ok((bv, BridgeKeeper::Bytes(bytes)))
+                } else if v
+                    .get_property("__gjs_is_gerror")
+                    .ok()
+                    .and_then(|b| b.as_bool().ok())
+                    == Some(true)
+                {
+                    let domain = v
+                        .get_property("domain")
+                        .ok()
+                        .and_then(|d| d.as_f64().ok())
+                        .unwrap_or(0.0) as u32;
+                    let code = v
+                        .get_property("code")
+                        .ok()
+                        .and_then(|c| c.as_f64().ok())
+                        .unwrap_or(0.0) as i32;
+                    let msg = v
+                        .get_property("message")
+                        .ok()
+                        .and_then(|m| m.to_js_string().ok())
+                        .unwrap_or_default();
+                    let len = msg.len();
+                    let cs = CString::new(msg).unwrap_or_default();
+                    bv.tag = GiBridgeValTag::GError;
+                    bv.u64_val = ((domain as u64) << 32) | ((code as u32) as u64);
+                    bv.str_val = cs.as_ptr() as *mut c_char;
+                    bv.len = len;
+                    Ok((bv, BridgeKeeper::CStr(cs)))
                 } else if let Ok(gt) = v.get_property("$gtype") {
                     if let Some(gt_u64) = extract_gtype_from_js(&gt) {
                         bv.tag = GiBridgeValTag::GType;

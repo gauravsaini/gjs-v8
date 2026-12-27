@@ -249,13 +249,24 @@ void gi_bridge_free_info_meta(GiBridgeInfoMeta* meta) {
 
 /* ---------------- Constants & Enums ---------------- */
 
+static void gvalue_to_bval_ex(const GValue* gv, GiBridgeVal* out, bool borrowed);
+
 static void gi_arg_to_bridge_val(const GIArgument* arg, GITypeInfo* tinfo,
                                  GITransfer transfer, GiBridgeVal* out) {
     memset(out, 0, sizeof(*out));
     GITypeTag tag = gi_type_info_get_tag(tinfo);
     switch (tag) {
         case GI_TYPE_TAG_VOID:
-            out->tag = GI_BVAL_VOID;
+            if (gi_type_info_is_pointer(tinfo)) {
+                if (!arg->v_pointer) {
+                    out->tag = GI_BVAL_NULL;
+                } else {
+                    out->tag = GI_BVAL_POINTER;
+                    out->ptr_val = arg->v_pointer;
+                }
+            } else {
+                out->tag = GI_BVAL_VOID;
+            }
             break;
         case GI_TYPE_TAG_BOOLEAN:
             out->tag = GI_BVAL_BOOL;
@@ -332,7 +343,6 @@ static void gi_arg_to_bridge_val(const GIArgument* arg, GITypeInfo* tinfo,
             break;
         }
         case GI_TYPE_TAG_UTF8:
-        case GI_TYPE_TAG_FILENAME:
             if (!arg->v_string) {
                 out->tag = GI_BVAL_NULL;
             } else {
@@ -342,6 +352,24 @@ static void gi_arg_to_bridge_val(const GIArgument* arg, GITypeInfo* tinfo,
                 out->owned = true;
                 if (transfer == GI_TRANSFER_EVERYTHING) {
                     g_free(arg->v_string);
+                }
+            }
+            break;
+        case GI_TYPE_TAG_FILENAME:
+            if (!arg->v_string) {
+                out->tag = GI_BVAL_NULL;
+            } else {
+                char* utf8 = g_filename_to_utf8(arg->v_string, -1, NULL, NULL, NULL);
+                if (transfer == GI_TRANSFER_EVERYTHING) {
+                    g_free(arg->v_string);
+                }
+                if (utf8) {
+                    out->tag = GI_BVAL_STRING;
+                    out->str_val = utf8;
+                    out->len = strlen(utf8);
+                    out->owned = true;
+                } else {
+                    out->tag = GI_BVAL_NULL;
                 }
             }
             break;
@@ -357,6 +385,12 @@ static void gi_arg_to_bridge_val(const GIArgument* arg, GITypeInfo* tinfo,
             } else if (GI_IS_OBJECT_INFO(iface) || GI_IS_INTERFACE_INFO(iface)) {
                 if (!arg->v_pointer) {
                     out->tag = GI_BVAL_NULL;
+                } else if (G_IS_PARAM_SPEC(arg->v_pointer)) {
+                    out->tag = GI_BVAL_PSPEC;
+                    out->ptr_val = (transfer == GI_TRANSFER_EVERYTHING)
+                        ? arg->v_pointer
+                        : g_param_spec_ref_sink((GParamSpec*)arg->v_pointer);
+                    out->owned = true;
                 } else {
                     out->tag = GI_BVAL_GOBJECT;
                     out->ptr_val = arg->v_pointer;
@@ -373,6 +407,16 @@ static void gi_arg_to_bridge_val(const GIArgument* arg, GITypeInfo* tinfo,
                     out->tag = GI_BVAL_NULL;
                 } else {
                     GType gt = gi_registered_type_info_get_g_type(GI_REGISTERED_TYPE_INFO(iface));
+                    if (gt == G_TYPE_VALUE) {
+                        gvalue_to_bval_ex((const GValue*)arg->v_pointer, out, false);
+                        if (transfer == GI_TRANSFER_EVERYTHING) {
+                            GValue* gv = (GValue*)arg->v_pointer;
+                            if (G_IS_VALUE(gv)) g_value_unset(gv);
+                            g_free(gv);
+                        }
+                        gi_base_info_unref(iface);
+                        break;
+                    }
                     const char* ins = gi_base_info_get_namespace(iface);
                     const char* iname = gi_base_info_get_name(iface);
                     bool is_variant = (gt == G_TYPE_VARIANT) ||
@@ -559,6 +603,7 @@ typedef struct BridgeGenericCbData {
     bool throws;
     uint8_t n_args;
     GITypeTag ret_tag;
+    bool ret_is_pointer;
     GITransfer ret_transfer;
     GiIfaceKind ret_iface_kind;
     GType ret_iface_gtype;
@@ -768,6 +813,7 @@ struct GiCompiledFunc {
     uint8_t n_out_gi;
     GiCompiledArg args[32];
     GITypeTag ret_tag;
+    bool ret_is_pointer;
     GITransfer ret_transfer;
     GiIfaceKind ret_iface_kind;
     GType ret_iface_gtype;
@@ -947,6 +993,7 @@ const GiCompiledFunc* gi_bridge_compile_function(const char* ns,
     /* Precompile return type */
     GITypeInfo* rtype = gi_callable_info_get_return_type(callable);
     cfn->ret_transfer = gi_callable_info_get_caller_owns(callable);
+    cfn->ret_is_pointer = gi_type_info_is_pointer(rtype) != FALSE;
     classify_type_info(rtype,
                        &cfn->ret_tag,
                        &cfn->ret_iface_kind,
@@ -1430,6 +1477,14 @@ static void bval_to_auto_gvalue(const GiBridgeVal* v, GValue* out_gv) {
             g_value_init(out_gv, G_TYPE_STRV);
             g_value_set_boxed(out_gv, v->ptr_val);
             break;
+        case GI_BVAL_GERROR: {
+            GQuark domain = (GQuark)(v->u64_val >> 32);
+            gint code = (gint)(uint32_t)(v->u64_val & 0xFFFFFFFFu);
+            const char* msg = v->str_val ? v->str_val : "";
+            g_value_init(out_gv, G_TYPE_ERROR);
+            g_value_take_boxed(out_gv, g_error_new_literal(domain, code, msg));
+            break;
+        }
         default:
             break;
     }
@@ -1645,10 +1700,21 @@ static gpointer bval_to_gptr_elem(const GiBridgeVal* v, GITypeInfo* elem_tinfo, 
             }
             return NULL;
         case GI_TYPE_TAG_INTERFACE: {
-            if (!v->ptr_val) return NULL;
-            if (dup_strings) {
-                GIBaseInfo* iface = gi_type_info_get_interface(elem_tinfo);
-                if (iface) {
+            GIBaseInfo* iface = gi_type_info_get_interface(elem_tinfo);
+            if (iface) {
+                if (GI_IS_FLAGS_INFO(iface)) {
+                    gi_base_info_unref(iface);
+                    return GUINT_TO_POINTER((guint)bval_key_as_u64(v));
+                }
+                if (GI_IS_ENUM_INFO(iface)) {
+                    gi_base_info_unref(iface);
+                    return GINT_TO_POINTER((gint)bval_key_as_i64(v));
+                }
+                if (!v->ptr_val) {
+                    gi_base_info_unref(iface);
+                    return NULL;
+                }
+                if (dup_strings) {
                     if (GI_IS_STRUCT_INFO(iface) || GI_IS_UNION_INFO(iface)) {
                         GType gt = gi_registered_type_info_get_g_type(GI_REGISTERED_TYPE_INFO(iface));
                         if (gt != G_TYPE_INVALID && gt != G_TYPE_NONE && g_type_is_a(gt, G_TYPE_BOXED)) {
@@ -1659,8 +1725,8 @@ static gpointer bval_to_gptr_elem(const GiBridgeVal* v, GITypeInfo* elem_tinfo, 
                         gi_base_info_unref(iface);
                         return g_object_ref(v->ptr_val);
                     }
-                    gi_base_info_unref(iface);
                 }
+                gi_base_info_unref(iface);
             }
             return v->ptr_val;
         }
@@ -1689,9 +1755,13 @@ static void collection_arg_to_bval(const GIArgument* arg,
             return;
         }
         if (tag == GI_TYPE_TAG_ARRAY && arr_type == GI_ARRAY_TYPE_C &&
-            elem_tinfo && (gi_type_info_get_tag(elem_tinfo) == GI_TYPE_TAG_UINT8 ||
-                           gi_type_info_get_tag(elem_tinfo) == GI_TYPE_TAG_INT8) && array_len == 0) {
-            out->tag = GI_BVAL_BYTES;
+            !is_zero_terminated && fixed_size < 0) {
+            if (elem_tinfo && (gi_type_info_get_tag(elem_tinfo) == GI_TYPE_TAG_UINT8 ||
+                               gi_type_info_get_tag(elem_tinfo) == GI_TYPE_TAG_INT8)) {
+                out->tag = GI_BVAL_BYTES;
+            } else {
+                out->tag = GI_BVAL_LIST;
+            }
             out->ptr_val = NULL;
             out->len = 0;
             out->owned = false;
@@ -1829,7 +1899,26 @@ static void collection_arg_to_bval(const GIArgument* arg,
             return;
         }
     }
+    if (etag == GI_TYPE_TAG_UNICHAR) {
+        const gunichar* up = (const gunichar*)arg->v_pointer;
+        if (len == 0 && is_zero_terminated) {
+            while (len < 65536 && up[len] != 0) len++;
+        }
+        char* utf8 = g_ucs4_to_utf8(up, (glong)len, NULL, NULL, NULL);
+        if (transfer == GI_TRANSFER_EVERYTHING || transfer == GI_TRANSFER_CONTAINER) {
+            g_free(arg->v_pointer);
+        }
+        out->tag = GI_BVAL_STRING;
+        out->str_val = utf8 ? utf8 : g_strdup("");
+        out->len = strlen(out->str_val);
+        out->owned = true;
+        return;
+    }
     if (etag == GI_TYPE_TAG_UINT8 || etag == GI_TYPE_TAG_INT8) {
+        if (len == 0 && is_zero_terminated) {
+            const uint8_t* bp = (const uint8_t*)arg->v_pointer;
+            while (len < 65536 && bp[len] != 0) len++;
+        }
         out->tag = GI_BVAL_BYTES;
         out->len = len;
         if (transfer == GI_TRANSFER_EVERYTHING) {
@@ -2175,29 +2264,38 @@ static void* bval_to_c_collection(const GiBridgeVal* v,
     return v->ptr_val;
 }
 
+static void write_bval_to_c_ptr(void* dest_ptr, const GiBridgeVal* v, const GiCompiledArg* ca);
+
 static void bridge_generic_cb_ffi_callback(ffi_cif* cif, void* ret, void** ffi_args, void* user_data) {
     (void)cif;
     BridgeGenericCbData* gd = (BridgeGenericCbData*)user_data;
     if (!gd || gd->destroyed || !gd->cb || !gd->cb_info) return;
 
     GiBridgeVal in_bvals[32];
+    GiCompiledArg cargs[32];
+    memset(cargs, 0, sizeof(cargs));
     size_t n_in_js = 0;
-    for (unsigned int i = 0; i < gd->n_args && n_in_js < 32; ++i) {
+    size_t n_out_params = 0;
+    unsigned int n_args = gd->n_args < 32 ? gd->n_args : 32;
+    for (unsigned int i = 0; i < n_args; ++i) {
         if ((int8_t)i == gd->closure_arg_idx) continue;
         GIArgInfo* ainfo = gi_callable_info_get_arg(gd->cb_info, i);
-        GIDirection dir = gi_arg_info_get_direction(ainfo);
+        GiCompiledArg* ca = &cargs[i];
+        ca->dir = gi_arg_info_get_direction(ainfo);
+        ca->transfer = gi_arg_info_get_ownership_transfer(ainfo);
         GITypeInfo* tinfo = gi_arg_info_get_type_info(ainfo);
-        if (dir == GI_DIRECTION_IN || dir == GI_DIRECTION_INOUT) {
-            GiCompiledArg tmp;
-            memset(&tmp, 0, sizeof(tmp));
-            classify_type_info(tinfo, &tmp.tag, &tmp.iface_kind, &tmp.iface_gtype,
-                               &tmp.iface_full_name, &tmp.elem_tag, NULL);
+        classify_type_info(tinfo, &ca->tag, &ca->iface_kind, &ca->iface_gtype,
+                           &ca->iface_full_name, &ca->elem_tag, NULL);
+        if (ca->dir == GI_DIRECTION_OUT || ca->dir == GI_DIRECTION_INOUT) {
+            n_out_params++;
+        }
+        if ((ca->dir == GI_DIRECTION_IN || ca->dir == GI_DIRECTION_INOUT) && n_in_js < 32) {
             void* raw = ffi_args ? ffi_args[i] : NULL;
-            if (dir == GI_DIRECTION_INOUT && raw) raw = *(void**)raw;
+            if (ca->dir == GI_DIRECTION_INOUT && raw) raw = *(void**)raw;
             GIArgument ga;
             memset(&ga, 0, sizeof(ga));
             if (raw) {
-                switch (tmp.tag) {
+                switch (ca->tag) {
                     case GI_TYPE_TAG_BOOLEAN: ga.v_boolean = (*(gboolean*)raw) != 0; break;
                     case GI_TYPE_TAG_INT8: ga.v_int8 = *(int8_t*)raw; break;
                     case GI_TYPE_TAG_UINT8: ga.v_uint8 = *(uint8_t*)raw; break;
@@ -2213,7 +2311,7 @@ static void bridge_generic_cb_ffi_callback(ffi_cif* cif, void* ret, void** ffi_a
                     case GI_TYPE_TAG_UTF8:
                     case GI_TYPE_TAG_FILENAME: ga.v_string = *(char**)raw; break;
                     case GI_TYPE_TAG_INTERFACE:
-                        if (tmp.iface_kind == GI_IFACE_ENUM) ga.v_int = *(int*)raw;
+                        if (ca->iface_kind == GI_IFACE_ENUM) ga.v_int = *(int*)raw;
                         else ga.v_pointer = *(void**)raw;
                         break;
                     default: ga.v_pointer = *(void**)raw; break;
@@ -2221,16 +2319,25 @@ static void bridge_generic_cb_ffi_callback(ffi_cif* cif, void* ret, void** ffi_a
             }
             /* GCompareDataFunc / GCompareFunc params are typed as gconstpointer (VOID*),
                which are GObject* items for Gio.ListStore.sort / insert_sorted. */
-            if (gd->is_compare_func && tmp.tag == GI_TYPE_TAG_VOID && ga.v_pointer && G_IS_OBJECT(ga.v_pointer)) {
+            if (gd->is_compare_func && ca->tag == GI_TYPE_TAG_VOID && ga.v_pointer && G_IS_OBJECT(ga.v_pointer)) {
                 in_bvals[n_in_js].tag = GI_BVAL_GOBJECT;
                 in_bvals[n_in_js].ptr_val = ga.v_pointer;
                 in_bvals[n_in_js].gtype_val = (uint64_t)G_OBJECT_TYPE(ga.v_pointer);
                 in_bvals[n_in_js].owned = false;
                 n_in_js++;
+            } else if (ca->tag == GI_TYPE_TAG_INTERFACE && ca->iface_kind == GI_IFACE_STRUCT &&
+                       ca->iface_gtype != G_TYPE_VALUE && ga.v_pointer != NULL) {
+                /* Borrow boxed pointer directly (no copy) so JS callbacks like callback_owned_boxed can mutate in place */
+                memset(&in_bvals[n_in_js], 0, sizeof(GiBridgeVal));
+                in_bvals[n_in_js].tag = GI_BVAL_BOXED;
+                in_bvals[n_in_js].ptr_val = ga.v_pointer;
+                in_bvals[n_in_js].gtype_val = (uint64_t)ca->iface_gtype;
+                if (ca->iface_full_name) in_bvals[n_in_js].str_val = g_strdup(ca->iface_full_name);
+                in_bvals[n_in_js].owned = false;
+                n_in_js++;
             } else {
                 gi_arg_to_bridge_val(&ga, tinfo, GI_TRANSFER_NOTHING, &in_bvals[n_in_js++]);
             }
-            g_free(tmp.iface_full_name);
         }
         gi_base_info_unref(GI_BASE_INFO(tinfo));
         gi_base_info_unref(GI_BASE_INFO(ainfo));
@@ -2238,7 +2345,7 @@ static void bridge_generic_cb_ffi_callback(ffi_cif* cif, void* ret, void** ffi_a
 
     GiBridgeVal out_ret;
     memset(&out_ret, 0, sizeof(out_ret));
-    GiBridgeVal out_vals[8];
+    GiBridgeVal out_vals[16];
     memset(out_vals, 0, sizeof(out_vals));
     size_t out_count = 0;
     GiBridgeGError gerr;
@@ -2246,10 +2353,62 @@ static void bridge_generic_cb_ffi_callback(ffi_cif* cif, void* ret, void** ffi_a
 
     bool ok = gd->cb(gd->userdata, NULL,
                      n_in_js > 0 ? in_bvals : NULL, n_in_js,
-                     &out_ret, out_vals, 8, &out_count, &gerr);
+                     &out_ret, out_vals, 16, &out_count, &gerr);
 
     for (size_t k = 0; k < n_in_js; ++k) gi_bridge_val_clear(&in_bvals[k]);
     gi_bridge_gerror_clear(&gerr);
+
+    if (ok && n_out_params > 0) {
+        GiBridgeVal zero_val;
+        memset(&zero_val, 0, sizeof(zero_val));
+        zero_val.tag = GI_BVAL_NULL;
+
+        if (gd->ret_tag != GI_TYPE_TAG_VOID) {
+            if (out_count > 0) {
+                gi_bridge_val_clear(&out_ret);
+                out_ret = out_vals[0];
+                memset(&out_vals[0], 0, sizeof(out_vals[0]));
+            }
+            size_t out_idx = 1;
+            for (unsigned int i = 0; i < n_args; ++i) {
+                if ((int8_t)i == gd->closure_arg_idx) continue;
+                const GiCompiledArg* ca = &cargs[i];
+                if (ca->dir == GI_DIRECTION_OUT || ca->dir == GI_DIRECTION_INOUT) {
+                    void* dest = (ffi_args && ffi_args[i]) ? *(void**)ffi_args[i] : NULL;
+                    const GiBridgeVal* src = (out_idx < out_count) ? &out_vals[out_idx++] : &zero_val;
+                    write_bval_to_c_ptr(dest, src, ca);
+                }
+            }
+        } else if (n_out_params == 1) {
+            for (unsigned int i = 0; i < n_args; ++i) {
+                if ((int8_t)i == gd->closure_arg_idx) continue;
+                const GiCompiledArg* ca = &cargs[i];
+                if (ca->dir == GI_DIRECTION_OUT || ca->dir == GI_DIRECTION_INOUT) {
+                    void* dest = (ffi_args && ffi_args[i]) ? *(void**)ffi_args[i] : NULL;
+                    const GiBridgeVal* src = (out_ret.tag != GI_BVAL_VOID)
+                        ? &out_ret
+                        : (out_count > 0 ? &out_vals[0] : &zero_val);
+                    write_bval_to_c_ptr(dest, src, ca);
+                    break;
+                }
+            }
+        } else {
+            size_t out_idx = 0;
+            for (unsigned int i = 0; i < n_args; ++i) {
+                if ((int8_t)i == gd->closure_arg_idx) continue;
+                const GiCompiledArg* ca = &cargs[i];
+                if (ca->dir == GI_DIRECTION_OUT || ca->dir == GI_DIRECTION_INOUT) {
+                    void* dest = (ffi_args && ffi_args[i]) ? *(void**)ffi_args[i] : NULL;
+                    const GiBridgeVal* src = (out_idx < out_count) ? &out_vals[out_idx++] : &zero_val;
+                    write_bval_to_c_ptr(dest, src, ca);
+                }
+            }
+        }
+    }
+
+    for (unsigned int i = 0; i < n_args; ++i) {
+        g_free(cargs[i].iface_full_name);
+    }
 
     if (ret && gd->ret_tag != GI_TYPE_TAG_VOID) {
         if (!ok) {
@@ -2415,7 +2574,6 @@ static inline void compiled_gi_arg_to_bval(const GIArgument* arg,
             break;
         }
         case GI_TYPE_TAG_UTF8:
-        case GI_TYPE_TAG_FILENAME:
             if (!arg->v_string) {
                 out->tag = GI_BVAL_NULL;
             } else {
@@ -2431,6 +2589,24 @@ static inline void compiled_gi_arg_to_bval(const GIArgument* arg,
                 }
             }
             break;
+        case GI_TYPE_TAG_FILENAME:
+            if (!arg->v_string) {
+                out->tag = GI_BVAL_NULL;
+            } else {
+                char* utf8 = g_filename_to_utf8(arg->v_string, -1, NULL, NULL, NULL);
+                if (transfer == GI_TRANSFER_EVERYTHING) {
+                    g_free(arg->v_string);
+                }
+                if (utf8) {
+                    out->tag = GI_BVAL_STRING;
+                    out->str_val = utf8;
+                    out->len = strlen(utf8);
+                    out->owned = true;
+                } else {
+                    out->tag = GI_BVAL_NULL;
+                }
+            }
+            break;
         case GI_TYPE_TAG_INTERFACE:
             if (ikind == GI_IFACE_ENUM) {
                 out->tag = GI_BVAL_INT64;
@@ -2438,6 +2614,12 @@ static inline void compiled_gi_arg_to_bval(const GIArgument* arg,
             } else if (ikind == GI_IFACE_OBJECT) {
                 if (!arg->v_pointer) {
                     out->tag = GI_BVAL_NULL;
+                } else if (G_IS_PARAM_SPEC(arg->v_pointer)) {
+                    out->tag = GI_BVAL_PSPEC;
+                    out->ptr_val = (transfer == GI_TRANSFER_EVERYTHING)
+                        ? arg->v_pointer
+                        : g_param_spec_ref_sink((GParamSpec*)arg->v_pointer);
+                    out->owned = true;
                 } else {
                     out->tag = GI_BVAL_GOBJECT;
                     out->ptr_val = arg->v_pointer;
@@ -2610,6 +2792,21 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
                                             cfn->ret_elem_tag,
                                             0,
                                             out_ret);
+                    if (cfn->ret_tag == GI_TYPE_TAG_VOID && cfn->ret_is_pointer) {
+                        if (!ret_arg.v_pointer) {
+                            out_ret->tag = GI_BVAL_NULL;
+                        } else {
+                            out_ret->tag = GI_BVAL_POINTER;
+                            out_ret->ptr_val = ret_arg.v_pointer;
+                        }
+                    }
+                    if (cfn->ret_tag == GI_TYPE_TAG_UTF8 &&
+                        out_ret->tag == GI_BVAL_STRING && out_ret->str_val &&
+                        !g_utf8_validate(out_ret->str_val, -1, NULL)) {
+                        gi_bridge_val_clear(out_ret);
+                        set_bridge_gerr(out_gerr, NULL, "TypeError: Invalid UTF-8 string returned");
+                        return false;
+                    }
                 }
             }
             return true;
@@ -2640,6 +2837,21 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
                                         cfn->ret_elem_tag,
                                         0,
                                         out_ret);
+                if (cfn->ret_tag == GI_TYPE_TAG_VOID && cfn->ret_is_pointer) {
+                    if (!ret_arg.v_pointer) {
+                        out_ret->tag = GI_BVAL_NULL;
+                    } else {
+                        out_ret->tag = GI_BVAL_POINTER;
+                        out_ret->ptr_val = ret_arg.v_pointer;
+                    }
+                }
+                if (cfn->ret_tag == GI_TYPE_TAG_UTF8 &&
+                    out_ret->tag == GI_BVAL_STRING && out_ret->str_val &&
+                    !g_utf8_validate(out_ret->str_val, -1, NULL)) {
+                    gi_bridge_val_clear(out_ret);
+                    set_bridge_gerr(out_gerr, NULL, "TypeError: Invalid UTF-8 string returned");
+                    return false;
+                }
             }
         }
         return true;
@@ -2843,6 +3055,49 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
                     } else {
                         in_gi[ca->in_slot].v_pointer = NULL;
                     }
+                } else if (ca->tag == GI_TYPE_TAG_FILENAME) {
+                    if (!jv || jv->tag == GI_BVAL_NULL || jv->tag == GI_BVAL_VOID) {
+                        in_gi[ca->in_slot].v_string = NULL;
+                    } else if (jv->tag != GI_BVAL_STRING) {
+                        for (size_t c = 0; c < n_cleanups; ++c) cleanups[c].fn(cleanups[c].ptr);
+                        for (size_t k = 0; k < n_pending_async; ++k) gi_bridge_free_async_cb(pending_async_cbs[k]);
+                        for (size_t k = 0; k < n_pending_generic; ++k) gi_bridge_free_generic_cb(pending_generic_cbs[k]);
+                        set_bridge_gerr(out_gerr, NULL, "TypeError: Expected type filename for argument");
+                        return false;
+                    } else {
+                        GError* fn_err = NULL;
+                        char* fn_bytes = g_filename_from_utf8(jv->str_val ? jv->str_val : "", -1, NULL, NULL, &fn_err);
+                        if (!fn_bytes) {
+                            for (size_t c = 0; c < n_cleanups; ++c) cleanups[c].fn(cleanups[c].ptr);
+                            for (size_t k = 0; k < n_pending_async; ++k) gi_bridge_free_async_cb(pending_async_cbs[k]);
+                            for (size_t k = 0; k < n_pending_generic; ++k) gi_bridge_free_generic_cb(pending_generic_cbs[k]);
+                            set_bridge_gerr(out_gerr, fn_err, "Invalid filename encoding");
+                            if (fn_err) g_error_free(fn_err);
+                            return false;
+                        }
+                        in_gi[ca->in_slot].v_string = fn_bytes;
+                        if (ca->transfer != GI_TRANSFER_EVERYTHING) {
+                            add_cleanup(cleanups, &n_cleanups, 32, fn_bytes, g_free);
+                        }
+                    }
+                } else if (ca->tag == GI_TYPE_TAG_ERROR ||
+                           (ca->iface_kind == GI_IFACE_STRUCT && ca->iface_gtype == G_TYPE_ERROR)) {
+                    if (jv && jv->tag == GI_BVAL_GERROR) {
+                        GQuark domain = (GQuark)(jv->u64_val >> 32);
+                        gint code = (gint)(uint32_t)(jv->u64_val & 0xFFFFFFFFu);
+                        const char* msg = jv->str_val ? jv->str_val : "";
+                        GError* tmp_ge = g_error_new_literal(domain, code, msg);
+                        in_gi[ca->in_slot].v_pointer = tmp_ge;
+                        if (ca->transfer != GI_TRANSFER_EVERYTHING) {
+                            add_cleanup(cleanups, &n_cleanups, 32, tmp_ge, (GDestroyNotify)g_error_free);
+                        }
+                    } else if (jv && jv->tag == GI_BVAL_BOXED && jv->ptr_val) {
+                        in_gi[ca->in_slot].v_pointer = (ca->transfer == GI_TRANSFER_EVERYTHING)
+                            ? g_error_copy((const GError*)jv->ptr_val)
+                            : jv->ptr_val;
+                    } else {
+                        in_gi[ca->in_slot].v_pointer = NULL;
+                    }
                 } else if (ca->tag == GI_TYPE_TAG_GLIST || ca->tag == GI_TYPE_TAG_GSLIST ||
                            ca->tag == GI_TYPE_TAG_GHASH ||
                            (ca->tag == GI_TYPE_TAG_ARRAY &&
@@ -2941,6 +3196,14 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
         if (ca->out_slot >= 0) {
             if (ca->caller_allocates && ca->dir == GI_DIRECTION_OUT && ca->tag == GI_TYPE_TAG_ARRAY &&
                 ca->array_type == GI_ARRAY_TYPE_ARRAY) {
+                if (ca->transfer == GI_TRANSFER_EVERYTHING &&
+                    (ca->elem_tag == GI_TYPE_TAG_UTF8 || ca->elem_tag == GI_TYPE_TAG_FILENAME)) {
+                    for (size_t c = 0; c < n_cleanups; ++c) cleanups[c].fn(cleanups[c].ptr);
+                    for (size_t k = 0; k < n_pending_async; ++k) gi_bridge_free_async_cb(pending_async_cbs[k]);
+                    for (size_t k = 0; k < n_pending_generic; ++k) gi_bridge_free_generic_cb(pending_generic_cbs[k]);
+                    set_bridge_gerr(out_gerr, NULL, "Unsupported type array for (out caller-allocates)");
+                    return false;
+                }
                 size_t esz = gi_elem_byte_size_info(ca->elem_type_info, ca->elem_tag);
                 GArray* ga = g_array_new(ca->is_zero_terminated ? TRUE : FALSE, TRUE, (guint)(esz > 0 ? esz : sizeof(void*)));
                 out_storage[ca->out_slot].v_pointer = ga;
@@ -3116,6 +3379,22 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
                                     cfn->ret_elem_tag,
                                     ret_arr_len,
                                     out_ret);
+            if (cfn->ret_tag == GI_TYPE_TAG_VOID && cfn->ret_is_pointer) {
+                if (!ret_arg.v_pointer) {
+                    out_ret->tag = GI_BVAL_NULL;
+                } else {
+                    out_ret->tag = GI_BVAL_POINTER;
+                    out_ret->ptr_val = ret_arg.v_pointer;
+                }
+            }
+            if (cfn->ret_tag == GI_TYPE_TAG_UTF8 &&
+                out_ret->tag == GI_BVAL_STRING && out_ret->str_val &&
+                !g_utf8_validate(out_ret->str_val, -1, NULL)) {
+                gi_bridge_val_clear(out_ret);
+                for (size_t c = 0; c < n_cleanups; ++c) cleanups[c].fn(cleanups[c].ptr);
+                set_bridge_gerr(out_gerr, NULL, "TypeError: Invalid UTF-8 string returned");
+                return false;
+            }
         }
     }
 
@@ -3166,6 +3445,7 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
                         ov->owned = false;
                     }
                 } else {
+                    GiBridgeVal* dst_ov = &out_vals[written_out++];
                     compiled_gi_arg_to_bval(&out_storage[ca->out_slot],
                                             ca->tag,
                                             ca->transfer,
@@ -3174,7 +3454,24 @@ bool gi_bridge_invoke_compiled_ex(const GiCompiledFunc* cfn,
                                             ca->iface_full_name,
                                             ca->elem_tag,
                                             arr_len,
-                                            &out_vals[written_out++]);
+                                            dst_ov);
+                    if (ca->tag == GI_TYPE_TAG_VOID && ca->is_pointer) {
+                        if (!out_storage[ca->out_slot].v_pointer) {
+                            dst_ov->tag = GI_BVAL_NULL;
+                        } else {
+                            dst_ov->tag = GI_BVAL_POINTER;
+                            dst_ov->ptr_val = out_storage[ca->out_slot].v_pointer;
+                        }
+                    }
+                    if (ca->tag == GI_TYPE_TAG_UTF8 &&
+                        dst_ov->tag == GI_BVAL_STRING && dst_ov->str_val &&
+                        !g_utf8_validate(dst_ov->str_val, -1, NULL)) {
+                        for (size_t z = 0; z < written_out; ++z) gi_bridge_val_clear(&out_vals[z]);
+                        if (out_ret) gi_bridge_val_clear(out_ret);
+                        for (size_t c = 0; c < n_cleanups; ++c) cleanups[c].fn(cleanups[c].ptr);
+                        set_bridge_gerr(out_gerr, NULL, "TypeError: Invalid UTF-8 string in out argument");
+                        return false;
+                    }
                 }
             }
         }
@@ -3246,7 +3543,7 @@ bool gi_bridge_invoke(const char* ns,
 
 uint64_t gi_bridge_struct_get_gtype(const char* ns, const char* struct_name) {
     GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, struct_name);
-    if (!info || !GI_IS_STRUCT_INFO(info)) {
+    if (!info || (!GI_IS_STRUCT_INFO(info) && !GI_IS_UNION_INFO(info))) {
         if (info) gi_base_info_unref(info);
         return G_TYPE_INVALID;
     }
@@ -3259,8 +3556,22 @@ void gi_bridge_struct_list_methods(const char* ns, const char* struct_name,
                                    GiBridgeMemberVisitor cb, void* userdata) {
     if (!ns || !struct_name || !cb) return;
     GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, struct_name);
-    if (!info || !GI_IS_STRUCT_INFO(info)) {
+    if (!info || (!GI_IS_STRUCT_INFO(info) && !GI_IS_UNION_INFO(info))) {
         if (info) gi_base_info_unref(info);
+        return;
+    }
+    if (GI_IS_UNION_INFO(info)) {
+        GIUnionInfo* uinfo = GI_UNION_INFO(info);
+        unsigned int n = gi_union_info_get_n_methods(uinfo);
+        for (unsigned int i = 0; i < n; ++i) {
+            GIFunctionInfo* m = gi_union_info_get_method(uinfo, i);
+            if (!m) continue;
+            const char* name = gi_base_info_get_name(GI_BASE_INFO(m));
+            GIFunctionInfoFlags f = gi_function_info_get_flags(m);
+            cb(name, (f & GI_FUNCTION_IS_METHOD) != 0, (f & GI_FUNCTION_IS_CONSTRUCTOR) != 0, userdata);
+            gi_base_info_unref(GI_BASE_INFO(m));
+        }
+        gi_base_info_unref(info);
         return;
     }
     GIStructInfo* sinfo = GI_STRUCT_INFO(info);
@@ -3280,8 +3591,24 @@ void gi_bridge_struct_list_fields(const char* ns, const char* struct_name,
                                   GiBridgeFieldVisitor cb, void* userdata) {
     if (!ns || !struct_name || !cb) return;
     GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, struct_name);
-    if (!info || !GI_IS_STRUCT_INFO(info)) {
+    if (!info || (!GI_IS_STRUCT_INFO(info) && !GI_IS_UNION_INFO(info))) {
         if (info) gi_base_info_unref(info);
+        return;
+    }
+    if (GI_IS_UNION_INFO(info)) {
+        GIUnionInfo* uinfo = GI_UNION_INFO(info);
+        unsigned int n = gi_union_info_get_n_fields(uinfo);
+        for (unsigned int i = 0; i < n; ++i) {
+            GIFieldInfo* f = gi_union_info_get_field(uinfo, i);
+            if (!f) continue;
+            const char* name = gi_base_info_get_name(GI_BASE_INFO(f));
+            GIFieldInfoFlags flags = gi_field_info_get_flags(f);
+            if (name) {
+                cb(name, (flags & GI_FIELD_IS_READABLE) != 0, (flags & GI_FIELD_IS_WRITABLE) != 0, userdata);
+            }
+            gi_base_info_unref(GI_BASE_INFO(f));
+        }
+        gi_base_info_unref(info);
         return;
     }
     GIStructInfo* sinfo = GI_STRUCT_INFO(info);
@@ -3299,6 +3626,24 @@ void gi_bridge_struct_list_fields(const char* ns, const char* struct_name,
     gi_base_info_unref(info);
 }
 
+static GIFieldInfo* find_struct_or_union_field(GIBaseInfo* info, const char* field_name) {
+    if (GI_IS_STRUCT_INFO(info)) {
+        return gi_struct_info_find_field(GI_STRUCT_INFO(info), field_name);
+    }
+    if (GI_IS_UNION_INFO(info)) {
+        GIUnionInfo* uinfo = GI_UNION_INFO(info);
+        unsigned int n = gi_union_info_get_n_fields(uinfo);
+        for (unsigned int i = 0; i < n; ++i) {
+            GIFieldInfo* f = gi_union_info_get_field(uinfo, i);
+            if (!f) continue;
+            const char* nm = gi_base_info_get_name(GI_BASE_INFO(f));
+            if (nm && strcmp(nm, field_name) == 0) return f;
+            gi_base_info_unref(GI_BASE_INFO(f));
+        }
+    }
+    return NULL;
+}
+
 bool gi_bridge_struct_get_field(const char* ns, const char* struct_name,
                                 void* mem, const char* field_name,
                                 GiBridgeVal* out_val, char** out_err) {
@@ -3308,12 +3653,12 @@ bool gi_bridge_struct_get_field(const char* ns, const char* struct_name,
         return false;
     }
     GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, struct_name);
-    if (!info || !GI_IS_STRUCT_INFO(info)) {
+    if (!info || (!GI_IS_STRUCT_INFO(info) && !GI_IS_UNION_INFO(info))) {
         if (info) gi_base_info_unref(info);
         set_err(out_err, "struct info not found");
         return false;
     }
-    GIFieldInfo* finfo = gi_struct_info_find_field(GI_STRUCT_INFO(info), field_name);
+    GIFieldInfo* finfo = find_struct_or_union_field(info, field_name);
     if (!finfo) {
         gi_base_info_unref(info);
         set_err(out_err, "struct field not found");
@@ -3356,12 +3701,12 @@ bool gi_bridge_struct_set_field(const char* ns, const char* struct_name,
         return false;
     }
     GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, struct_name);
-    if (!info || !GI_IS_STRUCT_INFO(info)) {
+    if (!info || (!GI_IS_STRUCT_INFO(info) && !GI_IS_UNION_INFO(info))) {
         if (info) gi_base_info_unref(info);
         set_err(out_err, "struct info not found");
         return false;
     }
-    GIFieldInfo* finfo = gi_struct_info_find_field(GI_STRUCT_INFO(info), field_name);
+    GIFieldInfo* finfo = find_struct_or_union_field(info, field_name);
     if (!finfo) {
         gi_base_info_unref(info);
         set_err(out_err, "struct field not found");
@@ -3859,6 +4204,14 @@ bool gi_bridge_invoke_vfunc(const char* ns,
     GType impl_gt = (implementor_gtype != 0 && implementor_gtype != G_TYPE_INVALID)
         ? (GType)implementor_gtype
         : G_OBJECT_TYPE(instance_ptr);
+    if (impl_gt != G_OBJECT_TYPE(instance_ptr)) {
+        GError* addr_err = NULL;
+        gpointer addr = gi_vfunc_info_get_address(vf, impl_gt, &addr_err);
+        if (addr_err) g_error_free(addr_err);
+        if (!addr) {
+            impl_gt = G_OBJECT_TYPE(instance_ptr);
+        }
+    }
 
     GIArgument ret_arg;
     ret_arg.v_uint64 = 0;
@@ -4024,6 +4377,17 @@ static bool bval_to_gvalue(const GiBridgeVal* v, GType target_type, GValue* out_
             bval_to_auto_gvalue(v, &inner);
             g_value_set_boxed(out_gv, &inner);
             if (gvalue_is_initialized(&inner)) g_value_unset(&inner);
+        } else {
+            g_value_set_boxed(out_gv, NULL);
+        }
+    } else if (target_type == G_TYPE_ERROR) {
+        if (v && v->tag == GI_BVAL_GERROR) {
+            GQuark domain = (GQuark)(v->u64_val >> 32);
+            gint code = (gint)(uint32_t)(v->u64_val & 0xFFFFFFFFu);
+            const char* msg = v->str_val ? v->str_val : "";
+            g_value_take_boxed(out_gv, g_error_new_literal(domain, code, msg));
+        } else if (v && v->tag == GI_BVAL_BOXED && v->ptr_val) {
+            g_value_set_boxed(out_gv, v->ptr_val);
         } else {
             g_value_set_boxed(out_gv, NULL);
         }
@@ -4241,6 +4605,19 @@ static void gvalue_to_bval_ex(const GValue* gv, GiBridgeVal* out, bool borrowed)
             if (t == G_TYPE_GTYPE) {
                 out->tag = GI_BVAL_GTYPE;
                 out->gtype_val = (uint64_t)g_value_get_gtype(gv);
+                return;
+            }
+            if (t == G_TYPE_ERROR) {
+                const GError* ge = (const GError*)g_value_get_boxed(gv);
+                if (!ge) {
+                    out->tag = GI_BVAL_NULL;
+                } else {
+                    out->tag = GI_BVAL_GERROR;
+                    out->u64_val = ((uint64_t)ge->domain << 32) | (uint64_t)(uint32_t)ge->code;
+                    out->str_val = g_strdup(ge->message ? ge->message : "");
+                    out->len = strlen(out->str_val);
+                    out->owned = true;
+                }
                 return;
             }
             if (t == G_TYPE_STRV) {
@@ -4929,6 +5306,31 @@ bool gi_bridge_gobject_set_property_pspec(void* obj, void* pspec_ptr,
               cps->pspec->name, G_OBJECT_TYPE_NAME(obj));
         return true;
     }
+    if ((cps->flags & G_PARAM_WRITABLE) == 0) {
+        char* msg = g_strdup_printf("TypeError: Property %s is not writable", cps->pspec->name);
+        set_err(out_err, msg);
+        g_free(msg);
+        return false;
+    }
+    if (cps->value_type == G_TYPE_INT64) {
+        if ((val->tag == GI_BVAL_UINT64 && val->u64_val > (uint64_t)INT64_MAX) ||
+            (val->tag == GI_BVAL_DOUBLE &&
+             (isnan(val->f64_val) || val->f64_val >= 9223372036854775808.0 || val->f64_val < -9223372036854775808.0))) {
+            char* msg = g_strdup_printf("Value is out of range for gint64 property %s", cps->pspec->name);
+            set_err(out_err, msg);
+            g_free(msg);
+            return false;
+        }
+    } else if (cps->value_type == G_TYPE_UINT64) {
+        if ((val->tag == GI_BVAL_INT64 && val->i64_val < 0) ||
+            (val->tag == GI_BVAL_DOUBLE &&
+             (isnan(val->f64_val) || val->f64_val < 0.0 || val->f64_val >= 18446744073709551616.0))) {
+            char* msg = g_strdup_printf("Value is out of range for guint64 property %s", cps->pspec->name);
+            set_err(out_err, msg);
+            g_free(msg);
+            return false;
+        }
+    }
     GValue gv = G_VALUE_INIT;
     if (!bval_to_gvalue(val, cps->value_type, &gv)) {
         char* msg = g_strdup_printf("Cannot convert JS value to GType %s for property %s",
@@ -5019,7 +5421,76 @@ typedef struct {
     GiBridgeSignalFn cb;
     void* userdata;
     GiBridgeDestroyFn destroy_cb;
+    GITypeInfo* arg_types[16];
+    uint8_t n_arg_types;
 } BridgeSignalClosure;
+
+static GISignalInfo* find_signal_info_for_gtype(GType gtype, const char* detailed_signal) {
+    if (!detailed_signal) return NULL;
+    char* sig_copy = g_strdup(detailed_signal);
+    char* sep = strstr(sig_copy, "::");
+    if (sep) *sep = '\0';
+    for (char* p = sig_copy; *p; ++p) {
+        if (*p == '_') *p = '-';
+    }
+    GIRepository* repo = get_repo();
+    GType cur = gtype;
+    GISignalInfo* found = NULL;
+    while (cur != G_TYPE_INVALID && cur != 0 && !found) {
+        GIBaseInfo* info = gi_repository_find_by_gtype(repo, cur);
+        if (info && GI_IS_OBJECT_INFO(info)) {
+            GIObjectInfo* oi = GI_OBJECT_INFO(info);
+            unsigned int ns = gi_object_info_get_n_signals(oi);
+            for (unsigned int i = 0; i < ns; ++i) {
+                GISignalInfo* si = gi_object_info_get_signal(oi, i);
+                if (!si) continue;
+                const char* nm = gi_base_info_get_name(GI_BASE_INFO(si));
+                if (nm) {
+                    char* cnm = canonicalize_prop_name(nm);
+                    bool eq = (strcmp(cnm, sig_copy) == 0);
+                    g_free(cnm);
+                    if (eq) {
+                        found = si;
+                        break;
+                    }
+                }
+                gi_base_info_unref(GI_BASE_INFO(si));
+            }
+        }
+        if (info) gi_base_info_unref(info);
+        if (!found) {
+            guint n_ifaces = 0;
+            GType* ifaces = g_type_interfaces(cur, &n_ifaces);
+            for (guint j = 0; j < n_ifaces && !found; ++j) {
+                GIBaseInfo* ii = gi_repository_find_by_gtype(repo, ifaces[j]);
+                if (ii && GI_IS_INTERFACE_INFO(ii)) {
+                    GIInterfaceInfo* ifi = GI_INTERFACE_INFO(ii);
+                    unsigned int ns = gi_interface_info_get_n_signals(ifi);
+                    for (unsigned int i = 0; i < ns; ++i) {
+                        GISignalInfo* si = gi_interface_info_get_signal(ifi, i);
+                        if (!si) continue;
+                        const char* nm = gi_base_info_get_name(GI_BASE_INFO(si));
+                        if (nm) {
+                            char* cnm = canonicalize_prop_name(nm);
+                            bool eq = (strcmp(cnm, sig_copy) == 0);
+                            g_free(cnm);
+                            if (eq) {
+                                found = si;
+                                break;
+                            }
+                        }
+                        gi_base_info_unref(GI_BASE_INFO(si));
+                    }
+                }
+                if (ii) gi_base_info_unref(ii);
+            }
+            g_free(ifaces);
+        }
+        cur = g_type_parent(cur);
+    }
+    g_free(sig_copy);
+    return found;
+}
 
 static void bridge_signal_marshal(GClosure* closure,
                                   GValue* return_value,
@@ -5031,10 +5502,44 @@ static void bridge_signal_marshal(GClosure* closure,
     if (!bc->cb) return;
 
     GiBridgeVal params[16];
+    bool need_clear[16];
+    memset(need_clear, 0, sizeof(need_clear));
     guint n = n_param_values < 16 ? n_param_values : 16;
     for (guint i = 0; i < n; ++i) {
-        /* Borrow directly from GValue for the duration of bc->cb (zero ref/strdup churn). */
-        gvalue_to_bval_ex(&param_values[i], &params[i], true);
+        bool handled = false;
+        if (i >= 1 && (i - 1) < bc->n_arg_types && bc->arg_types[i - 1] != NULL) {
+            GITypeInfo* ti = bc->arg_types[i - 1];
+            GITypeTag tag = gi_type_info_get_tag(ti);
+            if (tag == GI_TYPE_TAG_ARRAY || tag == GI_TYPE_TAG_GHASH ||
+                tag == GI_TYPE_TAG_GLIST || tag == GI_TYPE_TAG_GSLIST) {
+                GIArgument ga;
+                memset(&ga, 0, sizeof(ga));
+                ga.v_pointer = G_VALUE_HOLDS_BOXED(&param_values[i])
+                    ? g_value_get_boxed(&param_values[i])
+                    : g_value_peek_pointer(&param_values[i]);
+                GIArrayType arr_type = (tag == GI_TYPE_TAG_ARRAY)
+                    ? gi_type_info_get_array_type(ti)
+                    : GI_ARRAY_TYPE_C;
+                bool is_zt = (tag == GI_TYPE_TAG_ARRAY)
+                    ? (gi_type_info_is_zero_terminated(ti) != FALSE)
+                    : false;
+                size_t fsz_tmp = 0;
+                ssize_t fsz = (tag == GI_TYPE_TAG_ARRAY && gi_type_info_get_array_fixed_size(ti, &fsz_tmp))
+                    ? (ssize_t)fsz_tmp
+                    : -1;
+                GITypeInfo* elem_ti = gi_type_info_get_param_type(ti, 0);
+                GITypeInfo* val_ti = (tag == GI_TYPE_TAG_GHASH) ? gi_type_info_get_param_type(ti, 1) : NULL;
+                collection_arg_to_bval(&ga, tag, GI_TRANSFER_NOTHING, arr_type, is_zt, fsz, elem_ti, val_ti, 0, &params[i]);
+                if (elem_ti) gi_base_info_unref(GI_BASE_INFO(elem_ti));
+                if (val_ti) gi_base_info_unref(GI_BASE_INFO(val_ti));
+                need_clear[i] = true;
+                handled = true;
+            }
+        }
+        if (!handled) {
+            /* Borrow directly from GValue for the duration of bc->cb (zero ref/strdup churn). */
+            gvalue_to_bval_ex(&param_values[i], &params[i], true);
+        }
     }
 
     bool has_ret = (return_value != NULL && gvalue_is_initialized(return_value));
@@ -5045,6 +5550,10 @@ static void bridge_signal_marshal(GClosure* closure,
         ret.gtype_val = (uint64_t)G_VALUE_TYPE(return_value);
     }
     bc->cb(bc->userdata, params, n, has_ret ? &ret : NULL);
+
+    for (guint i = 0; i < n; ++i) {
+        if (need_clear[i]) gi_bridge_val_clear(&params[i]);
+    }
 
     if (has_ret && ret.tag != GI_BVAL_VOID) {
         GValue tmp = G_VALUE_INIT;
@@ -5061,6 +5570,13 @@ static void bridge_signal_marshal(GClosure* closure,
 
 static void bridge_signal_invalidate(gpointer data, GClosure* closure) {
     BridgeSignalClosure* bc = (BridgeSignalClosure*)closure;
+    for (uint8_t i = 0; i < bc->n_arg_types; ++i) {
+        if (bc->arg_types[i]) {
+            gi_base_info_unref(GI_BASE_INFO(bc->arg_types[i]));
+            bc->arg_types[i] = NULL;
+        }
+    }
+    bc->n_arg_types = 0;
     if (bc->destroy_cb && bc->userdata) {
         bc->destroy_cb(bc->userdata);
         bc->userdata = NULL;
@@ -5091,6 +5607,20 @@ uint64_t gi_bridge_signal_connect(void* obj, const char* detailed_signal,
     bc->cb = cb;
     bc->userdata = userdata;
     bc->destroy_cb = destroy_cb;
+    bc->n_arg_types = 0;
+    GISignalInfo* sinfo = find_signal_info_for_gtype(G_OBJECT_TYPE(obj), detailed_signal);
+    if (sinfo) {
+        GICallableInfo* ci = GI_CALLABLE_INFO(sinfo);
+        unsigned int nargs = gi_callable_info_get_n_args(ci);
+        if (nargs > 15) nargs = 15;
+        bc->n_arg_types = (uint8_t)nargs;
+        for (unsigned int a = 0; a < nargs; ++a) {
+            GIArgInfo* ai = gi_callable_info_get_arg(ci, a);
+            bc->arg_types[a] = ai ? gi_arg_info_get_type_info(ai) : NULL;
+            if (ai) gi_base_info_unref(GI_BASE_INFO(ai));
+        }
+        gi_base_info_unref(GI_BASE_INFO(sinfo));
+    }
     g_closure_set_marshal(closure, bridge_signal_marshal);
     g_closure_add_invalidate_notifier(closure, NULL, bridge_signal_invalidate);
 
@@ -5295,6 +5825,7 @@ typedef struct {
     uint8_t n_args;
     GiCompiledArg args[32];
     GITypeTag ret_tag;
+    bool ret_is_pointer;
     GITransfer ret_transfer;
     GiIfaceKind ret_iface_kind;
     GType ret_iface_gtype;
@@ -5704,6 +6235,10 @@ static void write_bval_to_c_ptr(void* dest_ptr, const GiBridgeVal* v, const GiCo
     }
 }
 
+uint32_t gi_bridge_js_error_quark(void) {
+    return (uint32_t)g_quark_from_static_string("gjs-js-error-quark");
+}
+
 static void bridge_vfunc_ffi_callback(ffi_cif* cif, void* ret, void** ffi_args, void* user_data) {
     (void)cif;
     StoredVFunc* svf = (StoredVFunc*)user_data;
@@ -5723,9 +6258,26 @@ static void bridge_vfunc_ffi_callback(ffi_cif* cif, void* ret, void** ffi_args, 
             }
             GIArgument gi_arg;
             ffi_arg_to_gi_argument(raw, ca, &gi_arg);
-            compiled_gi_arg_to_bval(&gi_arg, ca->tag, GI_TRANSFER_NOTHING, ca->iface_kind,
-                                    ca->iface_gtype, ca->iface_full_name, ca->elem_tag, 0,
-                                    &in_bvals[n_in_js++]);
+            if (ca->tag == GI_TYPE_TAG_ARRAY || ca->tag == GI_TYPE_TAG_GLIST ||
+                ca->tag == GI_TYPE_TAG_GSLIST || ca->tag == GI_TYPE_TAG_GHASH) {
+                size_t arr_len = 0;
+                if (ca->len_arg_idx >= 0) {
+                    const GiCompiledArg* lca = &svf->args[ca->len_arg_idx];
+                    void* lraw = ffi_args[ca->len_arg_idx + 1];
+                    if (lca->dir == GI_DIRECTION_INOUT && lraw) lraw = *(void**)lraw;
+                    GIArgument la;
+                    ffi_arg_to_gi_argument(lraw, lca, &la);
+                    arr_len = get_gi_len_arg(&la, lca->tag);
+                }
+                collection_arg_to_bval(&gi_arg, ca->tag, GI_TRANSFER_NOTHING,
+                                       ca->array_type, ca->is_zero_terminated,
+                                       ca->fixed_size, ca->elem_type_info,
+                                       ca->val_type_info, arr_len, &in_bvals[n_in_js++]);
+            } else {
+                compiled_gi_arg_to_bval(&gi_arg, ca->tag, GI_TRANSFER_NOTHING, ca->iface_kind,
+                                        ca->iface_gtype, ca->iface_full_name, ca->elem_tag, 0,
+                                        &in_bvals[n_in_js++]);
+            }
         }
     }
 
@@ -5749,7 +6301,7 @@ static void bridge_vfunc_ffi_callback(ffi_cif* cif, void* ret, void** ffi_args, 
         if (svf->throws && ffi_args[1 + svf->n_args]) {
             GError** gerr_out = *(GError***)ffi_args[1 + svf->n_args];
             if (gerr_out) {
-                GQuark q = gerr.domain != 0 ? (GQuark)gerr.domain : g_quark_from_static_string("gjs-error-domain");
+                GQuark q = gerr.domain != 0 ? (GQuark)gerr.domain : (GQuark)gi_bridge_js_error_quark();
                 *gerr_out = g_error_new_literal(q, gerr.code, gerr.message ? gerr.message : "JS vfunc error");
             }
         }
@@ -5823,7 +6375,45 @@ static void bridge_vfunc_ffi_callback(ffi_cif* cif, void* ret, void** ffi_args, 
                               is_flags ? "Flags" : "Enum");
                     }
                 }
-                write_bval_to_c_ptr(dest, src, ca);
+                if (ca->caller_allocates && ca->iface_kind == GI_IFACE_STRUCT &&
+                    ca->iface_gtype == G_TYPE_VALUE && dest) {
+                    if (src && src->tag == GI_BVAL_BOXED && src->gtype_val == (uint64_t)G_TYPE_VALUE && src->ptr_val) {
+                        const GValue* sv = (const GValue*)src->ptr_val;
+                        if (G_IS_VALUE(sv)) {
+                            g_value_init((GValue*)dest, G_VALUE_TYPE(sv));
+                            g_value_copy(sv, (GValue*)dest);
+                        }
+                    } else if (src && src->tag != GI_BVAL_VOID && src->tag != GI_BVAL_NULL) {
+                        bval_to_auto_gvalue(src, (GValue*)dest);
+                    }
+                } else if (ca->tag == GI_TYPE_TAG_ARRAY && dest) {
+                    if (out_count > 0) {
+                        GiBridgeVal list_bv;
+                        memset(&list_bv, 0, sizeof(list_bv));
+                        list_bv.tag = GI_BVAL_LIST;
+                        list_bv.ptr_val = out_vals;
+                        list_bv.len = out_count;
+                        GiCompiledArg tmp_ca = *ca;
+                        tmp_ca.transfer = GI_TRANSFER_EVERYTHING;
+                        TempCleanup dummy_clean[4];
+                        size_t dummy_nc = 0;
+                        size_t col_len = 0;
+                        void* arr_ptr = bval_to_c_collection(&list_bv, &tmp_ca, &col_len, dummy_clean, &dummy_nc, 4);
+                        *(void**)dest = arr_ptr;
+                        if (ca->len_arg_idx >= 0 && ffi_args[ca->len_arg_idx + 1]) {
+                            void* ldest = *(void**)ffi_args[ca->len_arg_idx + 1];
+                            GiBridgeVal lbv;
+                            memset(&lbv, 0, sizeof(lbv));
+                            lbv.tag = GI_BVAL_UINT64;
+                            lbv.u64_val = (uint64_t)col_len;
+                            write_bval_to_c_ptr(ldest, &lbv, &svf->args[ca->len_arg_idx]);
+                        }
+                    } else {
+                        *(void**)dest = NULL;
+                    }
+                } else {
+                    write_bval_to_c_ptr(dest, src, ca);
+                }
                 break;
             }
         }
@@ -6263,8 +6853,8 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
                     g_free(p_iface_name);
                 } else {
                     char* msg = g_strdup_printf(
-                        "Virtual function vfunc_%s does not exist on %s",
-                        vd->name, type_name);
+                        "Could not find definition of virtual function %s",
+                        vd->name);
                     set_err(out_err, msg);
                     g_free(msg);
                 }
@@ -6328,14 +6918,27 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
                 GIArgInfo* ainfo = gi_callable_info_get_arg(callable, a);
                 ca->dir = gi_arg_info_get_direction(ainfo);
                 ca->transfer = gi_arg_info_get_ownership_transfer(ainfo);
+                ca->caller_allocates = gi_arg_info_is_caller_allocates(ainfo) != FALSE;
+                ca->fixed_size = -1;
                 GITypeInfo* atinfo = gi_arg_info_get_type_info(ainfo);
                 classify_type_info(atinfo, &ca->tag, &ca->iface_kind, &ca->iface_gtype,
                                    &ca->iface_full_name, &ca->elem_tag, NULL);
                 if (ca->tag == GI_TYPE_TAG_ARRAY) {
+                    ca->array_type = gi_type_info_get_array_type(atinfo);
+                    ca->is_zero_terminated = gi_type_info_is_zero_terminated(atinfo) != FALSE;
+                    size_t fsz = 0;
+                    ca->fixed_size = gi_type_info_get_array_fixed_size(atinfo, &fsz) ? (ssize_t)fsz : -1;
+                    ca->elem_type_info = gi_type_info_get_param_type(atinfo, 0);
                     unsigned int lidx = 0;
                     if (gi_type_info_get_array_length_index(atinfo, &lidx) && lidx < raw_n) {
                         ca->len_arg_idx = (int8_t)lidx;
                     }
+                } else if (ca->tag == GI_TYPE_TAG_GLIST || ca->tag == GI_TYPE_TAG_GSLIST) {
+                    ca->elem_type_info = gi_type_info_get_param_type(atinfo, 0);
+                    if (ca->elem_type_info) ca->elem_tag = gi_type_info_get_tag(ca->elem_type_info);
+                } else if (ca->tag == GI_TYPE_TAG_GHASH) {
+                    ca->elem_type_info = gi_type_info_get_param_type(atinfo, 0);
+                    ca->val_type_info = gi_type_info_get_param_type(atinfo, 1);
                 }
                 gi_base_info_unref(GI_BASE_INFO(atinfo));
                 gi_base_info_unref(GI_BASE_INFO(ainfo));

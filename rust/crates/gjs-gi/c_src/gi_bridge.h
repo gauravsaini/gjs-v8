@@ -150,6 +150,7 @@ char* gi_bridge_filename_from_uri(const char* uri, char** out_err);
 void gi_bridge_free_str(char* s);
 void gi_bridge_val_clear(GiBridgeVal* v);
 void gi_bridge_gerror_clear(GiBridgeGError* err);
+uint32_t gi_bridge_js_error_quark(void);
 uint32_t gi_bridge_quark_from_string(const char* s);
 const char* gi_bridge_quark_to_string(uint32_t q);
 void* gi_bridge_gerror_new(uint32_t domain, int32_t code, const char* message);

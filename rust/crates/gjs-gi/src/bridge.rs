@@ -226,6 +226,7 @@ extern "C" {
     pub fn gi_bridge_free_str(s: *mut c_char);
     pub fn gi_bridge_val_clear(v: *mut GiBridgeVal);
     pub fn gi_bridge_gerror_clear(err: *mut GiBridgeGError);
+    pub fn gi_bridge_js_error_quark() -> u32;
     pub fn gi_bridge_quark_from_string(s: *const c_char) -> u32;
     pub fn gi_bridge_quark_to_string(q: u32) -> *const c_char;
     pub fn gi_bridge_gerror_new(domain: u32, code: i32, message: *const c_char) -> *mut c_void;

@@ -510,11 +510,27 @@ unsafe extern "C" fn rust_callback_trampoline(
             GjsStatus::Ok
         }
         Err(err) => {
-            let msg = match &err {
-                EngineError::Exception(ex) => ex.message.clone(),
-                other => other.to_string(),
+            let raw_msg = match &err {
+                EngineError::Exception(ex) => ex.message.as_str(),
+                EngineError::Status(GjsStatus::ErrException, m) => m.as_str(),
+                _ => "",
             };
-            ctx.throw_error(GjsErrorKind::Generic, &msg);
+            let (kind, msg) = if let Some(rest) = raw_msg.strip_prefix("TypeError: ") {
+                (GjsErrorKind::Type, rest.to_string())
+            } else if let Some(rest) = raw_msg.strip_prefix("ReferenceError: ") {
+                (GjsErrorKind::Reference, rest.to_string())
+            } else if let Some(rest) = raw_msg.strip_prefix("RangeError: ") {
+                (GjsErrorKind::Range, rest.to_string())
+            } else if let Some(rest) = raw_msg.strip_prefix("SyntaxError: ") {
+                (GjsErrorKind::Syntax, rest.to_string())
+            } else {
+                let m = match &err {
+                    EngineError::Exception(ex) => ex.message.clone(),
+                    other => other.to_string(),
+                };
+                (GjsErrorKind::Generic, m)
+            };
+            ctx.throw_error(kind, &msg);
             GjsStatus::ErrException
         }
     }
