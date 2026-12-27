@@ -209,8 +209,14 @@ if(GJS_BUILD_V8 AND EXISTS "${CMAKE_SOURCE_DIR}/adapters/v8/v8_adapter.cpp")
     file(WRITE "${_v8_probe_src}" [=[
 #include <libplatform/libplatform.h>
 #include <v8.h>
+#if defined(__has_include)
+#if __has_include(<v8-fast-api-calls.h>)
 #include <v8-fast-api-calls.h>
+#endif
+#if __has_include(<v8-inspector.h>)
 #include <v8-inspector.h>
+#endif
+#endif
 #include <v8-profiler.h>
 #include <v8-snapshot.h>
 #include <cstdio>
@@ -246,6 +252,19 @@ int main() {
     set(GJS_V8_DETECTED_ENABLE_SANDBOX OFF)
     set(_v8_probe_matched FALSE)
 
+    set(_v8_rpath_dirs "")
+    foreach(_v8_lib_item IN LISTS GJS_RESOLVED_V8_LIBS)
+        if(IS_ABSOLUTE "${_v8_lib_item}" AND EXISTS "${_v8_lib_item}")
+            get_filename_component(_v8_lib_dir "${_v8_lib_item}" DIRECTORY)
+            if(_v8_lib_dir)
+                list(APPEND _v8_rpath_dirs "${_v8_lib_dir}")
+            endif()
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _v8_rpath_dirs)
+
+    set(_saved_cxx_std "${CMAKE_CXX_STANDARD}")
+    set(CMAKE_CXX_STANDARD ${_v8_cxx_std})
     if(NOT CMAKE_CROSSCOMPILING)
         # Try candidate ABI macro profiles against V8::Initialize()'s built-in ABI checker
         set(_probe_profiles "default" "compress_sandbox" "compress_only")
@@ -257,13 +276,18 @@ int main() {
                 set(_cand_defs -DV8_COMPRESS_POINTERS -DV8_31BIT_SMIS_ON_64BIT_ARCH)
             endif()
 
+            set(_probe_cmake_flags
+                "-DINCLUDE_DIRECTORIES=${GJS_RESOLVED_V8_INCLUDE_DIR}"
+            )
+            if(_v8_rpath_dirs)
+                string(JOIN ";" _v8_rpath_str ${_v8_rpath_dirs})
+                list(APPEND _probe_cmake_flags "-DCMAKE_BUILD_RPATH=${_v8_rpath_str}")
+            endif()
+
             try_run(_run_res _compile_res
                 "${CMAKE_BINARY_DIR}/CMakeFiles/v8_probe_${_profile}"
                 "${_v8_probe_src}"
-                CMAKE_FLAGS
-                    "-DINCLUDE_DIRECTORIES=${GJS_RESOLVED_V8_INCLUDE_DIR}"
-                    "-DCMAKE_CXX_STANDARD=${_v8_cxx_std}"
-                    "-DCMAKE_CXX_STANDARD_REQUIRED=ON"
+                CMAKE_FLAGS ${_probe_cmake_flags}
                 COMPILE_DEFINITIONS ${_cand_defs}
                 LINK_LIBRARIES ${GJS_RESOLVED_V8_LIBS} Threads::Threads ${CMAKE_DL_LIBS}
                 RUN_OUTPUT_VARIABLE _probe_out
@@ -297,14 +321,13 @@ int main() {
             "${_v8_probe_src}"
             CMAKE_FLAGS
                 "-DINCLUDE_DIRECTORIES=${GJS_RESOLVED_V8_INCLUDE_DIR}"
-                "-DCMAKE_CXX_STANDARD=${_v8_cxx_std}"
-                "-DCMAKE_CXX_STANDARD_REQUIRED=ON"
             LINK_LIBRARIES ${GJS_RESOLVED_V8_LIBS} Threads::Threads ${CMAKE_DL_LIBS}
         )
         if(_compile_res)
             set(_v8_probe_matched TRUE)
         endif()
     endif()
+    set(CMAKE_CXX_STANDARD "${_saved_cxx_std}")
 
     if(NOT _v8_probe_matched)
         message(FATAL_ERROR
@@ -341,6 +364,12 @@ int main() {
         LIBRARY_OUTPUT_DIRECTORY "${GJS_ADAPTER_OUT_DIR}"
         OUTPUT_NAME "gjs_adapter_v8"
     )
+    if(_v8_rpath_dirs)
+        set_target_properties(gjs_adapter_v8 PROPERTIES
+            BUILD_RPATH "${_v8_rpath_dirs}"
+            INSTALL_RPATH "${_v8_rpath_dirs}"
+        )
+    endif()
 
     if(GJS_V8_BUILD_SNAPSHOT AND EXISTS "${CMAKE_SOURCE_DIR}/tools/v8_mksnapshot/v8_mksnapshot.cpp")
         add_executable(gjs_v8_mksnapshot tools/v8_mksnapshot/v8_mksnapshot.cpp)
@@ -362,6 +391,11 @@ int main() {
             CXX_STANDARD_REQUIRED ON
             RUNTIME_OUTPUT_DIRECTORY "${GJS_TOOLS_OUT_DIR}"
         )
+        if(_v8_rpath_dirs)
+            set_target_properties(gjs_v8_mksnapshot PROPERTIES
+                BUILD_RPATH "${_v8_rpath_dirs}"
+            )
+        endif()
 
         if(NOT CMAKE_CROSSCOMPILING)
             set(GJS_V8_SNAPSHOT_BIN "${GJS_ADAPTER_OUT_DIR}/gjs_v8_snapshot.bin")

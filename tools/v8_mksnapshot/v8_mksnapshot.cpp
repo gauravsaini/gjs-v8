@@ -218,7 +218,10 @@ int main(int argc, char** argv) {
     v8::StartupData blob{nullptr, 0};
     {
 #if V8_MAJOR_VERSION >= 12
+        std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(
+            v8::ArrayBuffer::Allocator::NewDefaultAllocator());
         v8::Isolate::CreateParams create_params;
+        create_params.array_buffer_allocator = allocator.get();
         create_params.external_references = gjs_v8_snapshot::kExternalReferences;
         v8::SnapshotCreator creator(create_params);
 #else
