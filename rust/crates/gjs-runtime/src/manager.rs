@@ -1,7 +1,8 @@
 //! Rust Runtime Manager: engine selection, adapter loading, module resolution, and diagnostics.
 
 use crate::builtins::{
-    build_gettext_module, build_system_module, install_gjs_globals_with_console, tag_gi_namespace,
+    build_gettext_module, build_system_module, get_console_module, install_gjs_globals,
+    tag_gi_namespace,
 };
 use crate::resolver::{path_to_file_uri, resolve_specifier, ResolvedTarget};
 use gjs_engine_abi::raw::GjsEngineKind;
@@ -158,7 +159,7 @@ impl GjsRuntimeManager {
 
         let info = adapter.info();
         if info.has_value_api() {
-            let console_mod = install_gjs_globals_with_console(
+            install_gjs_globals(
                 &context,
                 &gi,
                 &opts.program_name,
@@ -176,7 +177,6 @@ impl GjsRuntimeManager {
             let sp_res = opts.search_paths.clone();
             let prog_res = opts.program_name.clone();
             let argv_res = opts.argv.clone();
-            let console_res = console_mod.clone();
 
             context.set_module_resolver(move |_ctx, referrer, specifier| {
                 match resolve_specifier(referrer, specifier, &sp_res) {
@@ -300,35 +300,35 @@ impl GjsRuntimeManager {
                             ])
                         }),
                     },
-                    Ok(ResolvedTarget::BuiltinConsole) => {
-                        let cmod = console_res.clone();
-                        ResolvedModuleSpec::Synthetic {
-                            canonical_specifier: "console".into(),
-                            export_names: vec![
-                                "default".into(),
-                                "getConsoleLogDomain".into(),
-                                "setConsoleLogDomain".into(),
-                                "DEFAULT_LOG_DOMAIN".into(),
-                            ],
-                            evaluator: Box::new(move |_ctx, _| {
-                                Ok(vec![
-                                    ("default".into(), cmod.clone()),
-                                    (
-                                        "getConsoleLogDomain".into(),
-                                        cmod.get_property("getConsoleLogDomain")?,
-                                    ),
-                                    (
-                                        "setConsoleLogDomain".into(),
-                                        cmod.get_property("setConsoleLogDomain")?,
-                                    ),
-                                    (
-                                        "DEFAULT_LOG_DOMAIN".into(),
-                                        cmod.get_property("DEFAULT_LOG_DOMAIN")?,
-                                    ),
-                                ])
-                            }),
-                        }
-                    }
+                    Ok(ResolvedTarget::BuiltinConsole) => ResolvedModuleSpec::Synthetic {
+                        canonical_specifier: "console".into(),
+                        export_names: vec![
+                            "default".into(),
+                            "getConsoleLogDomain".into(),
+                            "setConsoleLogDomain".into(),
+                            "DEFAULT_LOG_DOMAIN".into(),
+                        ],
+                        evaluator: Box::new(move |ctx, _| {
+                            // Look up lazily from ctx so resolver closure never captures a JsValue
+                            // (which would create a ContextInner -> resolver -> JsValue -> Rc<ContextInner> cycle).
+                            let cmod = get_console_module(ctx)?;
+                            Ok(vec![
+                                ("default".into(), cmod.clone()),
+                                (
+                                    "getConsoleLogDomain".into(),
+                                    cmod.get_property("getConsoleLogDomain")?,
+                                ),
+                                (
+                                    "setConsoleLogDomain".into(),
+                                    cmod.get_property("setConsoleLogDomain")?,
+                                ),
+                                (
+                                    "DEFAULT_LOG_DOMAIN".into(),
+                                    cmod.get_property("DEFAULT_LOG_DOMAIN")?,
+                                ),
+                            ])
+                        }),
+                    },
                     Ok(ResolvedTarget::ResourceModule {
                         canonical_uri,
                         resource_path,
@@ -1031,5 +1031,38 @@ mod tests {
     #[test]
     fn console_and_package_parity_spidermonkey() {
         run_console_and_package_parity(SelectedEngine::SpiderMonkey);
+    }
+
+    fn run_sequential_runtime_drop_no_cycle(engine: SelectedEngine) {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        for round in 0..2 {
+            let mgr = GjsRuntimeManager::new(RuntimeOptions {
+                engine,
+                program_name: format!("drop-test-{round}"),
+                ..RuntimeOptions::default()
+            })
+            .expect("init runtime manager");
+            mgr.eval_module_code(
+                r#"
+                import { DEFAULT_LOG_DOMAIN, getConsoleLogDomain } from 'console';
+                if (getConsoleLogDomain() !== DEFAULT_LOG_DOMAIN) {
+                    throw new Error('domain mismatch');
+                }
+                "#,
+                &cwd,
+            )
+            .expect("eval console module");
+            drop(mgr);
+        }
+    }
+
+    #[test]
+    fn sequential_runtime_drop_no_cycle_v8() {
+        run_sequential_runtime_drop_no_cycle(SelectedEngine::V8);
+    }
+
+    #[test]
+    fn sequential_runtime_drop_no_cycle_spidermonkey() {
+        run_sequential_runtime_drop_no_cycle(SelectedEngine::SpiderMonkey);
     }
 }
