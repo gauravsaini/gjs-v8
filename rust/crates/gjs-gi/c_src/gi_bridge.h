@@ -22,7 +22,8 @@ typedef enum GiBridgeValTag {
     GI_BVAL_GTYPE = 9,
     GI_BVAL_NULL = 10,
     GI_BVAL_STRV = 11,
-    GI_BVAL_BYTES = 12
+    GI_BVAL_BYTES = 12,
+    GI_BVAL_ASYNC_CB = 13
 } GiBridgeValTag;
 
 typedef struct GiBridgeVal {
@@ -80,12 +81,17 @@ typedef struct GiBridgeSignalDef {
     uint32_t n_params;
 } GiBridgeSignalDef;
 
+typedef struct GiCompiledFunc GiCompiledFunc;
+
 typedef bool (*GiBridgeSourceFn)(void* userdata);
 typedef void (*GiBridgeDestroyFn)(void* userdata);
 typedef void (*GiBridgeSignalFn)(void* userdata,
                                  const GiBridgeVal* params,
                                  uint32_t n_params,
                                  GiBridgeVal* out_ret);
+typedef void (*GiBridgeAsyncReadyFn)(void* userdata,
+                                     void* source_obj,
+                                     void* async_res);
 typedef void (*GiBridgeEnumVisitor)(const char* member_name, int64_t value, void* userdata);
 typedef void (*GiBridgeMemberVisitor)(const char* name, bool is_method, bool is_ctor, void* userdata);
 typedef void (*GiBridgePropVisitor)(const char* name, bool readable, bool writable, void* userdata);
@@ -104,7 +110,23 @@ void gi_bridge_free_info_meta(GiBridgeInfoMeta* meta);
 bool gi_bridge_read_constant(const char* ns, const char* name, GiBridgeVal* out_val);
 bool gi_bridge_enum_values(const char* ns, const char* name, GiBridgeEnumVisitor cb, void* userdata);
 
-/* Function invocation (namespace function, struct method/ctor, object method/ctor, interface method) */
+/* Precompiled GI Function Cache & Fast Invocation */
+const GiCompiledFunc* gi_bridge_compile_function(const char* ns,
+                                                 const char* owner_name,
+                                                 const char* func_name);
+bool gi_bridge_compiled_has_out_args(const GiCompiledFunc* cfn);
+bool gi_bridge_compiled_has_async_cb(const GiCompiledFunc* cfn);
+bool gi_bridge_invoke_compiled(const GiCompiledFunc* cfn,
+                               void* instance_ptr,
+                               const GiBridgeVal* in_vals,
+                               size_t in_count,
+                               GiBridgeVal* out_vals,
+                               size_t max_out,
+                               size_t* out_count,
+                               GiBridgeVal* out_ret,
+                               char** out_err);
+
+/* Function invocation by name (delegates to compiled cache) */
 bool gi_bridge_invoke(const char* ns,
                       const char* owner_name, /* NULL for top-level namespace function */
                       const char* func_name,
@@ -117,6 +139,12 @@ bool gi_bridge_invoke(const char* ns,
                       GiBridgeVal* out_ret,
                       char** out_err);
 
+/* Async Ready Callback wrapper for GIO async methods */
+void* gi_bridge_make_async_cb(GiBridgeAsyncReadyFn cb,
+                              void* userdata,
+                              GiBridgeDestroyFn destroy_cb);
+void gi_bridge_free_async_cb(void* async_cb);
+
 /* Struct / Boxed */
 uint64_t gi_bridge_struct_get_gtype(const char* ns, const char* struct_name);
 void gi_bridge_struct_list_methods(const char* ns, const char* struct_name,
@@ -126,6 +154,9 @@ void gi_bridge_boxed_free(uint64_t gtype, void* ptr);
 
 /* GObject metadata, construction, refcount, properties, signals */
 uint64_t gi_bridge_object_get_gtype(const char* ns, const char* obj_name);
+bool gi_bridge_object_get_parent(const char* ns, const char* obj_name,
+                                 char** out_parent_ns, char** out_parent_name,
+                                 uint64_t* out_parent_gtype);
 void gi_bridge_object_list_methods(const char* ns, const char* obj_name,
                                    GiBridgeMemberVisitor cb, void* userdata);
 void gi_bridge_object_list_properties(uint64_t gtype, GiBridgePropVisitor cb, void* userdata);
@@ -144,17 +175,26 @@ uint64_t gi_bridge_gobject_get_type(void* obj);
 const char* gi_bridge_gtype_name(uint64_t gtype);
 bool gi_bridge_gtype_is_a(uint64_t gtype, uint64_t is_a);
 
-/* Standard fundamental GTypes */
+/* Standard fundamental & common GTypes */
 uint64_t gi_bridge_gtype_none(void);
 uint64_t gi_bridge_gtype_boolean(void);
 uint64_t gi_bridge_gtype_int(void);
 uint64_t gi_bridge_gtype_uint(void);
 uint64_t gi_bridge_gtype_int64(void);
+uint64_t gi_bridge_gtype_uint64(void);
 uint64_t gi_bridge_gtype_double(void);
 uint64_t gi_bridge_gtype_string(void);
 uint64_t gi_bridge_gtype_object(void);
 uint64_t gi_bridge_gtype_variant(void);
+uint64_t gi_bridge_gtype_pointer(void);
+uint64_t gi_bridge_gtype_bytes(void);
 
+/* Fast direct GParamSpec property accessors + name-based fallback */
+void* gi_bridge_gobject_find_pspec(uint64_t gtype, const char* kebab_name);
+bool gi_bridge_gobject_get_property_pspec(void* obj, void* pspec,
+                                          GiBridgeVal* out_val, char** out_err);
+bool gi_bridge_gobject_set_property_pspec(void* obj, void* pspec,
+                                          const GiBridgeVal* val, char** out_err);
 bool gi_bridge_gobject_get_property(void* obj, const char* prop_name,
                                     GiBridgeVal* out_val, char** out_err);
 bool gi_bridge_gobject_set_property(void* obj, const char* prop_name,
@@ -168,6 +208,7 @@ uint64_t gi_bridge_signal_connect(void* obj, const char* detailed_signal,
 void gi_bridge_signal_disconnect(void* obj, uint64_t handler_id);
 void gi_bridge_signal_block(void* obj, uint64_t handler_id);
 void gi_bridge_signal_unblock(void* obj, uint64_t handler_id);
+bool gi_bridge_signal_handler_is_connected(void* obj, uint64_t handler_id);
 bool gi_bridge_signal_emit(void* obj, const char* detailed_signal,
                            const GiBridgeVal* args, size_t n_args,
                            GiBridgeVal* out_ret, char** out_err);
@@ -179,7 +220,32 @@ uint64_t gi_bridge_register_gtype(const char* type_name,
                                   size_t n_props,
                                   const GiBridgeSignalDef* signals,
                                   size_t n_signals,
+                                  const uint64_t* iface_gtypes,
+                                  size_t n_ifaces,
                                   char** out_err);
+
+/* GLib.Variant helpers */
+void* gi_bridge_variant_new_basic(char type_char, const GiBridgeVal* val, char** out_err);
+void* gi_bridge_variant_new_strv(const char* const* items, size_t n_items);
+void* gi_bridge_variant_new_array(const char* elem_sig, void* const* children,
+                                  size_t n_children, char** out_err);
+void* gi_bridge_variant_new_tuple(void* const* children, size_t n_children);
+void* gi_bridge_variant_new_dict_entry(void* key_var, void* val_var);
+void* gi_bridge_variant_new_maybe(const char* child_sig, void* child_or_null, char** out_err);
+const char* gi_bridge_variant_get_type_string(void* variant);
+char gi_bridge_variant_classify(void* variant);
+bool gi_bridge_variant_equal(void* a, void* b);
+bool gi_bridge_variant_get_basic(void* variant, GiBridgeVal* out_val);
+void* gi_bridge_variant_get_variant(void* variant);
+void* gi_bridge_variant_get_maybe(void* variant);
+size_t gi_bridge_variant_n_children(void* variant);
+void* gi_bridge_variant_get_child_value(void* variant, size_t idx);
+bool gi_bridge_variant_is_dict_array(void* variant);
+
+/* GLib.Bytes helpers */
+void* gi_bridge_bytes_new(const uint8_t* data, size_t len);
+size_t gi_bridge_bytes_get_size(void* bytes);
+const uint8_t* gi_bridge_bytes_get_data(void* bytes, size_t* out_len);
 
 /* GLib MainLoop / Timers / Idle */
 uint32_t gi_bridge_timeout_add(int32_t priority, uint32_t interval_ms,

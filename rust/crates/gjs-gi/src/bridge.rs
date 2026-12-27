@@ -1,4 +1,5 @@
-//! FFI declarations for `c_src/gi_bridge.h` + pure name-conversion helpers.
+//! FFI declarations for `c_src/gi_bridge.h` + pure name-conversion and
+//! GVariant signature parsing helpers.
 
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
@@ -19,6 +20,7 @@ pub enum GiBridgeValTag {
     Null = 10,
     Strv = 11,
     Bytes = 12,
+    AsyncCb = 13,
 }
 
 #[repr(C)]
@@ -36,6 +38,7 @@ pub struct GiBridgeVal {
 }
 
 impl Default for GiBridgeVal {
+    #[inline]
     fn default() -> Self {
         Self {
             tag: GiBridgeValTag::Void,
@@ -99,6 +102,11 @@ pub struct GiBridgeSignalDef {
     pub n_params: u32,
 }
 
+#[repr(C)]
+pub struct GiCompiledFunc {
+    _private: [u8; 0],
+}
+
 pub type GiBridgeSourceFn = unsafe extern "C" fn(userdata: *mut c_void) -> bool;
 pub type GiBridgeDestroyFn = unsafe extern "C" fn(userdata: *mut c_void);
 pub type GiBridgeSignalFn = unsafe extern "C" fn(
@@ -106,6 +114,11 @@ pub type GiBridgeSignalFn = unsafe extern "C" fn(
     params: *const GiBridgeVal,
     n_params: u32,
     out_ret: *mut GiBridgeVal,
+);
+pub type GiBridgeAsyncReadyFn = unsafe extern "C" fn(
+    userdata: *mut c_void,
+    source_obj: *mut c_void,
+    async_res: *mut c_void,
 );
 pub type GiBridgeEnumVisitor =
     unsafe extern "C" fn(member_name: *const c_char, value: i64, userdata: *mut c_void);
@@ -148,6 +161,25 @@ extern "C" {
         userdata: *mut c_void,
     ) -> bool;
 
+    pub fn gi_bridge_compile_function(
+        ns: *const c_char,
+        owner_name: *const c_char,
+        func_name: *const c_char,
+    ) -> *const GiCompiledFunc;
+    pub fn gi_bridge_compiled_has_out_args(cfn: *const GiCompiledFunc) -> bool;
+    pub fn gi_bridge_compiled_has_async_cb(cfn: *const GiCompiledFunc) -> bool;
+    pub fn gi_bridge_invoke_compiled(
+        cfn: *const GiCompiledFunc,
+        instance_ptr: *mut c_void,
+        in_vals: *const GiBridgeVal,
+        in_count: usize,
+        out_vals: *mut GiBridgeVal,
+        max_out: usize,
+        out_count: *mut usize,
+        out_ret: *mut GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+
     pub fn gi_bridge_invoke(
         ns: *const c_char,
         owner_name: *const c_char,
@@ -162,6 +194,13 @@ extern "C" {
         out_err: *mut *mut c_char,
     ) -> bool;
 
+    pub fn gi_bridge_make_async_cb(
+        cb: GiBridgeAsyncReadyFn,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    ) -> *mut c_void;
+    pub fn gi_bridge_free_async_cb(async_cb: *mut c_void);
+
     pub fn gi_bridge_struct_get_gtype(ns: *const c_char, struct_name: *const c_char) -> u64;
     pub fn gi_bridge_struct_list_methods(
         ns: *const c_char,
@@ -173,6 +212,13 @@ extern "C" {
     pub fn gi_bridge_boxed_free(gtype: u64, ptr: *mut c_void);
 
     pub fn gi_bridge_object_get_gtype(ns: *const c_char, obj_name: *const c_char) -> u64;
+    pub fn gi_bridge_object_get_parent(
+        ns: *const c_char,
+        obj_name: *const c_char,
+        out_parent_ns: *mut *mut c_char,
+        out_parent_name: *mut *mut c_char,
+        out_parent_gtype: *mut u64,
+    ) -> bool;
     pub fn gi_bridge_object_list_methods(
         ns: *const c_char,
         obj_name: *const c_char,
@@ -210,11 +256,27 @@ extern "C" {
     pub fn gi_bridge_gtype_int() -> u64;
     pub fn gi_bridge_gtype_uint() -> u64;
     pub fn gi_bridge_gtype_int64() -> u64;
+    pub fn gi_bridge_gtype_uint64() -> u64;
     pub fn gi_bridge_gtype_double() -> u64;
     pub fn gi_bridge_gtype_string() -> u64;
     pub fn gi_bridge_gtype_object() -> u64;
     pub fn gi_bridge_gtype_variant() -> u64;
+    pub fn gi_bridge_gtype_pointer() -> u64;
+    pub fn gi_bridge_gtype_bytes() -> u64;
 
+    pub fn gi_bridge_gobject_find_pspec(gtype: u64, kebab_name: *const c_char) -> *mut c_void;
+    pub fn gi_bridge_gobject_get_property_pspec(
+        obj: *mut c_void,
+        pspec: *mut c_void,
+        out_val: *mut GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_gobject_set_property_pspec(
+        obj: *mut c_void,
+        pspec: *mut c_void,
+        val: *const GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
     pub fn gi_bridge_gobject_get_property(
         obj: *mut c_void,
         prop_name: *const c_char,
@@ -241,6 +303,7 @@ extern "C" {
     pub fn gi_bridge_signal_disconnect(obj: *mut c_void, handler_id: u64);
     pub fn gi_bridge_signal_block(obj: *mut c_void, handler_id: u64);
     pub fn gi_bridge_signal_unblock(obj: *mut c_void, handler_id: u64);
+    pub fn gi_bridge_signal_handler_is_connected(obj: *mut c_void, handler_id: u64) -> bool;
     pub fn gi_bridge_signal_emit(
         obj: *mut c_void,
         detailed_signal: *const c_char,
@@ -257,8 +320,49 @@ extern "C" {
         n_props: usize,
         signals: *const GiBridgeSignalDef,
         n_signals: usize,
+        iface_gtypes: *const u64,
+        n_ifaces: usize,
         out_err: *mut *mut c_char,
     ) -> u64;
+
+    pub fn gi_bridge_variant_new_basic(
+        type_char: c_char,
+        val: *const GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> *mut c_void;
+    pub fn gi_bridge_variant_new_strv(items: *const *const c_char, n_items: usize) -> *mut c_void;
+    pub fn gi_bridge_variant_new_array(
+        elem_sig: *const c_char,
+        children: *const *mut c_void,
+        n_children: usize,
+        out_err: *mut *mut c_char,
+    ) -> *mut c_void;
+    pub fn gi_bridge_variant_new_tuple(
+        children: *const *mut c_void,
+        n_children: usize,
+    ) -> *mut c_void;
+    pub fn gi_bridge_variant_new_dict_entry(
+        key_var: *mut c_void,
+        val_var: *mut c_void,
+    ) -> *mut c_void;
+    pub fn gi_bridge_variant_new_maybe(
+        child_sig: *const c_char,
+        child_or_null: *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> *mut c_void;
+    pub fn gi_bridge_variant_get_type_string(variant: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_variant_classify(variant: *mut c_void) -> c_char;
+    pub fn gi_bridge_variant_equal(a: *mut c_void, b: *mut c_void) -> bool;
+    pub fn gi_bridge_variant_get_basic(variant: *mut c_void, out_val: *mut GiBridgeVal) -> bool;
+    pub fn gi_bridge_variant_get_variant(variant: *mut c_void) -> *mut c_void;
+    pub fn gi_bridge_variant_get_maybe(variant: *mut c_void) -> *mut c_void;
+    pub fn gi_bridge_variant_n_children(variant: *mut c_void) -> usize;
+    pub fn gi_bridge_variant_get_child_value(variant: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_variant_is_dict_array(variant: *mut c_void) -> bool;
+
+    pub fn gi_bridge_bytes_new(data: *const u8, len: usize) -> *mut c_void;
+    pub fn gi_bridge_bytes_get_size(bytes: *mut c_void) -> usize;
+    pub fn gi_bridge_bytes_get_data(bytes: *mut c_void, out_len: *mut usize) -> *const u8;
 
     pub fn gi_bridge_timeout_add(
         priority: i32,
@@ -317,6 +421,134 @@ pub fn kebab_to_camel(name: &str) -> String {
     out
 }
 
+/// Pure transformation: camelCase / snake_case -> kebab-case (`myProp` -> `my-prop`).
+pub fn to_kebab_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut prev: Option<char> = None;
+    for ch in name.chars() {
+        if ch == '_' {
+            out.push('-');
+        } else if ch.is_ascii_uppercase() {
+            if let Some(p) = prev {
+                if p != '-' && p != '_' {
+                    out.push('-');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
+/// Pure parsed representation of a single GVariant complete type signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GVariantSig<'a> {
+    Basic(char),
+    Variant,
+    Maybe(&'a str),
+    Array(&'a str),
+    DictArray {
+        entry_sig: &'a str,
+        key_sig: &'a str,
+        val_sig: &'a str,
+    },
+    Tuple(Vec<&'a str>),
+    DictEntry {
+        key_sig: &'a str,
+        val_sig: &'a str,
+    },
+}
+
+/// Pure parser: split off the first complete GVariant type from `s`, returning `(first, rest)`.
+pub fn split_first_complete_type(s: &str) -> Result<(&str, &str), String> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return Err("empty GVariant type signature".into());
+    }
+    match bytes[0] as char {
+        'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'h' | 'd' | 's' | 'o' | 'g' | 'v' => {
+            Ok((&s[..1], &s[1..]))
+        }
+        'a' | 'm' => {
+            let (inner, rest) = split_first_complete_type(&s[1..])?;
+            let total = 1 + inner.len();
+            Ok((&s[..total], rest))
+        }
+        '(' => {
+            let mut idx = 1usize;
+            while idx < bytes.len() && bytes[idx] != b')' {
+                let (elem, _) = split_first_complete_type(&s[idx..])?;
+                idx += elem.len();
+            }
+            if idx >= bytes.len() || bytes[idx] != b')' {
+                return Err(format!("unclosed tuple in GVariant signature '{s}'"));
+            }
+            Ok((&s[..idx + 1], &s[idx + 1..]))
+        }
+        '{' => {
+            let (key, after_key) = split_first_complete_type(&s[1..])?;
+            let (val, after_val) = split_first_complete_type(after_key)?;
+            if !after_val.starts_with('}') {
+                return Err(format!("unclosed dict entry in GVariant signature '{s}'"));
+            }
+            let total = 1 + key.len() + val.len() + 1;
+            Ok((&s[..total], &s[total..]))
+        }
+        other => Err(format!("invalid GVariant type char '{other}' in '{s}'")),
+    }
+}
+
+/// Pure parser: parse a complete GVariant signature string into its structured form.
+pub fn parse_gvariant_sig(sig: &str) -> Result<GVariantSig<'_>, String> {
+    let (complete, rest) = split_first_complete_type(sig)?;
+    if !rest.is_empty() {
+        return Err(format!(
+            "trailing characters '{rest}' in GVariant signature '{sig}'"
+        ));
+    }
+    let first = complete.as_bytes()[0] as char;
+    match first {
+        'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'h' | 'd' | 's' | 'o' | 'g' => {
+            Ok(GVariantSig::Basic(first))
+        }
+        'v' => Ok(GVariantSig::Variant),
+        'm' => Ok(GVariantSig::Maybe(&complete[1..])),
+        'a' => {
+            let elem = &complete[1..];
+            if elem.starts_with('{') && elem.ends_with('}') {
+                let inner = &elem[1..elem.len() - 1];
+                let (key_sig, val_sig) = split_first_complete_type(inner)?;
+                Ok(GVariantSig::DictArray {
+                    entry_sig: elem,
+                    key_sig,
+                    val_sig,
+                })
+            } else {
+                Ok(GVariantSig::Array(elem))
+            }
+        }
+        '(' => {
+            let mut inner = &complete[1..complete.len() - 1];
+            let mut elems = Vec::new();
+            while !inner.is_empty() {
+                let (elem, next) = split_first_complete_type(inner)?;
+                elems.push(elem);
+                inner = next;
+            }
+            Ok(GVariantSig::Tuple(elems))
+        }
+        '{' => {
+            let inner = &complete[1..complete.len() - 1];
+            let (key_sig, val_sig) = split_first_complete_type(inner)?;
+            Ok(GVariantSig::DictEntry { key_sig, val_sig })
+        }
+        _ => Err(format!("unsupported GVariant signature '{sig}'")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +559,33 @@ mod tests {
         assert_eq!(kebab_to_camel("state-type"), "stateType");
         assert_eq!(kebab_to_camel("parameter_type"), "parameterType");
         assert_eq!(kebab_to_camel("enabled"), "enabled");
+        assert_eq!(to_kebab_case("myJsProp"), "my-js-prop");
+        assert_eq!(to_kebab_case("state_type"), "state-type");
+    }
+
+    #[test]
+    fn pure_gvariant_signature_parsing() {
+        assert_eq!(parse_gvariant_sig("s").unwrap(), GVariantSig::Basic('s'));
+        assert_eq!(parse_gvariant_sig("v").unwrap(), GVariantSig::Variant);
+        assert_eq!(parse_gvariant_sig("ms").unwrap(), GVariantSig::Maybe("s"));
+        assert_eq!(parse_gvariant_sig("as").unwrap(), GVariantSig::Array("s"));
+        assert_eq!(
+            parse_gvariant_sig("a{sv}").unwrap(),
+            GVariantSig::DictArray {
+                entry_sig: "{sv}",
+                key_sig: "s",
+                val_sig: "v"
+            }
+        );
+        assert_eq!(
+            parse_gvariant_sig("(si)").unwrap(),
+            GVariantSig::Tuple(vec!["s", "i"])
+        );
+        assert_eq!(
+            parse_gvariant_sig("((si)a{sv})").unwrap(),
+            GVariantSig::Tuple(vec!["(si)", "a{sv}"])
+        );
+        assert!(parse_gvariant_sig("si").is_err());
+        assert!(parse_gvariant_sig("(si").is_err());
     }
 }
