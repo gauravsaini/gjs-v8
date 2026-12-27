@@ -1,0 +1,1664 @@
+/*
+ * GJS-V8 C++ Adapter for Google V8 (11.3 via libnode).
+ *
+ * Implements gjs_engine_abi.h with strict symbol isolation (-fvisibility=hidden)
+ * exporting only gjs_engine_adapter_vtable().
+ */
+
+#include "gjs_engine_abi.h"
+
+#include <libplatform/libplatform.h>
+#include <v8.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kV8ContextIdBase = 0x100000u;
+constexpr uintptr_t kNativeBoxMagic = 0x474A5356384E4154ull;
+
+std::once_flag g_v8_init_once;
+std::unique_ptr<v8::Platform> g_v8_platform;
+std::atomic<uint32_t> g_next_ctx_seq{1};
+
+void ensure_v8_initialized() {
+    std::call_once(g_v8_init_once, []() {
+        g_v8_platform = v8::platform::NewDefaultPlatform();
+        v8::V8::InitializePlatform(g_v8_platform.get());
+        v8::V8::Initialize();
+    });
+}
+
+GjsOwnedString make_owned_string(const std::string& s) {
+    char* buf = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!buf) {
+        return GjsOwnedString{nullptr, 0};
+    }
+    if (!s.empty()) {
+        std::memcpy(buf, s.data(), s.size());
+    }
+    buf[s.size()] = '\0';
+    return GjsOwnedString{buf, s.size()};
+}
+
+std::string v8_str_to_utf8(v8::Isolate* isolate, v8::Local<v8::Value> val) {
+    if (val.IsEmpty()) return {};
+    v8::String::Utf8Value utf8(isolate, val);
+    if (!*utf8) return {};
+    return std::string(*utf8, static_cast<size_t>(utf8.length()));
+}
+
+v8::Local<v8::String> utf8_to_v8(v8::Isolate* isolate, const char* s, size_t len) {
+    if (!s) return v8::String::Empty(isolate);
+    return v8::String::NewFromUtf8(isolate, s, v8::NewStringType::kNormal, static_cast<int>(len))
+        .ToLocalChecked();
+}
+
+v8::Local<v8::String> cstr_to_v8(v8::Isolate* isolate, const char* s) {
+    if (!s) return v8::String::Empty(isolate);
+    return v8::String::NewFromUtf8(isolate, s, v8::NewStringType::kNormal)
+        .ToLocalChecked();
+}
+
+struct V8Runtime;
+struct V8Context;
+
+struct HandleEntry {
+    v8::Global<v8::Value> value;
+    uint32_t refcount = 1;
+};
+
+struct NativeBox {
+    V8Context* ctx = nullptr;
+    uint64_t class_tag = 0;
+    void* native_ptr = nullptr;
+    GjsFinalizerCallback finalizer = nullptr;
+    void* userdata = nullptr;
+    v8::Global<v8::Object> weak_ref;
+    bool finalized = false;
+};
+
+struct CallbackBox {
+    V8Context* ctx = nullptr;
+    GjsNativeCallback cb = nullptr;
+    void* userdata = nullptr;
+    GjsFinalizerCallback userdata_finalizer = nullptr;
+};
+
+struct SyntheticModData {
+    std::string canonical;
+    GjsSyntheticEvalCallback eval_cb = nullptr;
+    void* userdata = nullptr;
+};
+
+struct StoredException {
+    bool present = false;
+    std::string message;
+    std::string stack;
+    std::string filename;
+    uint32_t line = 0;
+    uint32_t column = 0;
+};
+
+struct PendingThrow {
+    bool active = false;
+    GjsErrorKind kind = GJS_ERROR_GENERIC;
+    std::string message;
+};
+
+struct V8Runtime {
+    v8::Isolate* isolate = nullptr;
+    v8::ArrayBuffer::Allocator* array_buffer_allocator = nullptr;
+    uint64_t gc_count = 0;
+    bool diagnostics = false;
+    std::unordered_set<V8Context*> contexts;
+};
+
+struct V8Context {
+    V8Runtime* rt = nullptr;
+    uint32_t context_id = 0;
+    v8::Global<v8::Context> context;
+    v8::Global<v8::ObjectTemplate> native_obj_template;
+    v8::Global<v8::Private> native_private_key;
+
+    uint64_t next_handle_id = 1;
+    std::unordered_map<uint64_t, HandleEntry> handles;
+
+    std::unordered_set<NativeBox*> live_natives;
+    std::vector<std::unique_ptr<CallbackBox>> live_callbacks;
+
+    GjsModuleResolveCallback module_resolver = nullptr;
+    void* module_resolver_userdata = nullptr;
+    std::unordered_map<std::string, v8::Global<v8::Module>> modules_by_spec;
+    std::unordered_map<int, std::string> spec_by_mod_hash;
+    std::unordered_map<int, SyntheticModData> synthetic_by_mod_hash;
+
+    GjsUnhandledRejectionCallback rejection_hook = nullptr;
+    void* rejection_hook_userdata = nullptr;
+
+    StoredException last_exception;
+    PendingThrow pending_throw;
+};
+
+struct V8Scope {
+    v8::Locker locker;
+    v8::Isolate::Scope isolate_scope;
+    v8::HandleScope handle_scope;
+    v8::Local<v8::Context> local_ctx;
+    v8::Context::Scope context_scope;
+
+    explicit V8Scope(V8Context* ctx)
+        : locker(ctx->rt->isolate),
+          isolate_scope(ctx->rt->isolate),
+          handle_scope(ctx->rt->isolate),
+          local_ctx(ctx->context.Get(ctx->rt->isolate)),
+          context_scope(local_ctx) {}
+};
+
+V8Context* v8ctx(GjsEngineContext* c) { return reinterpret_cast<V8Context*>(c); }
+V8Runtime* v8rt(GjsEngineRuntime* r) { return reinterpret_cast<V8Runtime*>(r); }
+
+GjsValueHandle alloc_handle(V8Context* ctx, v8::Local<v8::Value> val) {
+    uint64_t local_id = ctx->next_handle_id++;
+    GjsValueHandle h = gjs_handle_make(ctx->context_id, local_id);
+    HandleEntry entry;
+    entry.value.Reset(ctx->rt->isolate, val);
+    entry.refcount = 1;
+    ctx->handles.emplace(h, std::move(entry));
+    return h;
+}
+
+GjsStatus lookup_handle(V8Context* ctx, GjsValueHandle h, v8::Local<v8::Value>* out) {
+    if (h == GJS_VALUE_HANDLE_INVALID) {
+        return GJS_ERR_INVALID_ARG;
+    }
+    if (gjs_handle_context_id(h) != ctx->context_id) {
+        return GJS_ERR_CROSS_ENGINE;
+    }
+    auto it = ctx->handles.find(h);
+    if (it == ctx->handles.end()) {
+        return GJS_ERR_INVALID_ARG;
+    }
+    *out = it->second.value.Get(ctx->rt->isolate);
+    return GJS_OK;
+}
+
+void release_handle_internal(V8Context* ctx, GjsValueHandle h) {
+    if (!ctx || h == GJS_VALUE_HANDLE_INVALID) return;
+    if (gjs_handle_context_id(h) != ctx->context_id) return;
+    auto it = ctx->handles.find(h);
+    if (it == ctx->handles.end()) return;
+    if (it->second.refcount > 1) {
+        it->second.refcount--;
+    } else {
+        it->second.value.Reset();
+        ctx->handles.erase(it);
+    }
+}
+
+void record_exception_from_value(V8Context* ctx, v8::Local<v8::Context> lctx,
+                                 v8::Local<v8::Value> exc, v8::Local<v8::Message> msg) {
+    v8::Isolate* iso = ctx->rt->isolate;
+    ctx->last_exception = StoredException{};
+    ctx->last_exception.present = true;
+
+    if (!msg.IsEmpty()) {
+        ctx->last_exception.message = v8_str_to_utf8(iso, msg->Get());
+        ctx->last_exception.filename = v8_str_to_utf8(iso, msg->GetScriptResourceName());
+        int line = 0;
+        if (msg->GetLineNumber(lctx).To(&line) && line > 0) {
+            ctx->last_exception.line = static_cast<uint32_t>(line);
+        }
+        int col = msg->GetStartColumn(lctx).FromMaybe(0);
+        if (col >= 0) {
+            ctx->last_exception.column = static_cast<uint32_t>(col + 1);
+        }
+    }
+    if (!exc.IsEmpty()) {
+        if (ctx->last_exception.message.empty()) {
+            ctx->last_exception.message = v8_str_to_utf8(iso, exc);
+        }
+        if (exc->IsObject()) {
+            v8::Local<v8::Object> obj = exc.As<v8::Object>();
+            v8::Local<v8::Value> stack_val;
+            if (obj->Get(lctx, cstr_to_v8(iso, "stack")).ToLocal(&stack_val) && stack_val->IsString()) {
+                ctx->last_exception.stack = v8_str_to_utf8(iso, stack_val);
+            }
+            if (ctx->last_exception.message.empty()) {
+                v8::Local<v8::Value> msg_val;
+                if (obj->Get(lctx, cstr_to_v8(iso, "message")).ToLocal(&msg_val) && msg_val->IsString()) {
+                    ctx->last_exception.message = v8_str_to_utf8(iso, msg_val);
+                }
+            }
+        }
+    }
+}
+
+void capture_try_catch(V8Context* ctx, v8::Local<v8::Context> lctx, v8::TryCatch& tc) {
+    v8::Isolate* iso = ctx->rt->isolate;
+    v8::Local<v8::Value> exc = tc.Exception();
+    v8::Local<v8::Message> msg = tc.Message();
+    record_exception_from_value(ctx, lctx, exc, msg);
+    v8::Local<v8::Value> st;
+    if (tc.StackTrace(lctx).ToLocal(&st) && !st.IsEmpty()) {
+        ctx->last_exception.stack = v8_str_to_utf8(iso, st);
+    }
+}
+
+v8::Local<v8::Value> make_v8_error(v8::Isolate* iso, GjsErrorKind kind, const std::string& msg) {
+    v8::Local<v8::String> s = utf8_to_v8(iso, msg.data(), msg.size());
+    switch (kind) {
+        case GJS_ERROR_TYPE: return v8::Exception::TypeError(s);
+        case GJS_ERROR_RANGE: return v8::Exception::RangeError(s);
+        case GJS_ERROR_REFERENCE: return v8::Exception::ReferenceError(s);
+        case GJS_ERROR_SYNTAX: return v8::Exception::SyntaxError(s);
+        case GJS_ERROR_GENERIC:
+        default: return v8::Exception::Error(s);
+    }
+}
+
+void native_weak_callback(const v8::WeakCallbackInfo<NativeBox>& data) {
+    NativeBox* box = data.GetParameter();
+    if (!box) return;
+    box->weak_ref.Reset();
+    if (!box->finalized) {
+        box->finalized = true;
+        if (box->ctx) {
+            box->ctx->live_natives.erase(box);
+        }
+        if (box->finalizer) {
+            box->finalizer(box->native_ptr, box->userdata);
+        }
+    }
+    delete box;
+}
+
+void native_fn_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<CallbackBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->cb) return;
+    V8Context* ctx = box->ctx;
+
+    GjsValueHandle this_h = alloc_handle(ctx, info.This());
+    std::vector<GjsValueHandle> argv_h;
+    argv_h.reserve(static_cast<size_t>(info.Length()));
+    for (int i = 0; i < info.Length(); ++i) {
+        argv_h.push_back(alloc_handle(ctx, info[i]));
+    }
+
+    GjsCallbackArgs cb_args{};
+    cb_args.ctx = reinterpret_cast<GjsEngineContext*>(ctx);
+    cb_args.this_val = this_h;
+    cb_args.argv = argv_h.empty() ? nullptr : argv_h.data();
+    cb_args.argc = argv_h.size();
+    cb_args.is_construct = info.IsConstructCall();
+    cb_args.userdata = box->userdata;
+
+    GjsValueHandle out_h = GJS_VALUE_HANDLE_INVALID;
+    GjsStatus st = box->cb(&cb_args, &out_h);
+
+    for (GjsValueHandle ah : argv_h) {
+        release_handle_internal(ctx, ah);
+    }
+    release_handle_internal(ctx, this_h);
+
+    if (ctx->pending_throw.active) {
+        PendingThrow pt = std::move(ctx->pending_throw);
+        ctx->pending_throw = PendingThrow{};
+        if (out_h != GJS_VALUE_HANDLE_INVALID) {
+            release_handle_internal(ctx, out_h);
+        }
+        iso->ThrowException(make_v8_error(iso, pt.kind, pt.message));
+        return;
+    }
+
+    if (st == GJS_ERR_EXCEPTION) {
+        if (out_h != GJS_VALUE_HANDLE_INVALID) {
+            release_handle_internal(ctx, out_h);
+        }
+        if (ctx->last_exception.present) {
+            std::string m = ctx->last_exception.message;
+            ctx->last_exception = StoredException{};
+            iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC, m));
+        } else {
+            iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC, "Native callback exception"));
+        }
+        return;
+    }
+
+    if (st != GJS_OK) {
+        if (out_h != GJS_VALUE_HANDLE_INVALID) {
+            release_handle_internal(ctx, out_h);
+        }
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC, "Native callback failed"));
+        return;
+    }
+
+    if (out_h != GJS_VALUE_HANDLE_INVALID) {
+        v8::Local<v8::Value> ret_val;
+        if (lookup_handle(ctx, out_h, &ret_val) == GJS_OK) {
+            info.GetReturnValue().Set(ret_val);
+        }
+        release_handle_internal(ctx, out_h);
+    }
+}
+
+/* ---------------- ES Modules ---------------- */
+
+struct SyntheticSetterCtx {
+    V8Context* ctx = nullptr;
+    v8::Isolate* isolate = nullptr;
+    v8::Local<v8::Module> module;
+};
+
+GjsStatus synthetic_export_setter(GjsEngineContext* c, const char* export_name,
+                                  GjsValueHandle value, void* setter_ctx_ptr) {
+    auto* sc = static_cast<SyntheticSetterCtx*>(setter_ctx_ptr);
+    if (!sc || !export_name || v8ctx(c) != sc->ctx) return GJS_ERR_INVALID_ARG;
+    v8::Local<v8::Value> val;
+    GjsStatus st = lookup_handle(sc->ctx, value, &val);
+    if (st != GJS_OK) return st;
+    v8::Maybe<bool> ok = sc->module->SetSyntheticModuleExport(
+        sc->isolate, cstr_to_v8(sc->isolate, export_name), val);
+    if (ok.IsNothing() || !ok.FromJust()) {
+        return GJS_ERR_INTERNAL;
+    }
+    return GJS_OK;
+}
+
+v8::MaybeLocal<v8::Value> v8_synthetic_eval_cb(v8::Local<v8::Context> lctx,
+                                               v8::Local<v8::Module> mod) {
+    v8::Isolate* iso = lctx->GetIsolate();
+    auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
+    if (!ctx) return v8::MaybeLocal<v8::Value>();
+
+    auto it = ctx->synthetic_by_mod_hash.find(mod->GetIdentityHash());
+    if (it == ctx->synthetic_by_mod_hash.end() || !it->second.eval_cb) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC, "Missing synthetic module evaluator"));
+        return v8::MaybeLocal<v8::Value>();
+    }
+
+    SyntheticSetterCtx sc{ctx, iso, mod};
+    GjsStatus st = it->second.eval_cb(
+        reinterpret_cast<GjsEngineContext*>(ctx),
+        it->second.canonical.c_str(),
+        synthetic_export_setter,
+        &sc,
+        it->second.userdata);
+
+    if (ctx->pending_throw.active) {
+        PendingThrow pt = std::move(ctx->pending_throw);
+        ctx->pending_throw = PendingThrow{};
+        iso->ThrowException(make_v8_error(iso, pt.kind, pt.message));
+        return v8::MaybeLocal<v8::Value>();
+    }
+    if (st != GJS_OK) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC, "Synthetic module evaluation failed"));
+        return v8::MaybeLocal<v8::Value>();
+    }
+
+    /* V8 11.3 requires SyntheticModuleEvaluationSteps to return a resolved Promise! */
+    v8::Local<v8::Promise::Resolver> resolver;
+    if (!v8::Promise::Resolver::New(lctx).ToLocal(&resolver)) {
+        return v8::MaybeLocal<v8::Value>();
+    }
+    if (resolver->Resolve(lctx, v8::Undefined(iso)).IsNothing()) {
+        return v8::MaybeLocal<v8::Value>();
+    }
+    return resolver->GetPromise();
+}
+
+v8::MaybeLocal<v8::Module> load_or_compile_module(V8Context* ctx, v8::Local<v8::Context> lctx,
+                                                  const std::string& referrer,
+                                                  const std::string& specifier) {
+    v8::Isolate* iso = ctx->rt->isolate;
+    if (!ctx->module_resolver) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC,
+                                          "No module resolver registered for specifier: " + specifier));
+        return v8::MaybeLocal<v8::Module>();
+    }
+
+    GjsResolvedModule resolved{};
+    GjsStatus st = ctx->module_resolver(
+        reinterpret_cast<GjsEngineContext*>(ctx),
+        referrer.empty() ? nullptr : referrer.c_str(),
+        specifier.c_str(),
+        &resolved,
+        ctx->module_resolver_userdata);
+
+    auto cleanup_resolved = [&]() {
+        if (resolved.release_fn) {
+            resolved.release_fn(&resolved);
+            resolved.release_fn = nullptr;
+        }
+    };
+
+    if (st != GJS_OK || resolved.kind == GJS_MOD_NOT_FOUND) {
+        cleanup_resolved();
+        if (ctx->pending_throw.active) {
+            PendingThrow pt = std::move(ctx->pending_throw);
+            ctx->pending_throw = PendingThrow{};
+            iso->ThrowException(make_v8_error(iso, pt.kind, pt.message));
+        } else {
+            iso->ThrowException(make_v8_error(iso, GJS_ERROR_GENERIC,
+                                              "Module not found: " + specifier));
+        }
+        return v8::MaybeLocal<v8::Module>();
+    }
+
+    std::string canonical = resolved.canonical_specifier ? resolved.canonical_specifier : specifier;
+    auto cached = ctx->modules_by_spec.find(canonical);
+    if (cached != ctx->modules_by_spec.end()) {
+        cleanup_resolved();
+        return cached->second.Get(iso);
+    }
+
+    if (resolved.kind == GJS_MOD_SOURCE) {
+        v8::Local<v8::String> src_str = utf8_to_v8(iso, resolved.source_utf8, resolved.source_len);
+        v8::Local<v8::String> name_str = utf8_to_v8(iso, canonical.data(), canonical.size());
+        cleanup_resolved();
+
+        v8::ScriptOrigin origin(iso, name_str, 0, 0, false, -1,
+                                v8::Local<v8::Value>(), false, false, /*is_module=*/true);
+        v8::ScriptCompiler::Source source(src_str, origin);
+        v8::Local<v8::Module> mod;
+        if (!v8::ScriptCompiler::CompileModule(iso, &source).ToLocal(&mod)) {
+            return v8::MaybeLocal<v8::Module>();
+        }
+        ctx->modules_by_spec[canonical].Reset(iso, mod);
+        ctx->spec_by_mod_hash[mod->GetIdentityHash()] = canonical;
+        return mod;
+    }
+
+    if (resolved.kind == GJS_MOD_SYNTHETIC) {
+        std::vector<v8::Local<v8::String>> exports;
+        exports.reserve(resolved.export_count);
+        for (size_t i = 0; i < resolved.export_count; ++i) {
+            if (resolved.export_names && resolved.export_names[i]) {
+                exports.push_back(cstr_to_v8(iso, resolved.export_names[i]));
+            }
+        }
+        SyntheticModData sdata{canonical, resolved.synthetic_eval, resolved.synthetic_userdata};
+        cleanup_resolved();
+
+        v8::Local<v8::String> name_str = utf8_to_v8(iso, canonical.data(), canonical.size());
+        v8::Local<v8::Module> mod = v8::Module::CreateSyntheticModule(
+            iso, name_str, exports, v8_synthetic_eval_cb);
+        ctx->modules_by_spec[canonical].Reset(iso, mod);
+        ctx->spec_by_mod_hash[mod->GetIdentityHash()] = canonical;
+        ctx->synthetic_by_mod_hash[mod->GetIdentityHash()] = std::move(sdata);
+        return mod;
+    }
+
+    cleanup_resolved();
+    return v8::MaybeLocal<v8::Module>();
+}
+
+v8::MaybeLocal<v8::Module> v8_resolve_module_cb(v8::Local<v8::Context> lctx,
+                                                v8::Local<v8::String> specifier,
+                                                v8::Local<v8::FixedArray> /*import_assertions*/,
+                                                v8::Local<v8::Module> referrer) {
+    v8::Isolate* iso = lctx->GetIsolate();
+    auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
+    if (!ctx) return v8::MaybeLocal<v8::Module>();
+
+    std::string spec = v8_str_to_utf8(iso, specifier);
+    std::string ref;
+    auto it = ctx->spec_by_mod_hash.find(referrer->GetIdentityHash());
+    if (it != ctx->spec_by_mod_hash.end()) {
+        ref = it->second;
+    }
+    return load_or_compile_module(ctx, lctx, ref, spec);
+}
+
+v8::MaybeLocal<v8::Promise> v8_dynamic_import_cb(
+    v8::Local<v8::Context> lctx,
+    v8::Local<v8::Data> /*host_defined_options*/,
+    v8::Local<v8::Value> resource_name,
+    v8::Local<v8::String> specifier,
+    v8::Local<v8::FixedArray> /*import_assertions*/) {
+    v8::Isolate* iso = lctx->GetIsolate();
+    auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
+    v8::Local<v8::Promise::Resolver> resolver;
+    if (!v8::Promise::Resolver::New(lctx).ToLocal(&resolver)) {
+        return v8::MaybeLocal<v8::Promise>();
+    }
+    if (!ctx) {
+        (void)resolver->Reject(lctx, make_v8_error(iso, GJS_ERROR_GENERIC, "Invalid context"));
+        return resolver->GetPromise();
+    }
+
+    v8::TryCatch tc(iso);
+    std::string ref = v8_str_to_utf8(iso, resource_name);
+    std::string spec = v8_str_to_utf8(iso, specifier);
+    v8::Local<v8::Module> mod;
+    if (!load_or_compile_module(ctx, lctx, ref, spec).ToLocal(&mod)) {
+        v8::Local<v8::Value> err = tc.HasCaught()
+            ? tc.Exception()
+            : make_v8_error(iso, GJS_ERROR_GENERIC, "Failed to load module: " + spec);
+        (void)resolver->Reject(lctx, err);
+        return resolver->GetPromise();
+    }
+    if (mod->GetStatus() == v8::Module::kUninstantiated) {
+        if (mod->InstantiateModule(lctx, v8_resolve_module_cb).IsNothing()) {
+            v8::Local<v8::Value> err = tc.HasCaught()
+                ? tc.Exception()
+                : make_v8_error(iso, GJS_ERROR_GENERIC, "Failed to instantiate module: " + spec);
+            (void)resolver->Reject(lctx, err);
+            return resolver->GetPromise();
+        }
+    }
+    if (mod->GetStatus() == v8::Module::kInstantiated) {
+        v8::Local<v8::Value> eval_res;
+        if (!mod->Evaluate(lctx).ToLocal(&eval_res)) {
+            v8::Local<v8::Value> err = tc.HasCaught()
+                ? tc.Exception()
+                : make_v8_error(iso, GJS_ERROR_GENERIC, "Failed to evaluate module: " + spec);
+            (void)resolver->Reject(lctx, err);
+            return resolver->GetPromise();
+        }
+        if (eval_res->IsPromise()) {
+            iso->PerformMicrotaskCheckpoint();
+            v8::Local<v8::Promise> p = eval_res.As<v8::Promise>();
+            if (p->State() == v8::Promise::kRejected) {
+                (void)resolver->Reject(lctx, p->Result());
+                return resolver->GetPromise();
+            }
+        }
+    }
+    (void)resolver->Resolve(lctx, mod->GetModuleNamespace());
+    return resolver->GetPromise();
+}
+
+void v8_init_import_meta_cb(v8::Local<v8::Context> lctx,
+                            v8::Local<v8::Module> mod,
+                            v8::Local<v8::Object> meta) {
+    v8::Isolate* iso = lctx->GetIsolate();
+    auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
+    if (!ctx) return;
+    auto it = ctx->spec_by_mod_hash.find(mod->GetIdentityHash());
+    if (it != ctx->spec_by_mod_hash.end()) {
+        (void)meta->CreateDataProperty(
+            lctx, cstr_to_v8(iso, "url"),
+            utf8_to_v8(iso, it->second.data(), it->second.size()));
+    }
+}
+
+void v8_promise_reject_cb(v8::PromiseRejectMessage msg) {
+    v8::Local<v8::Promise> promise = msg.GetPromise();
+    v8::Isolate* iso = promise->GetIsolate();
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    if (lctx.IsEmpty()) return;
+    auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
+    if (!ctx || !ctx->rejection_hook) return;
+
+    v8::PromiseRejectEvent ev = msg.GetEvent();
+    if (ev != v8::kPromiseRejectWithNoHandler && ev != v8::kPromiseHandlerAddedAfterReject) {
+        return;
+    }
+    GjsValueHandle ph = alloc_handle(ctx, promise);
+    GjsValueHandle rh = alloc_handle(ctx, msg.GetValue().IsEmpty() ? v8::Undefined(iso).As<v8::Value>() : msg.GetValue());
+    ctx->rejection_hook(
+        reinterpret_cast<GjsEngineContext*>(ctx),
+        ph, rh,
+        ev == v8::kPromiseHandlerAddedAfterReject,
+        ctx->rejection_hook_userdata);
+    release_handle_internal(ctx, rh);
+    release_handle_internal(ctx, ph);
+}
+
+/* ---------------- VTable Implementations ---------------- */
+
+void v8_get_engine_info(GjsEngineInfo* out_info) {
+    if (!out_info) return;
+    out_info->abi_version = GJS_ENGINE_ABI_VERSION;
+    out_info->kind = GJS_ENGINE_V8;
+    out_info->caps = GJS_CAP_VALUE_API | GJS_CAP_ESM | GJS_CAP_SYNTHETIC_MODULES |
+                     GJS_CAP_PROMISES | GJS_CAP_WEAK_FINALIZERS;
+    out_info->engine_name = "Google V8";
+    out_info->engine_version = v8::V8::GetVersion();
+}
+
+void v8_free_string(GjsOwnedString str) {
+    if (str.data) {
+        std::free(str.data);
+    }
+}
+
+GjsStatus v8_runtime_create(const GjsRuntimeConfig* config, GjsEngineRuntime** out_rt) {
+    if (!out_rt) return GJS_ERR_INVALID_ARG;
+    ensure_v8_initialized();
+
+    auto* rt = new V8Runtime();
+    rt->array_buffer_allocator = v8::ArrayBuffer::Allocator::NewDefaultAllocator();
+    rt->diagnostics = config ? config->enable_diagnostics : false;
+
+    v8::Isolate::CreateParams params;
+    params.array_buffer_allocator = rt->array_buffer_allocator;
+    if (config && config->max_heap_bytes > 0) {
+        params.constraints.set_max_old_generation_size_in_bytes(config->max_heap_bytes);
+    }
+
+    rt->isolate = v8::Isolate::New(params);
+    if (!rt->isolate) {
+        delete rt->array_buffer_allocator;
+        delete rt;
+        return GJS_ERR_INTERNAL;
+    }
+
+    {
+        v8::Locker locker(rt->isolate);
+        v8::Isolate::Scope iso_scope(rt->isolate);
+        rt->isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+        rt->isolate->SetHostImportModuleDynamicallyCallback(v8_dynamic_import_cb);
+        rt->isolate->SetHostInitializeImportMetaObjectCallback(v8_init_import_meta_cb);
+        rt->isolate->SetPromiseRejectCallback(v8_promise_reject_cb);
+    }
+
+    *out_rt = reinterpret_cast<GjsEngineRuntime*>(rt);
+    return GJS_OK;
+}
+
+void v8_context_destroy(GjsEngineContext* c);
+
+void v8_runtime_destroy(GjsEngineRuntime* r) {
+    auto* rt = v8rt(r);
+    if (!rt) return;
+
+    std::vector<V8Context*> remaining(rt->contexts.begin(), rt->contexts.end());
+    for (V8Context* ctx : remaining) {
+        v8_context_destroy(reinterpret_cast<GjsEngineContext*>(ctx));
+    }
+
+    if (rt->isolate) {
+        rt->isolate->Dispose();
+        rt->isolate = nullptr;
+    }
+    delete rt->array_buffer_allocator;
+    rt->array_buffer_allocator = nullptr;
+    delete rt;
+}
+
+GjsStatus v8_runtime_gc(GjsEngineRuntime* r, bool full) {
+    auto* rt = v8rt(r);
+    if (!rt || !rt->isolate) return GJS_ERR_INVALID_ARG;
+    v8::Locker locker(rt->isolate);
+    v8::Isolate::Scope iso_scope(rt->isolate);
+    rt->isolate->LowMemoryNotification();
+    if (full) {
+        rt->isolate->LowMemoryNotification();
+    }
+    rt->gc_count++;
+    return GJS_OK;
+}
+
+GjsStatus v8_runtime_memory_stats(GjsEngineRuntime* r, GjsMemoryStats* out_stats) {
+    auto* rt = v8rt(r);
+    if (!rt || !rt->isolate || !out_stats) return GJS_ERR_INVALID_ARG;
+    v8::Locker locker(rt->isolate);
+    v8::Isolate::Scope iso_scope(rt->isolate);
+    v8::HeapStatistics hs;
+    rt->isolate->GetHeapStatistics(&hs);
+
+    uint64_t handles = 0;
+    uint64_t natives = 0;
+    for (V8Context* ctx : rt->contexts) {
+        handles += ctx->handles.size();
+        natives += ctx->live_natives.size();
+    }
+
+    out_stats->used_heap_bytes = hs.used_heap_size();
+    out_stats->total_heap_bytes = hs.total_heap_size();
+    out_stats->external_bytes = hs.external_memory();
+    out_stats->gc_count = rt->gc_count;
+    out_stats->live_handles = handles;
+    out_stats->live_native_objects = natives;
+    return GJS_OK;
+}
+
+GjsStatus v8_context_create(GjsEngineRuntime* r, GjsEngineContext** out_ctx) {
+    auto* rt = v8rt(r);
+    if (!rt || !rt->isolate || !out_ctx) return GJS_ERR_INVALID_ARG;
+
+    auto* ctx = new V8Context();
+    ctx->rt = rt;
+    ctx->context_id = kV8ContextIdBase + (g_next_ctx_seq.fetch_add(1) & 0xFFFFFu);
+
+    {
+        v8::Locker locker(rt->isolate);
+        v8::Isolate::Scope iso_scope(rt->isolate);
+        v8::HandleScope hs(rt->isolate);
+
+        v8::Local<v8::Context> lctx = v8::Context::New(rt->isolate);
+        lctx->SetAlignedPointerInEmbedderData(1, ctx);
+        ctx->context.Reset(rt->isolate, lctx);
+
+        v8::Local<v8::ObjectTemplate> tmpl = v8::ObjectTemplate::New(rt->isolate);
+        tmpl->SetInternalFieldCount(2);
+        ctx->native_obj_template.Reset(rt->isolate, tmpl);
+
+        v8::Local<v8::Private> priv = v8::Private::New(rt->isolate, cstr_to_v8(rt->isolate, "__gjs_native_box__"));
+        ctx->native_private_key.Reset(rt->isolate, priv);
+    }
+
+    rt->contexts.insert(ctx);
+    *out_ctx = reinterpret_cast<GjsEngineContext*>(ctx);
+    return GJS_OK;
+}
+
+void v8_context_destroy(GjsEngineContext* c) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return;
+
+    if (ctx->rt && ctx->rt->isolate) {
+        v8::Locker locker(ctx->rt->isolate);
+        v8::Isolate::Scope iso_scope(ctx->rt->isolate);
+
+        /* Finalize any remaining live native attachments deterministically. */
+        std::vector<NativeBox*> natives(ctx->live_natives.begin(), ctx->live_natives.end());
+        ctx->live_natives.clear();
+        for (NativeBox* box : natives) {
+            box->weak_ref.Reset();
+            if (!box->finalized) {
+                box->finalized = true;
+                if (box->finalizer) {
+                    box->finalizer(box->native_ptr, box->userdata);
+                }
+            }
+            delete box;
+        }
+
+        for (auto& kv : ctx->handles) {
+            kv.second.value.Reset();
+        }
+        ctx->handles.clear();
+
+        for (auto& kv : ctx->modules_by_spec) {
+            kv.second.Reset();
+        }
+        ctx->modules_by_spec.clear();
+        ctx->spec_by_mod_hash.clear();
+        ctx->synthetic_by_mod_hash.clear();
+
+        for (auto& cb_box : ctx->live_callbacks) {
+            if (cb_box && cb_box->userdata_finalizer && cb_box->userdata) {
+                cb_box->userdata_finalizer(cb_box->userdata, nullptr);
+            }
+        }
+        ctx->live_callbacks.clear();
+
+        ctx->native_private_key.Reset();
+        ctx->native_obj_template.Reset();
+        ctx->context.Reset();
+    }
+
+    if (ctx->rt) {
+        ctx->rt->contexts.erase(ctx);
+    }
+    delete ctx;
+}
+
+GjsStatus v8_context_global(GjsEngineContext* c, GjsValueHandle* out_global) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_global) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out_global = alloc_handle(ctx, scope.local_ctx->Global());
+    return GJS_OK;
+}
+
+GjsStatus v8_value_retain(GjsEngineContext* c, GjsValueHandle h) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || h == GJS_VALUE_HANDLE_INVALID) return GJS_ERR_INVALID_ARG;
+    if (gjs_handle_context_id(h) != ctx->context_id) return GJS_ERR_CROSS_ENGINE;
+    auto it = ctx->handles.find(h);
+    if (it == ctx->handles.end()) return GJS_ERR_INVALID_ARG;
+    it->second.refcount++;
+    return GJS_OK;
+}
+
+void v8_value_release(GjsEngineContext* c, GjsValueHandle h) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || h == GJS_VALUE_HANDLE_INVALID) return;
+    V8Scope scope(ctx);
+    release_handle_internal(ctx, h);
+}
+
+GjsValueKind v8_value_typeof(GjsEngineContext* c, GjsValueHandle h) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || h == GJS_VALUE_HANDLE_INVALID) return GJS_VAL_INVALID;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    if (lookup_handle(ctx, h, &v) != GJS_OK) return GJS_VAL_INVALID;
+    if (v->IsUndefined()) return GJS_VAL_UNDEFINED;
+    if (v->IsNull()) return GJS_VAL_NULL;
+    if (v->IsBoolean()) return GJS_VAL_BOOL;
+    if (v->IsInt32()) return GJS_VAL_INT32;
+    if (v->IsNumber()) return GJS_VAL_DOUBLE;
+    if (v->IsString()) return GJS_VAL_STRING;
+    if (v->IsPromise()) return GJS_VAL_PROMISE;
+    if (v->IsNativeError()) return GJS_VAL_ERROR;
+    if (v->IsFunction()) return GJS_VAL_FUNCTION;
+    if (v->IsArray()) return GJS_VAL_ARRAY;
+    if (v->IsObject()) return GJS_VAL_OBJECT;
+    return GJS_VAL_INVALID;
+}
+
+GjsStatus v8_value_make_undefined(GjsEngineContext* c, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Undefined(ctx->rt->isolate));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_null(GjsEngineContext* c, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Null(ctx->rt->isolate));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_bool(GjsEngineContext* c, bool v, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Boolean::New(ctx->rt->isolate, v));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_i32(GjsEngineContext* c, int32_t v, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Integer::New(ctx->rt->isolate, v));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_f64(GjsEngineContext* c, double v, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Number::New(ctx->rt->isolate, v));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_string(GjsEngineContext* c, const char* utf8, size_t len, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, utf8_to_v8(ctx->rt->isolate, utf8, len));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_get_bool(GjsEngineContext* c, GjsValueHandle h, bool* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    *out = v->BooleanValue(ctx->rt->isolate);
+    return GJS_OK;
+}
+
+GjsStatus v8_value_get_i32(GjsEngineContext* c, GjsValueHandle h, int32_t* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsNumber()) return GJS_ERR_TYPE;
+    int32_t res = 0;
+    if (!v->Int32Value(scope.local_ctx).To(&res)) return GJS_ERR_TYPE;
+    *out = res;
+    return GJS_OK;
+}
+
+GjsStatus v8_value_get_f64(GjsEngineContext* c, GjsValueHandle h, double* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsNumber()) return GJS_ERR_TYPE;
+    double res = 0.0;
+    if (!v->NumberValue(scope.local_ctx).To(&res)) return GJS_ERR_TYPE;
+    *out = res;
+    return GJS_OK;
+}
+
+GjsStatus v8_value_get_string(GjsEngineContext* c, GjsValueHandle h, GjsOwnedString* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsString()) return GJS_ERR_TYPE;
+    *out = make_owned_string(v8_str_to_utf8(ctx->rt->isolate, v));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_to_string(GjsEngineContext* c, GjsValueHandle h, GjsOwnedString* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    v8::TryCatch tc(ctx->rt->isolate);
+    v8::Local<v8::String> s;
+    if (!v->ToString(scope.local_ctx).ToLocal(&s)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out = make_owned_string(v8_str_to_utf8(ctx->rt->isolate, s));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_object(GjsEngineContext* c, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Object::New(ctx->rt->isolate));
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_native_object(GjsEngineContext* c, uint64_t class_tag,
+                                      void* native_ptr, GjsFinalizerCallback finalizer,
+                                      void* finalizer_userdata, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    v8::Local<v8::ObjectTemplate> tmpl = ctx->native_obj_template.Get(iso);
+    v8::Local<v8::Object> obj;
+    if (!tmpl->NewInstance(scope.local_ctx).ToLocal(&obj)) {
+        return GJS_ERR_INTERNAL;
+    }
+
+    auto* box = new NativeBox();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->native_ptr = native_ptr;
+    box->finalizer = finalizer;
+    box->userdata = finalizer_userdata;
+
+    obj->SetAlignedPointerInInternalField(0, box);
+    obj->SetAlignedPointerInInternalField(1, reinterpret_cast<void*>(kNativeBoxMagic));
+
+    box->weak_ref.Reset(iso, obj);
+    box->weak_ref.SetWeak(box, native_weak_callback, v8::WeakCallbackType::kParameter);
+    ctx->live_natives.insert(box);
+
+    *out = alloc_handle(ctx, obj);
+    return GJS_OK;
+}
+
+GjsStatus v8_value_set_native_ptr(GjsEngineContext* c, GjsValueHandle h,
+                                  uint64_t class_tag, void* native_ptr,
+                                  GjsFinalizerCallback finalizer,
+                                  void* finalizer_userdata) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsObject()) return GJS_ERR_TYPE;
+
+    v8::Local<v8::Object> obj = v.As<v8::Object>();
+    auto* box = new NativeBox();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->native_ptr = native_ptr;
+    box->finalizer = finalizer;
+    box->userdata = finalizer_userdata;
+
+    if (obj->InternalFieldCount() >= 2 &&
+        obj->GetAlignedPointerFromInternalField(1) == reinterpret_cast<void*>(kNativeBoxMagic)) {
+        auto* old_box = static_cast<NativeBox*>(obj->GetAlignedPointerFromInternalField(0));
+        if (old_box && !old_box->finalized) {
+            old_box->finalized = true;
+            old_box->weak_ref.Reset();
+            ctx->live_natives.erase(old_box);
+            if (old_box->finalizer) old_box->finalizer(old_box->native_ptr, old_box->userdata);
+            delete old_box;
+        }
+        obj->SetAlignedPointerInInternalField(0, box);
+    } else {
+        v8::Local<v8::Private> key = ctx->native_private_key.Get(iso);
+        v8::Local<v8::Value> existing;
+        if (obj->GetPrivate(scope.local_ctx, key).ToLocal(&existing) && existing->IsExternal()) {
+            auto* old_box = static_cast<NativeBox*>(existing.As<v8::External>()->Value());
+            if (old_box && !old_box->finalized) {
+                old_box->finalized = true;
+                old_box->weak_ref.Reset();
+                ctx->live_natives.erase(old_box);
+                if (old_box->finalizer) old_box->finalizer(old_box->native_ptr, old_box->userdata);
+                delete old_box;
+            }
+        }
+        (void)obj->SetPrivate(scope.local_ctx, key, v8::External::New(iso, box));
+    }
+
+    box->weak_ref.Reset(iso, obj);
+    box->weak_ref.SetWeak(box, native_weak_callback, v8::WeakCallbackType::kParameter);
+    ctx->live_natives.insert(box);
+    return GJS_OK;
+}
+
+GjsStatus v8_value_get_native_ptr(GjsEngineContext* c, GjsValueHandle h,
+                                  uint64_t expected_class_tag, void** out_ptr) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_ptr) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, h, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsObject()) return GJS_ERR_TYPE;
+
+    v8::Local<v8::Object> obj = v.As<v8::Object>();
+    NativeBox* box = nullptr;
+    if (obj->InternalFieldCount() >= 2 &&
+        obj->GetAlignedPointerFromInternalField(1) == reinterpret_cast<void*>(kNativeBoxMagic)) {
+        box = static_cast<NativeBox*>(obj->GetAlignedPointerFromInternalField(0));
+    } else {
+        v8::Local<v8::Private> key = ctx->native_private_key.Get(iso);
+        v8::Local<v8::Value> existing;
+        if (obj->GetPrivate(scope.local_ctx, key).ToLocal(&existing) && existing->IsExternal()) {
+            box = static_cast<NativeBox*>(existing.As<v8::External>()->Value());
+        }
+    }
+    if (!box || box->finalized || box->class_tag != expected_class_tag) {
+        return GJS_ERR_TYPE;
+    }
+    *out_ptr = box->native_ptr;
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_array(GjsEngineContext* c, size_t len, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    *out = alloc_handle(ctx, v8::Array::New(ctx->rt->isolate, static_cast<int>(len)));
+    return GJS_OK;
+}
+
+GjsStatus v8_array_length(GjsEngineContext* c, GjsValueHandle arr, size_t* out_len) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_len) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, arr, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsArray()) return GJS_ERR_TYPE;
+    *out_len = v.As<v8::Array>()->Length();
+    return GJS_OK;
+}
+
+GjsStatus v8_array_get(GjsEngineContext* c, GjsValueHandle arr, size_t index, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> v;
+    GjsStatus st = lookup_handle(ctx, arr, &v);
+    if (st != GJS_OK) return st;
+    if (!v->IsObject()) return GJS_ERR_TYPE;
+    v8::TryCatch tc(ctx->rt->isolate);
+    v8::Local<v8::Value> elem;
+    if (!v.As<v8::Object>()->Get(scope.local_ctx, static_cast<uint32_t>(index)).ToLocal(&elem)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out = alloc_handle(ctx, elem);
+    return GJS_OK;
+}
+
+GjsStatus v8_array_set(GjsEngineContext* c, GjsValueHandle arr, size_t index, GjsValueHandle val) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> av, vv;
+    GjsStatus st = lookup_handle(ctx, arr, &av);
+    if (st != GJS_OK) return st;
+    st = lookup_handle(ctx, val, &vv);
+    if (st != GJS_OK) return st;
+    if (!av->IsObject()) return GJS_ERR_TYPE;
+    v8::TryCatch tc(ctx->rt->isolate);
+    if (av.As<v8::Object>()->Set(scope.local_ctx, static_cast<uint32_t>(index), vv).IsNothing()) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    return GJS_OK;
+}
+
+GjsStatus v8_object_get_property(GjsEngineContext* c, GjsValueHandle obj_h, const char* key, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> ov;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+    v8::TryCatch tc(ctx->rt->isolate);
+    v8::Local<v8::Value> res;
+    if (!ov.As<v8::Object>()->Get(scope.local_ctx, cstr_to_v8(ctx->rt->isolate, key)).ToLocal(&res)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out = alloc_handle(ctx, res);
+    return GJS_OK;
+}
+
+GjsStatus v8_object_set_property(GjsEngineContext* c, GjsValueHandle obj_h, const char* key, GjsValueHandle val_h) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> ov, vv;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    st = lookup_handle(ctx, val_h, &vv);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+    v8::TryCatch tc(ctx->rt->isolate);
+    if (ov.As<v8::Object>()->Set(scope.local_ctx, cstr_to_v8(ctx->rt->isolate, key), vv).IsNothing()) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    return GJS_OK;
+}
+
+GjsStatus v8_object_has_property(GjsEngineContext* c, GjsValueHandle obj_h, const char* key, bool* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> ov;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+    v8::TryCatch tc(ctx->rt->isolate);
+    v8::Maybe<bool> has = ov.As<v8::Object>()->Has(scope.local_ctx, cstr_to_v8(ctx->rt->isolate, key));
+    if (has.IsNothing()) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out = has.FromJust();
+    return GJS_OK;
+}
+
+GjsStatus v8_object_define_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                    const char* key, GjsNativeCallback getter,
+                                    GjsNativeCallback setter, void* userdata,
+                                    GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+    v8::Local<v8::Value> ov;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+
+    v8::Local<v8::Function> getter_fn;
+    v8::Local<v8::Function> setter_fn;
+    bool finalizer_assigned = false;
+
+    if (getter) {
+        auto gbox = std::make_unique<CallbackBox>();
+        gbox->ctx = ctx;
+        gbox->cb = getter;
+        gbox->userdata = userdata;
+        gbox->userdata_finalizer = userdata_finalizer;
+        finalizer_assigned = true;
+        CallbackBox* raw = gbox.get();
+        ctx->live_callbacks.push_back(std::move(gbox));
+        v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+            iso, native_fn_trampoline, v8::External::New(iso, raw));
+        if (!ft->GetFunction(scope.local_ctx).ToLocal(&getter_fn)) return GJS_ERR_INTERNAL;
+    }
+    if (setter) {
+        auto sbox = std::make_unique<CallbackBox>();
+        sbox->ctx = ctx;
+        sbox->cb = setter;
+        sbox->userdata = userdata;
+        sbox->userdata_finalizer = finalizer_assigned ? nullptr : userdata_finalizer;
+        CallbackBox* raw = sbox.get();
+        ctx->live_callbacks.push_back(std::move(sbox));
+        v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+            iso, native_fn_trampoline, v8::External::New(iso, raw));
+        if (!ft->GetFunction(scope.local_ctx).ToLocal(&setter_fn)) return GJS_ERR_INTERNAL;
+    }
+
+    ov.As<v8::Object>()->SetAccessorProperty(cstr_to_v8(iso, key), getter_fn, setter_fn, v8::None);
+    return GJS_OK;
+}
+
+GjsStatus v8_object_get_own_keys(GjsEngineContext* c, GjsValueHandle obj_h, GjsValueHandle* out_array) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_array) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> ov;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+    v8::TryCatch tc(ctx->rt->isolate);
+    v8::Local<v8::Array> keys;
+    if (!ov.As<v8::Object>()->GetOwnPropertyNames(scope.local_ctx).ToLocal(&keys)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out_array = alloc_handle(ctx, keys);
+    return GJS_OK;
+}
+
+GjsStatus v8_object_set_prototype(GjsEngineContext* c, GjsValueHandle obj_h, GjsValueHandle proto_h) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> ov, pv;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    st = lookup_handle(ctx, proto_h, &pv);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+    v8::Maybe<bool> ok = ov.As<v8::Object>()->SetPrototype(scope.local_ctx, pv);
+    if (ok.IsNothing() || !ok.FromJust()) return GJS_ERR_INTERNAL;
+    return GJS_OK;
+}
+
+GjsStatus v8_object_get_prototype(GjsEngineContext* c, GjsValueHandle obj_h, GjsValueHandle* out_proto) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_proto) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Local<v8::Value> ov;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+    *out_proto = alloc_handle(ctx, ov.As<v8::Object>()->GetPrototype());
+    return GJS_OK;
+}
+
+GjsStatus v8_value_make_function(GjsEngineContext* c, const char* name,
+                                 GjsNativeCallback cb, void* userdata,
+                                 GjsFinalizerCallback userdata_finalizer,
+                                 GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !cb || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    auto box = std::make_unique<CallbackBox>();
+    box->ctx = ctx;
+    box->cb = cb;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    CallbackBox* raw = box.get();
+    ctx->live_callbacks.push_back(std::move(box));
+
+    v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+        iso, native_fn_trampoline, v8::External::New(iso, raw));
+    if (name && name[0] != '\0') {
+        ft->SetClassName(cstr_to_v8(iso, name));
+    }
+    v8::Local<v8::Function> fn;
+    if (!ft->GetFunction(scope.local_ctx).ToLocal(&fn)) {
+        return GJS_ERR_INTERNAL;
+    }
+    if (name && name[0] != '\0') {
+        fn->SetName(cstr_to_v8(iso, name));
+    }
+    *out = alloc_handle(ctx, fn);
+    return GJS_OK;
+}
+
+GjsStatus v8_value_call(GjsEngineContext* c, GjsValueHandle func_h, GjsValueHandle recv_h,
+                        size_t argc, const GjsValueHandle* argv, GjsValueHandle* out_result) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    v8::Local<v8::Value> fv;
+    GjsStatus st = lookup_handle(ctx, func_h, &fv);
+    if (st != GJS_OK) return st;
+    if (!fv->IsFunction()) return GJS_ERR_TYPE;
+
+    v8::Local<v8::Value> rv = v8::Undefined(iso);
+    if (recv_h != GJS_VALUE_HANDLE_INVALID) {
+        st = lookup_handle(ctx, recv_h, &rv);
+        if (st != GJS_OK) return st;
+    }
+
+    std::vector<v8::Local<v8::Value>> args;
+    args.reserve(argc);
+    for (size_t i = 0; i < argc; ++i) {
+        v8::Local<v8::Value> av;
+        st = lookup_handle(ctx, argv[i], &av);
+        if (st != GJS_OK) return st;
+        args.push_back(av);
+    }
+
+    v8::TryCatch tc(iso);
+    v8::Local<v8::Value> res;
+    if (!fv.As<v8::Function>()->Call(scope.local_ctx, rv, static_cast<int>(args.size()), args.data()).ToLocal(&res)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    if (out_result) {
+        *out_result = alloc_handle(ctx, res);
+    }
+    return GJS_OK;
+}
+
+GjsStatus v8_value_construct(GjsEngineContext* c, GjsValueHandle ctor_h,
+                             size_t argc, const GjsValueHandle* argv,
+                             GjsValueHandle* out_result) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_result) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    v8::Local<v8::Value> fv;
+    GjsStatus st = lookup_handle(ctx, ctor_h, &fv);
+    if (st != GJS_OK) return st;
+    if (!fv->IsFunction()) return GJS_ERR_TYPE;
+
+    std::vector<v8::Local<v8::Value>> args;
+    args.reserve(argc);
+    for (size_t i = 0; i < argc; ++i) {
+        v8::Local<v8::Value> av;
+        st = lookup_handle(ctx, argv[i], &av);
+        if (st != GJS_OK) return st;
+        args.push_back(av);
+    }
+
+    v8::TryCatch tc(iso);
+    v8::Local<v8::Object> res;
+    if (!fv.As<v8::Function>()->NewInstance(scope.local_ctx, static_cast<int>(args.size()), args.data()).ToLocal(&res)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    *out_result = alloc_handle(ctx, res);
+    return GJS_OK;
+}
+
+GjsStatus v8_eval_script(GjsEngineContext* c, const char* source, size_t len,
+                         const char* filename, GjsValueHandle* out_result) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !source) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    v8::TryCatch tc(iso);
+    v8::Local<v8::String> src = utf8_to_v8(iso, source, len);
+    v8::Local<v8::String> fname = cstr_to_v8(iso, filename ? filename : "<eval>");
+    v8::ScriptOrigin origin(iso, fname);
+
+    v8::Local<v8::Script> script;
+    if (!v8::Script::Compile(scope.local_ctx, src, &origin).ToLocal(&script)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    v8::Local<v8::Value> res;
+    if (!script->Run(scope.local_ctx).ToLocal(&res)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    iso->PerformMicrotaskCheckpoint();
+    if (out_result) {
+        *out_result = alloc_handle(ctx, res);
+    }
+    return GJS_OK;
+}
+
+GjsStatus v8_set_module_resolver(GjsEngineContext* c, GjsModuleResolveCallback cb, void* userdata) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    ctx->module_resolver = cb;
+    ctx->module_resolver_userdata = userdata;
+    return GJS_OK;
+}
+
+GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
+                         const char* specifier, GjsValueHandle* out_result) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !source || !specifier) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    v8::TryCatch tc(iso);
+    std::string spec(specifier);
+    v8::Local<v8::String> src_str = utf8_to_v8(iso, source, len);
+    v8::Local<v8::String> name_str = utf8_to_v8(iso, spec.data(), spec.size());
+    v8::ScriptOrigin origin(iso, name_str, 0, 0, false, -1,
+                            v8::Local<v8::Value>(), false, false, /*is_module=*/true);
+    v8::ScriptCompiler::Source v8_src(src_str, origin);
+
+    v8::Local<v8::Module> mod;
+    if (!v8::ScriptCompiler::CompileModule(iso, &v8_src).ToLocal(&mod)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    ctx->modules_by_spec[spec].Reset(iso, mod);
+    ctx->spec_by_mod_hash[mod->GetIdentityHash()] = spec;
+
+    if (mod->InstantiateModule(scope.local_ctx, v8_resolve_module_cb).IsNothing()) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+
+    v8::Local<v8::Value> eval_res;
+    if (!mod->Evaluate(scope.local_ctx).ToLocal(&eval_res)) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+
+    iso->PerformMicrotaskCheckpoint();
+
+    if (eval_res->IsPromise()) {
+        v8::Local<v8::Promise> p = eval_res.As<v8::Promise>();
+        if (p->State() == v8::Promise::kRejected) {
+            record_exception_from_value(ctx, scope.local_ctx, p->Result(), v8::Local<v8::Message>());
+            return GJS_ERR_EXCEPTION;
+        }
+        if (out_result) {
+            *out_result = alloc_handle(ctx, p->State() == v8::Promise::kFulfilled ? p->Result() : eval_res);
+        }
+    } else if (out_result) {
+        *out_result = alloc_handle(ctx, eval_res);
+    }
+    return GJS_OK;
+}
+
+bool v8_has_exception(GjsEngineContext* c) {
+    auto* ctx = v8ctx(c);
+    return ctx && ctx->last_exception.present;
+}
+
+GjsStatus v8_take_exception(GjsEngineContext* c, GjsExceptionInfo* out_exc) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_exc) return GJS_ERR_INVALID_ARG;
+    if (!ctx->last_exception.present) return GJS_ERR_INVALID_ARG;
+    out_exc->message = make_owned_string(ctx->last_exception.message);
+    out_exc->stack = make_owned_string(ctx->last_exception.stack);
+    out_exc->filename = make_owned_string(ctx->last_exception.filename);
+    out_exc->line = ctx->last_exception.line;
+    out_exc->column = ctx->last_exception.column;
+    ctx->last_exception = StoredException{};
+    return GJS_OK;
+}
+
+void v8_throw_error(GjsEngineContext* c, GjsErrorKind kind, const char* message) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return;
+    ctx->pending_throw.active = true;
+    ctx->pending_throw.kind = kind;
+    ctx->pending_throw.message = message ? message : "";
+    ctx->last_exception = StoredException{};
+    ctx->last_exception.present = true;
+    ctx->last_exception.message = ctx->pending_throw.message;
+}
+
+struct PromiseResolverPair {
+    v8::Global<v8::Promise::Resolver> resolver;
+    V8Context* ctx = nullptr;
+};
+
+void promise_resolve_cb(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    auto* pair = static_cast<PromiseResolverPair*>(info.Data().As<v8::External>()->Value());
+    if (!pair || !pair->ctx) return;
+    v8::Isolate* iso = info.GetIsolate();
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    v8::Local<v8::Value> arg = info.Length() > 0 ? info[0] : v8::Undefined(iso).As<v8::Value>();
+    (void)pair->resolver.Get(iso)->Resolve(lctx, arg);
+}
+
+void promise_reject_cb(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    auto* pair = static_cast<PromiseResolverPair*>(info.Data().As<v8::External>()->Value());
+    if (!pair || !pair->ctx) return;
+    v8::Isolate* iso = info.GetIsolate();
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    v8::Local<v8::Value> arg = info.Length() > 0 ? info[0] : v8::Undefined(iso).As<v8::Value>();
+    (void)pair->resolver.Get(iso)->Reject(lctx, arg);
+}
+
+void delete_resolver_pair(void* ptr, void*) {
+    auto* pair = static_cast<PromiseResolverPair*>(ptr);
+    if (pair) {
+        pair->resolver.Reset();
+        delete pair;
+    }
+}
+
+GjsStatus v8_promise_new(GjsEngineContext* c, GjsValueHandle* out_promise,
+                         GjsValueHandle* out_resolve, GjsValueHandle* out_reject) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !out_promise || !out_resolve || !out_reject) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    v8::Local<v8::Promise::Resolver> resolver;
+    if (!v8::Promise::Resolver::New(scope.local_ctx).ToLocal(&resolver)) {
+        return GJS_ERR_INTERNAL;
+    }
+
+    auto* pair = new PromiseResolverPair();
+    pair->ctx = ctx;
+    pair->resolver.Reset(iso, resolver);
+
+    /* Track cleanup on context destroy */
+    auto cleanup_box = std::make_unique<CallbackBox>();
+    cleanup_box->ctx = ctx;
+    cleanup_box->userdata = pair;
+    cleanup_box->userdata_finalizer = delete_resolver_pair;
+    ctx->live_callbacks.push_back(std::move(cleanup_box));
+
+    v8::Local<v8::External> ext = v8::External::New(iso, pair);
+    v8::Local<v8::Function> res_fn, rej_fn;
+    if (!v8::Function::New(scope.local_ctx, promise_resolve_cb, ext).ToLocal(&res_fn)) {
+        return GJS_ERR_INTERNAL;
+    }
+    if (!v8::Function::New(scope.local_ctx, promise_reject_cb, ext).ToLocal(&rej_fn)) {
+        return GJS_ERR_INTERNAL;
+    }
+
+    *out_promise = alloc_handle(ctx, resolver->GetPromise());
+    *out_resolve = alloc_handle(ctx, res_fn);
+    *out_reject = alloc_handle(ctx, rej_fn);
+    return GJS_OK;
+}
+
+GjsStatus v8_drain_microtasks(GjsEngineContext* c) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !ctx->rt || !ctx->rt->isolate) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    ctx->rt->isolate->PerformMicrotaskCheckpoint();
+    return GJS_OK;
+}
+
+GjsStatus v8_set_unhandled_rejection_hook(GjsEngineContext* c,
+                                          GjsUnhandledRejectionCallback cb,
+                                          void* userdata) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    ctx->rejection_hook = cb;
+    ctx->rejection_hook_userdata = userdata;
+    return GJS_OK;
+}
+
+const GjsEngineVTable kV8VTable = {
+    GJS_ENGINE_ABI_VERSION,
+    v8_get_engine_info,
+    v8_free_string,
+    v8_runtime_create,
+    v8_runtime_destroy,
+    v8_runtime_gc,
+    v8_runtime_memory_stats,
+    v8_context_create,
+    v8_context_destroy,
+    v8_context_global,
+    v8_value_retain,
+    v8_value_release,
+    v8_value_typeof,
+    v8_value_make_undefined,
+    v8_value_make_null,
+    v8_value_make_bool,
+    v8_value_make_i32,
+    v8_value_make_f64,
+    v8_value_make_string,
+    v8_value_get_bool,
+    v8_value_get_i32,
+    v8_value_get_f64,
+    v8_value_get_string,
+    v8_value_to_string,
+    v8_value_make_object,
+    v8_value_make_native_object,
+    v8_value_get_native_ptr,
+    v8_value_set_native_ptr,
+    v8_value_make_array,
+    v8_array_length,
+    v8_array_get,
+    v8_array_set,
+    v8_object_get_property,
+    v8_object_set_property,
+    v8_object_has_property,
+    v8_object_define_accessor,
+    v8_object_get_own_keys,
+    v8_object_set_prototype,
+    v8_object_get_prototype,
+    v8_value_make_function,
+    v8_value_call,
+    v8_value_construct,
+    v8_eval_script,
+    v8_set_module_resolver,
+    v8_eval_module,
+    v8_has_exception,
+    v8_take_exception,
+    v8_throw_error,
+    v8_promise_new,
+    v8_drain_microtasks,
+    v8_set_unhandled_rejection_hook,
+};
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) const GjsEngineVTable*
+gjs_engine_adapter_vtable(void) {
+    return &kV8VTable;
+}
