@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "rust/crates/gjs-engine-abi",
     "rust/crates/gjs-gi",
+    "rust/crates/gjs-cairo",
     "rust/crates/gjs-interop",
     "rust/crates/gjs-runtime",
     "rust/crates/gjs-bench",
