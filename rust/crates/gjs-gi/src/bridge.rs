@@ -21,6 +21,10 @@ pub enum GiBridgeValTag {
     Strv = 11,
     Bytes = 12,
     AsyncCb = 13,
+    List = 14,
+    Hash = 15,
+    Callback = 16,
+    PSpec = 17,
 }
 
 #[repr(C)]
@@ -103,6 +107,14 @@ pub struct GiBridgeSignalDef {
 }
 
 #[repr(C)]
+pub struct GiBridgeVFuncDef {
+    pub name: *const c_char,
+    pub cb: GiBridgeVFuncFn,
+    pub userdata: *mut c_void,
+    pub destroy_cb: GiBridgeDestroyFn,
+}
+
+#[repr(C)]
 pub struct GiBridgeTemplateDef {
     pub css_name: *const c_char,
     pub template_resource: *const c_char,
@@ -117,6 +129,14 @@ pub struct GiBridgeTemplateDef {
 #[repr(C)]
 pub struct GiCompiledFunc {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct GiBridgeGError {
+    pub domain: u32,
+    pub code: i32,
+    pub message: *mut c_char,
 }
 
 #[repr(C)]
@@ -136,6 +156,21 @@ pub type GiBridgeLogWriterFn = unsafe extern "C" fn(
 
 pub type GiBridgeSourceFn = unsafe extern "C" fn(userdata: *mut c_void) -> bool;
 pub type GiBridgeDestroyFn = unsafe extern "C" fn(userdata: *mut c_void);
+pub type GiBridgeToggleFn =
+    unsafe extern "C" fn(userdata: *mut c_void, gobj: *mut c_void, is_last_ref: bool);
+pub type GiBridgeVFuncFn = unsafe extern "C" fn(
+    userdata: *mut c_void,
+    instance_ptr: *mut c_void,
+    args: *const GiBridgeVal,
+    n_args: usize,
+    out_ret: *mut GiBridgeVal,
+    out_vals: *mut GiBridgeVal,
+    max_out: usize,
+    out_count: *mut usize,
+    out_gerr: *mut GiBridgeGError,
+) -> bool;
+pub type GiBridgeVFuncVisitor =
+    unsafe extern "C" fn(name: *const c_char, userdata: *mut c_void);
 pub type GiBridgeSignalFn = unsafe extern "C" fn(
     userdata: *mut c_void,
     params: *const GiBridgeVal,
@@ -156,12 +191,18 @@ pub type GiBridgeMemberVisitor =
     unsafe extern "C" fn(name: *const c_char, is_method: bool, is_ctor: bool, userdata: *mut c_void);
 pub type GiBridgePropVisitor =
     unsafe extern "C" fn(name: *const c_char, readable: bool, writable: bool, userdata: *mut c_void);
+pub type GiBridgeFieldVisitor =
+    unsafe extern "C" fn(name: *const c_char, readable: bool, writable: bool, userdata: *mut c_void);
 
 extern "C" {
     pub fn gi_bridge_strdup(s: *const c_char) -> *mut c_char;
     pub fn gi_bridge_filename_from_uri(uri: *const c_char, out_err: *mut *mut c_char) -> *mut c_char;
     pub fn gi_bridge_free_str(s: *mut c_char);
     pub fn gi_bridge_val_clear(v: *mut GiBridgeVal);
+    pub fn gi_bridge_gerror_clear(err: *mut GiBridgeGError);
+    pub fn gi_bridge_quark_from_string(s: *const c_char) -> u32;
+    pub fn gi_bridge_quark_to_string(q: u32) -> *const c_char;
+    pub fn gi_bridge_gerror_new(domain: u32, code: i32, message: *const c_char) -> *mut c_void;
 
     pub fn gi_bridge_require(
         ns: *const c_char,
@@ -192,6 +233,7 @@ extern "C" {
         cb: GiBridgeEnumVisitor,
         userdata: *mut c_void,
     ) -> bool;
+    pub fn gi_bridge_enum_error_quark(ns: *const c_char, name: *const c_char) -> u32;
 
     pub fn gi_bridge_compile_function(
         ns: *const c_char,
@@ -200,6 +242,16 @@ extern "C" {
     ) -> *const GiCompiledFunc;
     pub fn gi_bridge_compiled_has_out_args(cfn: *const GiCompiledFunc) -> bool;
     pub fn gi_bridge_compiled_has_async_cb(cfn: *const GiCompiledFunc) -> bool;
+    pub fn gi_bridge_compiled_has_callbacks(cfn: *const GiCompiledFunc) -> bool;
+    pub fn gi_bridge_compiled_arg_is_callback(
+        cfn: *const GiCompiledFunc,
+        js_arg_idx: usize,
+    ) -> bool;
+    pub fn gi_bridge_compiled_arg_container_kind(
+        cfn: *const GiCompiledFunc,
+        js_arg_idx: usize,
+    ) -> i32;
+    pub fn gi_bridge_compiled_throws(cfn: *const GiCompiledFunc) -> bool;
     pub fn gi_bridge_invoke_compiled(
         cfn: *const GiCompiledFunc,
         instance_ptr: *mut c_void,
@@ -210,6 +262,17 @@ extern "C" {
         out_count: *mut usize,
         out_ret: *mut GiBridgeVal,
         out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_invoke_compiled_ex(
+        cfn: *const GiCompiledFunc,
+        instance_ptr: *mut c_void,
+        in_vals: *const GiBridgeVal,
+        in_count: usize,
+        out_vals: *mut GiBridgeVal,
+        max_out: usize,
+        out_count: *mut usize,
+        out_ret: *mut GiBridgeVal,
+        out_gerr: *mut GiBridgeGError,
     ) -> bool;
 
     pub fn gi_bridge_invoke(
@@ -232,6 +295,12 @@ extern "C" {
         destroy_cb: GiBridgeDestroyFn,
     ) -> *mut c_void;
     pub fn gi_bridge_free_async_cb(async_cb: *mut c_void);
+    pub fn gi_bridge_make_generic_cb(
+        cb: GiBridgeVFuncFn,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    ) -> *mut c_void;
+    pub fn gi_bridge_free_generic_cb(cb_handle: *mut c_void);
 
     pub fn gi_bridge_dbus_own_name(
         bus_type: i32,
@@ -280,6 +349,28 @@ extern "C" {
         cb: GiBridgeMemberVisitor,
         userdata: *mut c_void,
     );
+    pub fn gi_bridge_struct_list_fields(
+        ns: *const c_char,
+        struct_name: *const c_char,
+        cb: GiBridgeFieldVisitor,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_struct_get_field(
+        ns: *const c_char,
+        struct_name: *const c_char,
+        mem: *mut c_void,
+        field_name: *const c_char,
+        out_val: *mut GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_struct_set_field(
+        ns: *const c_char,
+        struct_name: *const c_char,
+        mem: *mut c_void,
+        field_name: *const c_char,
+        val: *const GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
     pub fn gi_bridge_struct_alloc_zero(
         ns: *const c_char,
         struct_name: *const c_char,
@@ -287,6 +378,28 @@ extern "C" {
     ) -> *mut c_void;
     pub fn gi_bridge_boxed_copy(gtype: u64, ptr: *mut c_void) -> *mut c_void;
     pub fn gi_bridge_boxed_free(gtype: u64, ptr: *mut c_void);
+
+    pub fn gi_bridge_gvalue_new() -> *mut c_void;
+    pub fn gi_bridge_gvalue_init(gv: *mut c_void, gtype: u64);
+    pub fn gi_bridge_gvalue_init_from_instance(gv: *mut c_void, instance: *mut c_void);
+    pub fn gi_bridge_gvalue_get_gtype(gv: *mut c_void) -> u64;
+    pub fn gi_bridge_gvalue_reset(gv: *mut c_void);
+    pub fn gi_bridge_gvalue_unset(gv: *mut c_void);
+    pub fn gi_bridge_gvalue_copy(
+        src: *mut c_void,
+        dest: *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_gvalue_set(
+        gv: *mut c_void,
+        val: *const GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_gvalue_get(
+        gv: *mut c_void,
+        out_val: *mut GiBridgeVal,
+        out_err: *mut *mut c_char,
+    ) -> bool;
 
     pub fn gi_bridge_object_get_gtype(ns: *const c_char, obj_name: *const c_char) -> u64;
     pub fn gi_bridge_object_get_parent(
@@ -302,6 +415,26 @@ extern "C" {
         cb: GiBridgeMemberVisitor,
         userdata: *mut c_void,
     );
+    pub fn gi_bridge_object_list_vfuncs(
+        ns: *const c_char,
+        obj_name: *const c_char,
+        cb: GiBridgeVFuncVisitor,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_invoke_vfunc(
+        ns: *const c_char,
+        owner_name: *const c_char,
+        vfunc_name: *const c_char,
+        implementor_gtype: u64,
+        instance_ptr: *mut c_void,
+        in_vals: *const GiBridgeVal,
+        in_count: usize,
+        out_vals: *mut GiBridgeVal,
+        max_out: usize,
+        out_count: *mut usize,
+        out_ret: *mut GiBridgeVal,
+        out_gerr: *mut GiBridgeGError,
+    ) -> bool;
     pub fn gi_bridge_object_list_properties(
         gtype: u64,
         cb: GiBridgePropVisitor,
@@ -323,9 +456,18 @@ extern "C" {
     pub fn gi_bridge_gobject_ref(obj: *mut c_void);
     pub fn gi_bridge_gobject_ref_sink(obj: *mut c_void);
     pub fn gi_bridge_gobject_unref(obj: *mut c_void);
+    pub fn gi_bridge_gobject_add_weak_pointer(obj: *mut c_void, weak_slot: *mut *mut c_void);
+    pub fn gi_bridge_gobject_attach_toggle_ref(
+        obj: *mut c_void,
+        take_existing_ref: bool,
+        cb: GiBridgeToggleFn,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
+    pub fn gi_bridge_gobject_detach_toggle_ref(obj: *mut c_void, toggle_handle: *mut c_void);
     pub fn gi_bridge_gobject_ref_count(obj: *mut c_void) -> u32;
     pub fn gi_bridge_gobject_get_type(obj: *mut c_void) -> u64;
     pub fn gi_bridge_gtype_name(gtype: u64) -> *const c_char;
+    pub fn gi_bridge_gtype_from_name(name: *const c_char) -> u64;
     pub fn gi_bridge_gtype_is_a(gtype: u64, is_a: u64) -> bool;
 
     pub fn gi_bridge_gtype_invalid() -> u64;
@@ -360,6 +502,13 @@ extern "C" {
     pub fn gi_bridge_free_ptr_array(ptr: *mut c_void);
     pub fn gi_bridge_pspec_ref(pspec: *mut c_void);
     pub fn gi_bridge_pspec_unref(pspec: *mut c_void);
+    pub fn gi_bridge_pspec_new_string(
+        name: *const c_char,
+        nick: *const c_char,
+        blurb: *const c_char,
+        def_val: *const c_char,
+        flags: u32,
+    ) -> *mut c_void;
     pub fn gi_bridge_pspec_get_name(pspec: *mut c_void) -> *const c_char;
     pub fn gi_bridge_pspec_get_nick(pspec: *mut c_void) -> *const c_char;
     pub fn gi_bridge_pspec_get_blurb(pspec: *mut c_void) -> *const c_char;
@@ -453,6 +602,30 @@ extern "C" {
         tmpl: *const GiBridgeTemplateDef,
         out_err: *mut *mut c_char,
     ) -> u64;
+    pub fn gi_bridge_register_gtype_vfuncs(
+        type_name: *const c_char,
+        parent_gtype: u64,
+        props: *const GiBridgePropDef,
+        n_props: usize,
+        signals: *const GiBridgeSignalDef,
+        n_signals: usize,
+        iface_gtypes: *const u64,
+        n_ifaces: usize,
+        tmpl: *const GiBridgeTemplateDef,
+        vfuncs: *const GiBridgeVFuncDef,
+        n_vfuncs: usize,
+        out_err: *mut *mut c_char,
+    ) -> u64;
+    pub fn gi_bridge_register_ginterface(
+        type_name: *const c_char,
+        req_gtypes: *const u64,
+        n_reqs: usize,
+        props: *const GiBridgePropDef,
+        n_props: usize,
+        signals: *const GiBridgeSignalDef,
+        n_signals: usize,
+        out_err: *mut *mut c_char,
+    ) -> u64;
     pub fn gi_bridge_widget_get_template_child(
         widget: *mut c_void,
         widget_gtype: u64,
@@ -537,6 +710,12 @@ extern "C" {
     pub fn gi_bridge_main_context_iteration(may_block: bool) -> bool;
     pub fn gi_bridge_main_context_iteration_ctx(main_ctx: *mut c_void, may_block: bool) -> bool;
     pub fn gi_bridge_main_context_has_blocking_work(main_ctx: *mut c_void) -> bool;
+    pub fn gi_bridge_main_context_invoke(
+        cb: GiBridgeSourceFn,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    );
+    pub fn gi_bridge_log_gjs_warning(msg: *const c_char);
 
     pub fn gi_bridge_dbus_node_info_n_interfaces(node_info: *mut c_void) -> usize;
     pub fn gi_bridge_dbus_node_info_get_interface(node_info: *mut c_void, idx: usize) -> *mut c_void;
@@ -586,6 +765,7 @@ extern "C" {
     );
     pub fn gi_bridge_log_set_writer_default();
     pub fn gi_bridge_emit_gjs_warning(msg: *const c_char);
+    pub fn gi_bridge_emit_gjs_message(msg: *const c_char);
 
     pub fn gi_bridge_resources_lookup_utf8(
         resource_path: *const c_char,
