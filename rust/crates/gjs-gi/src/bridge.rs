@@ -120,6 +120,9 @@ pub type GiBridgeAsyncReadyFn = unsafe extern "C" fn(
     source_obj: *mut c_void,
     async_res: *mut c_void,
 );
+pub type GiBridgeBusNameFn =
+    unsafe extern "C" fn(userdata: *mut c_void, connection: *mut c_void, name: *const c_char);
+pub type GiBridgeFastI64Fn0 = unsafe extern "C" fn() -> i64;
 pub type GiBridgeEnumVisitor =
     unsafe extern "C" fn(member_name: *const c_char, value: i64, userdata: *mut c_void);
 pub type GiBridgeMemberVisitor =
@@ -200,6 +203,46 @@ extern "C" {
         destroy_cb: GiBridgeDestroyFn,
     ) -> *mut c_void;
     pub fn gi_bridge_free_async_cb(async_cb: *mut c_void);
+
+    pub fn gi_bridge_dbus_own_name(
+        bus_type: i32,
+        name: *const c_char,
+        flags: u32,
+        bus_acquired_cb: Option<GiBridgeBusNameFn>,
+        name_acquired_cb: Option<GiBridgeBusNameFn>,
+        name_lost_cb: Option<GiBridgeBusNameFn>,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    ) -> u32;
+    pub fn gi_bridge_dbus_own_name_on_connection(
+        connection: *mut c_void,
+        name: *const c_char,
+        flags: u32,
+        name_acquired_cb: Option<GiBridgeBusNameFn>,
+        name_lost_cb: Option<GiBridgeBusNameFn>,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    ) -> u32;
+    pub fn gi_bridge_dbus_unown_name(owner_id: u32);
+
+    pub fn gi_bridge_get_fast_i64_0_fn_ptr(
+        ns: *const c_char,
+        func_name: *const c_char,
+    ) -> Option<GiBridgeFastI64Fn0>;
+    pub fn gi_bridge_get_fast_void_method_0_fn_ptr(
+        ns: *const c_char,
+        owner_name: *const c_char,
+        func_name: *const c_char,
+    ) -> *mut c_void;
+    pub fn gi_bridge_invoke_fast_void_method_0(native_ptr: *mut c_void, fn_ptr: *mut c_void);
+    pub fn gi_bridge_gaction_activate_null(obj: *mut c_void, unused: *mut c_void);
+    pub fn gi_bridge_pspec_value_type(pspec: *mut c_void) -> u64;
+    pub fn gi_bridge_gobject_get_bool_fast(obj: *mut c_void, pspec: *mut c_void) -> bool;
+    pub fn gi_bridge_gobject_set_bool_fast(obj: *mut c_void, value: bool, pspec: *mut c_void);
+    pub fn gi_bridge_gobject_get_i32_fast(obj: *mut c_void, pspec: *mut c_void) -> i32;
+    pub fn gi_bridge_gobject_set_i32_fast(obj: *mut c_void, value: i32, pspec: *mut c_void);
+    pub fn gi_bridge_gobject_get_f64_fast(obj: *mut c_void, pspec: *mut c_void) -> f64;
+    pub fn gi_bridge_gobject_set_f64_fast(obj: *mut c_void, value: f64, pspec: *mut c_void);
 
     pub fn gi_bridge_struct_get_gtype(ns: *const c_char, struct_name: *const c_char) -> u64;
     pub fn gi_bridge_struct_list_methods(

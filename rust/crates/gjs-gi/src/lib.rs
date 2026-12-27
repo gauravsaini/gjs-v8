@@ -91,7 +91,7 @@ struct GiContextInner {
     /// For `GObject.ParamSpec.jsobject` properties: gtype -> Vec<(kebab_name, WeakMap handle)>
     jsobject_props_by_gtype: HashMap<u64, Vec<(String, GjsValueHandle)>>,
     weakref_make_fn: Option<GjsValueHandle>,
-    weakref_deref_fn: Option<GjsValueHandle>,
+    cached_null: Option<GjsValueHandle>,
     loaded_namespace_names: Vec<String>,
 }
 
@@ -169,6 +169,10 @@ impl GiContextState {
         )?;
         let ns_proxy = ctx.call(&proxy_factory, None, &[&target_obj, &resolve_fn])?;
 
+        if namespace == "Gio" {
+            self.install_gio_dbus_namespace(ctx, &target_obj, &ns_proxy)?;
+        }
+
         {
             let mut inner = self.inner.borrow_mut();
             inner
@@ -220,7 +224,7 @@ impl GiContextState {
                 build_enum_object(ctx, namespace, item_name, gtype)
             }
             GiBridgeInfoKind::Function => {
-                self.make_gi_function(ctx, namespace, None, item_name, false)
+                self.make_gi_function(ctx, namespace, None, item_name, false, false)
             }
             GiBridgeInfoKind::Struct | GiBridgeInfoKind::Union => {
                 self.build_struct_class(ctx, namespace, item_name, gtype)
@@ -254,31 +258,202 @@ impl GiContextState {
         ctor.get_property("prototype")
     }
 
-    fn install_gobject_base_methods(&self, ctx: &EngineContext, proto: &JsValue) -> EngineResult<()> {
-        // _init(params)
-        let gi_init = self.clone();
-        let init_fn = ctx.make_function("_init", move |inv| {
-            let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
-            if let Some(bag) = inv.args.first() {
-                if bag.kind() == GjsValueKind::Object {
-                    let keys = inv.ctx.own_keys(bag)?;
-                    for k in keys {
-                        let v = bag.get_property(&k)?;
-                        let (bval, _keep) = gi_init.js_to_bridge_val(&v)?;
-                        let ck = CString::new(k.as_str()).unwrap_or_default();
-                        let mut err: *mut c_char = std::ptr::null_mut();
-                        let ok = unsafe {
-                            gi_bridge_gobject_set_property(ptr, ck.as_ptr(), &bval, &mut err)
-                        };
-                        if !ok && !err.is_null() {
-                            unsafe { gi_bridge_free_str(err) };
-                        }
+    fn construct_gobject_on_this(
+        &self,
+        ctx: &EngineContext,
+        this_val: &JsValue,
+        fallback_gtype: u64,
+        bag_opt: Option<&JsValue>,
+    ) -> EngineResult<()> {
+        let mut target_gtype = fallback_gtype;
+        if let Ok(ctor_prop) = this_val.get_property("constructor") {
+            if let Ok(gt_v) = ctor_prop.get_property("$gtype") {
+                if let Ok(gt_f) = gt_v.as_f64() {
+                    if gt_f > 0.0 {
+                        target_gtype = gt_f as u64;
                     }
                 }
             }
-            inv.ctx.undefined()
+        }
+        if target_gtype == 0 {
+            target_gtype = unsafe { gi_bridge_gtype_object() };
+        }
+
+        let jsobj_props = self
+            .inner
+            .borrow()
+            .jsobject_props_by_gtype
+            .get(&target_gtype)
+            .cloned();
+        let mut jsobj_init: Vec<(GjsValueHandle, JsValue)> = Vec::new();
+
+        let mut c_names: Vec<CString> = Vec::new();
+        let mut prop_vals: Vec<GiBridgeVal> = Vec::new();
+        let mut keepers: Vec<BridgeKeeper> = Vec::new();
+        if let Some(bag) = bag_opt {
+            if bag.kind() == GjsValueKind::Object {
+                let keys = ctx.own_keys(bag)?;
+                for k in keys {
+                    let v = bag.get_property(&k)?;
+                    if let Some(ref jps) = jsobj_props {
+                        let kebab = to_kebab_case(&k);
+                        if let Some((_, map_h)) = jps.iter().find(|(kn, _)| *kn == kebab) {
+                            jsobj_init.push((*map_h, v));
+                            continue;
+                        }
+                    }
+                    let (bv, keep) = self.js_to_bridge_val(&v)?;
+                    c_names.push(CString::new(k.as_str()).unwrap_or_default());
+                    prop_vals.push(bv);
+                    keepers.push(keep);
+                }
+            }
+        }
+        let name_ptrs: Vec<*const c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let gobj = unsafe {
+            gi_bridge_gobject_new(
+                target_gtype,
+                if name_ptrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    name_ptrs.as_ptr()
+                },
+                if prop_vals.is_empty() {
+                    std::ptr::null()
+                } else {
+                    prop_vals.as_ptr()
+                },
+                prop_vals.len(),
+                &mut err,
+            )
+        };
+        drop(keepers);
+        drop(c_names);
+
+        if gobj.is_null() {
+            let msg = unsafe { take_c_err(err) };
+            return Err(EngineError::Status(GjsStatus::ErrException, msg));
+        }
+
+        unsafe {
+            ctx.set_native_ptr(
+                this_val,
+                CLASS_TAG_GOBJECT,
+                gobj,
+                Some(gobject_finalizer),
+                std::ptr::null_mut(),
+            )?;
+        }
+
+        for (map_h, val) in jsobj_init {
+            if let Ok(map_obj) = ctx.wrap_retained(map_h) {
+                if let Ok(set_fn) = map_obj.get_property("set") {
+                    let _ = ctx.call(&set_fn, Some(&map_obj), &[this_val, &val]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn install_gobject_base_methods(&self, ctx: &EngineContext, proto: &JsValue) -> EngineResult<()> {
+        // _init(params) — constructs the underlying C GObject if not yet initialized
+        // (supporting GJS `super._init(params)` in subclasses), or updates properties if already initialized.
+        let gi_init = self.clone();
+        let init_fn = ctx.make_function("_init", move |inv| {
+            if let Ok(ptr) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
+                if let Some(bag) = inv.args.first() {
+                    if bag.kind() == GjsValueKind::Object {
+                        let keys = inv.ctx.own_keys(bag)?;
+                        for k in keys {
+                            let v = bag.get_property(&k)?;
+                            let (bval, _keep) = gi_init.js_to_bridge_val(&v)?;
+                            let ck = CString::new(k.as_str()).unwrap_or_default();
+                            let mut err: *mut c_char = std::ptr::null_mut();
+                            let ok = unsafe {
+                                gi_bridge_gobject_set_property(ptr, ck.as_ptr(), &bval, &mut err)
+                            };
+                            if !ok && !err.is_null() {
+                                unsafe { gi_bridge_free_str(err) };
+                            }
+                        }
+                    }
+                }
+            } else {
+                gi_init.construct_gobject_on_this(inv.ctx, &inv.this_val, 0, inv.args.first())?;
+            }
+            Ok(inv.this_val.clone())
         })?;
         proto.set_property("_init", &init_fn)?;
+
+        // GJS `GObject.Object.prototype.set(params)`, `connectObject(...args)`, and `disconnectObject(obj)`
+        let install_modern_helpers = ctx.eval_script(
+            r#"(function(proto) {
+                proto.set = function set(params) {
+                    if (params && typeof params === 'object') {
+                        Object.assign(this, params);
+                    }
+                };
+
+                const tracker = new WeakMap(); // emitter -> WeakMap(owner -> number[])
+
+                proto.connectObject = function connectObject(...args) {
+                    if (args.length < 2) {
+                        throw new TypeError('connectObject requires at least a signal name and callback');
+                    }
+                    let owner = this;
+                    let end = args.length;
+                    const last = args[end - 1];
+                    if (last !== null && typeof last === 'object') {
+                        owner = last;
+                        end -= 1;
+                    }
+                    let ownerMap = tracker.get(this);
+                    if (!ownerMap) {
+                        ownerMap = new WeakMap();
+                        tracker.set(this, ownerMap);
+                    }
+                    let ids = ownerMap.get(owner);
+                    if (!ids) {
+                        ids = [];
+                        ownerMap.set(owner, ids);
+                    }
+                    let i = 0;
+                    while (i < end) {
+                        const sigName = args[i++];
+                        const handler = args[i++];
+                        if (typeof sigName !== 'string' || typeof handler !== 'function') {
+                            throw new TypeError('connectObject expects (signalName, callback[, flags], ..., targetObj)');
+                        }
+                        let flags = 0;
+                        if (i < end && typeof args[i] === 'number') {
+                            flags = args[i++];
+                        }
+                        const after = (flags & 1) !== 0;
+                        const swapped = (flags & 2) !== 0;
+                        const fn = swapped
+                            ? function(_emitter, ...rest) { return handler.call(owner, ...rest); }
+                            : handler;
+                        const id = after ? this.connect_after(sigName, fn) : this.connect(sigName, fn);
+                        ids.push(id);
+                    }
+                };
+
+                proto.disconnectObject = function disconnectObject(obj) {
+                    const owner = (obj !== undefined && obj !== null) ? obj : this;
+                    const ownerMap = tracker.get(this);
+                    if (!ownerMap) return;
+                    const ids = ownerMap.get(owner);
+                    if (!ids) return;
+                    for (const id of ids) {
+                        this.disconnect(id);
+                    }
+                    ownerMap.delete(owner);
+                };
+            })"#,
+            "<gjs-gobject-connect-object>",
+        )?;
+        let _ = ctx.call(&install_modern_helpers, None, &[proto])?;
 
         // connect(signal, callback) & connect_after(signal, callback)
         for (fname, after) in [("connect", false), ("connect_after", true)] {
@@ -751,6 +926,7 @@ impl GiContextState {
                 Some(struct_name),
                 &mname,
                 is_method && !is_ctor,
+                false,
             )?;
             if is_method && !is_ctor {
                 let _ = proto.set_property(&mname, &fn_val);
@@ -1413,98 +1589,18 @@ impl GiContextState {
 
         let gi = self.clone();
         let ctor = ctx.make_function(obj_name, move |inv| {
-            // Determine target GType: prefer `this.constructor.$gtype` (supports GObject.registerClass subclasses)
-            let mut target_gtype = gtype;
-            if let Ok(ctor_prop) = inv.this_val.get_property("constructor") {
-                if let Ok(gt_v) = ctor_prop.get_property("$gtype") {
-                    if let Ok(gt_f) = gt_v.as_f64() {
-                        if gt_f > 0.0 {
-                            target_gtype = gt_f as u64;
-                        }
-                    }
+            // Invoke `this._init(...args)` matching GNOME GJS semantics so subclasses can
+            // override `_init(params) { super._init(...); }` OR use ES6 `constructor(params) { super(...); }`.
+            if let Ok(init_fn) = inv.this_val.get_property("_init") {
+                if init_fn.kind() == GjsValueKind::Function {
+                    let arg_refs: Vec<&JsValue> = inv.args.iter().collect();
+                    inv.ctx.call(&init_fn, Some(&inv.this_val), &arg_refs)?;
                 }
             }
-            if target_gtype == 0 {
-                target_gtype = unsafe { gi_bridge_gtype_object() };
+            // Fallback: if `_init` was overridden without calling `super._init()`, ensure C GObject exists.
+            if inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT).is_err() {
+                gi.construct_gobject_on_this(inv.ctx, &inv.this_val, gtype, inv.args.first())?;
             }
-
-            // Collect construct properties from optional property bag arg[0]
-            let jsobj_props = gi
-                .inner
-                .borrow()
-                .jsobject_props_by_gtype
-                .get(&target_gtype)
-                .cloned();
-            let mut jsobj_init: Vec<(GjsValueHandle, JsValue)> = Vec::new();
-
-            let mut c_names: Vec<CString> = Vec::new();
-            let mut prop_vals: Vec<GiBridgeVal> = Vec::new();
-            let mut keepers: Vec<BridgeKeeper> = Vec::new();
-            if let Some(bag) = inv.args.first() {
-                if bag.kind() == GjsValueKind::Object {
-                    let keys = inv.ctx.own_keys(bag)?;
-                    for k in keys {
-                        let v = bag.get_property(&k)?;
-                        if let Some(ref jps) = jsobj_props {
-                            let kebab = to_kebab_case(&k);
-                            if let Some((_, map_h)) = jps.iter().find(|(kn, _)| *kn == kebab) {
-                                jsobj_init.push((*map_h, v));
-                                continue;
-                            }
-                        }
-                        let (bv, keep) = gi.js_to_bridge_val(&v)?;
-                        c_names.push(CString::new(k.as_str()).unwrap_or_default());
-                        prop_vals.push(bv);
-                        keepers.push(keep);
-                    }
-                }
-            }
-            let name_ptrs: Vec<*const c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
-            let mut err: *mut c_char = std::ptr::null_mut();
-            let gobj = unsafe {
-                gi_bridge_gobject_new(
-                    target_gtype,
-                    if name_ptrs.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        name_ptrs.as_ptr()
-                    },
-                    if prop_vals.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        prop_vals.as_ptr()
-                    },
-                    prop_vals.len(),
-                    &mut err,
-                )
-            };
-            drop(keepers);
-            drop(c_names);
-
-            if gobj.is_null() {
-                let msg = unsafe { take_c_err(err) };
-                return Err(EngineError::Status(GjsStatus::ErrException, msg));
-            }
-
-            unsafe {
-                inv.ctx.set_native_ptr(
-                    &inv.this_val,
-                    CLASS_TAG_GOBJECT,
-                    gobj,
-                    Some(gobject_finalizer),
-                    std::ptr::null_mut(),
-                )?;
-            }
-
-            // Store construct-time jsobject property values into their WeakMaps
-            for (map_h, val) in jsobj_init {
-                if let Ok(map_obj) = inv.ctx.wrap_retained(map_h) {
-                    if let Ok(set_fn) = map_obj.get_property("set") {
-                        let _ = inv.ctx.call(&set_fn, Some(&map_obj), &[&inv.this_val, &val]);
-                    }
-                }
-            }
-
             inv.ctx.undefined()
         })?;
 
@@ -1585,7 +1681,14 @@ impl GiContextState {
         for (mname, is_method, is_ctor) in methods {
             if matches!(
                 mname.as_str(),
-                "connect" | "connect_after" | "disconnect" | "emit" | "notify" | "_init"
+                "connect"
+                    | "connect_after"
+                    | "disconnect"
+                    | "emit"
+                    | "notify"
+                    | "_init"
+                    | "connectObject"
+                    | "disconnectObject"
             ) {
                 continue;
             }
@@ -1595,12 +1698,79 @@ impl GiContextState {
                 Some(obj_name),
                 &mname,
                 is_method && !is_ctor,
+                true,
             )?;
             if is_method && !is_ctor {
                 let _ = proto.set_property(&mname, &fn_val);
             } else {
                 let _ = ctor.set_property(&mname, &fn_val);
             }
+        }
+
+        // GJS per-class prototype overrides (lazy, zero startup cost until class is resolved)
+        if namespace == "Gtk" && obj_name == "Widget" {
+            let install_iter = ctx.eval_script(
+                r#"(function(proto) {
+                    if (typeof proto.get_first_child === 'function') {
+                        proto[Symbol.iterator] = function* () {
+                            for (let c = this.get_first_child(); c; c = c.get_next_sibling()) {
+                                yield c;
+                            }
+                        };
+                    }
+                })"#,
+                "<gjs-gtk-widget-iter>",
+            )?;
+            let _ = ctx.call(&install_iter, None, &[&proto]);
+        } else if namespace == "Gio" && obj_name == "SimpleAction" && ctx.info().has_fast_api() {
+            if let Ok(fast_act_null) = ctx.make_fast_void_method(
+                "__gjs_activate_null",
+                CLASS_TAG_GOBJECT,
+                |ptr| unsafe { gi_bridge_gaction_activate_null(ptr, std::ptr::null_mut()) },
+            ) {
+                if let Ok(slow_act) = proto.get_property("activate") {
+                    if let Ok(wrap_act) = ctx.eval_script(
+                        r#"(function(proto, fastNull, slowAct) {
+                            proto.__gjs_activate_null = fastNull;
+                            proto.activate = function activate(parameter) {
+                                if (parameter === null || parameter === undefined) {
+                                    return this.__gjs_activate_null();
+                                }
+                                return slowAct.call(this, parameter);
+                            };
+                        })"#,
+                        "<gjs-fast-action-activate>",
+                    ) {
+                        let _ = ctx.call(&wrap_act, None, &[&proto, &fast_act_null, &slow_act]);
+                    }
+                }
+            }
+        } else if namespace == "Gio" && obj_name == "DBusConnection" {
+            let gi_own = self.clone();
+            let f_own = ctx.make_function("own_name", move |inv| {
+                if inv.args.len() < 2 {
+                    return Err(EngineError::Status(
+                        GjsStatus::ErrInvalidArg,
+                        "DBusConnection.own_name(name, flags, acquired, lost) requires at least 2 args".into(),
+                    ));
+                }
+                let conn_ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                let name = inv.args[0].to_js_string()?;
+                let flags = inv.args[1].as_f64()? as u32;
+                let acquired = inv.args.get(2).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+                let lost = inv.args.get(3).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+                let id = gi_own.dbus_own_name_on_connection_js(inv.ctx, conn_ptr, &name, flags, acquired, lost)?;
+                inv.ctx.make_f64(id as f64)
+            })?;
+            let f_unown = ctx.make_function("unown_name", |inv| {
+                if let Some(a) = inv.args.first() {
+                    let id = a.as_f64()? as u32;
+                    unsafe { gi_bridge_dbus_unown_name(id) };
+                }
+                inv.ctx.undefined()
+            })?;
+            let _ = proto.set_property("own_name", &f_own);
+            let _ = proto.set_property("unown_name", &f_unown);
         }
 
         Ok(ctor)
@@ -1639,12 +1809,26 @@ impl GiContextState {
             );
         }
 
+        let has_fast_api = ctx.info().has_fast_api();
+        let t_bool = unsafe { gi_bridge_gtype_boolean() };
+        let t_int = unsafe { gi_bridge_gtype_int() };
+        let t_double = unsafe { gi_bridge_gtype_double() };
+
         for (kebab, readable, writable) in props {
+            if !readable && !writable {
+                continue;
+            }
             let c_kebab = CString::new(kebab.as_str()).unwrap_or_default();
-            let pspec_addr = unsafe { gi_bridge_gobject_find_pspec(gtype, c_kebab.as_ptr()) } as usize;
+            let pspec_ptr = unsafe { gi_bridge_gobject_find_pspec(gtype, c_kebab.as_ptr()) };
+            let pspec_addr = pspec_ptr as usize;
             if pspec_addr == 0 {
                 continue;
             }
+            let val_type = if has_fast_api {
+                unsafe { gi_bridge_pspec_value_type(pspec_ptr) }
+            } else {
+                0
+            };
 
             let snake = kebab_to_snake(&kebab);
             let camel = kebab_to_camel(&kebab);
@@ -1660,6 +1844,51 @@ impl GiContextState {
                 if matches!(alias.as_str(), "constructor" | "__proto__" | "prototype") {
                     continue;
                 }
+
+                // ABI v3 zero-handle direct C fast accessors for bool / i32 / f64 properties!
+                if has_fast_api && (val_type == t_bool || val_type == t_int || val_type == t_double) {
+                    let c_alias = CString::new(alias.as_str()).unwrap_or_default();
+                    let st = unsafe {
+                        if val_type == t_bool {
+                            (ctx.vt().object_define_fast_bool_accessor)(
+                                ctx.raw(),
+                                proto.raw(),
+                                c_alias.as_ptr(),
+                                CLASS_TAG_GOBJECT,
+                                if readable { Some(gi_bridge_gobject_get_bool_fast) } else { None },
+                                if writable { Some(gi_bridge_gobject_set_bool_fast) } else { None },
+                                pspec_ptr,
+                                None,
+                            )
+                        } else if val_type == t_int {
+                            (ctx.vt().object_define_fast_i32_accessor)(
+                                ctx.raw(),
+                                proto.raw(),
+                                c_alias.as_ptr(),
+                                CLASS_TAG_GOBJECT,
+                                if readable { Some(gi_bridge_gobject_get_i32_fast) } else { None },
+                                if writable { Some(gi_bridge_gobject_set_i32_fast) } else { None },
+                                pspec_ptr,
+                                None,
+                            )
+                        } else {
+                            (ctx.vt().object_define_fast_f64_accessor)(
+                                ctx.raw(),
+                                proto.raw(),
+                                c_alias.as_ptr(),
+                                CLASS_TAG_GOBJECT,
+                                if readable { Some(gi_bridge_gobject_get_f64_fast) } else { None },
+                                if writable { Some(gi_bridge_gobject_set_f64_fast) } else { None },
+                                pspec_ptr,
+                                None,
+                            )
+                        }
+                    };
+                    if st == GjsStatus::Ok {
+                        continue;
+                    }
+                }
+
                 let gi_g = self.clone();
                 let getter = if readable {
                     Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
@@ -1730,10 +1959,22 @@ impl GiContextState {
         owner: Option<&str>,
         func_name: &str,
         is_method: bool,
+        is_gobject_owner: bool,
     ) -> EngineResult<JsValue> {
         let c_ns = CString::new(namespace).unwrap_or_default();
         let c_owner = owner.map(|s| CString::new(s).unwrap_or_default());
         let c_fn = CString::new(func_name).unwrap_or_default();
+
+        // ABI v3 V8 Fast API (`v8::CFunction`) & zero-handle SpiderMonkey fast path
+        // for zero-arg non-throwing INT64 GI leaf functions (e.g. GLib.get_monotonic_time, GLib.get_real_time)
+        if !is_method && owner.is_none() && ctx.info().has_fast_api() {
+            if let Some(raw_fn) = unsafe { gi_bridge_get_fast_i64_0_fn_ptr(c_ns.as_ptr(), c_fn.as_ptr()) } {
+                let safe_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(raw_fn) };
+                if let Ok(fast_val) = ctx.make_fast_i64_0(func_name, safe_fn) {
+                    return Ok(fast_val);
+                }
+            }
+        }
 
         // Precompile & cache GI function descriptor ONCE at wrapper creation time!
         let cfn_ptr = unsafe {
@@ -1747,10 +1988,120 @@ impl GiContextState {
         let has_out = unsafe { gi_bridge_compiled_has_out_args(cfn_ptr) };
         let has_async = unsafe { gi_bridge_compiled_has_async_cb(cfn_ptr) };
         let needs_mainloop_drain = (namespace == "GLib" && owner == Some("MainLoop") && func_name == "run")
-            || (namespace == "Gio" && owner == Some("Application") && func_name == "run");
+            || ((namespace == "Gio" || namespace == "Gtk") && owner == Some("Application") && func_name == "run");
+
+        // ABI v3 zero-handle fast void method for 0-arg non-throwing void GObject methods
+        if is_method && is_gobject_owner && !has_out && !has_async && !needs_mainloop_drain && ctx.info().has_fast_api() {
+            if let Some(ref c_own) = c_owner {
+                let raw_fn = unsafe {
+                    gi_bridge_get_fast_void_method_0_fn_ptr(c_ns.as_ptr(), c_own.as_ptr(), c_fn.as_ptr())
+                };
+                if !raw_fn.is_null() {
+                    let fn_addr = raw_fn as usize;
+                    if let Ok(fast_m) = ctx.make_fast_void_method(func_name, CLASS_TAG_GOBJECT, move |ptr| unsafe {
+                        gi_bridge_invoke_fast_void_method_0(ptr, fn_addr as *mut c_void);
+                    }) {
+                        return Ok(fast_m);
+                    }
+                }
+            }
+        }
 
         let fn_display = func_name.to_string();
         let gi = self.clone();
+
+        // Fast-path closure for simple methods (no out args, no async cb, no mainloop drain)
+        // Avoids zero-initializing 2KB of stack arrays on hot calls like `act.activate(null)`.
+        if is_method && !has_out && !has_async && !needs_mainloop_drain && cfn_addr != 0 {
+            return ctx.make_function(func_name, move |inv| {
+                let cfn = cfn_addr as *const GiCompiledFunc;
+                let instance_ptr = if let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
+                    p
+                } else if let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) {
+                    unsafe { (*(hp as *const BoxedHolder)).ptr }
+                } else {
+                    return Err(EngineError::Status(
+                        GjsStatus::ErrType,
+                        format!("method {} called on non-native receiver", fn_display),
+                    ));
+                };
+
+                let n_in = inv.args.len();
+                let mut ret = GiBridgeVal::default();
+                let mut err: *mut c_char = std::ptr::null_mut();
+
+                let ok = if n_in == 0 {
+                    unsafe {
+                        gi_bridge_invoke_compiled(
+                            cfn,
+                            instance_ptr,
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut ret,
+                            &mut err,
+                        )
+                    }
+                } else if n_in == 1 {
+                    let (bv0, keep0) = gi.js_to_bridge_val(&inv.args[0])?;
+                    let ok = unsafe {
+                        gi_bridge_invoke_compiled(
+                            cfn,
+                            instance_ptr,
+                            &bv0,
+                            1,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut ret,
+                            &mut err,
+                        )
+                    };
+                    drop(keep0);
+                    ok
+                } else {
+                    let use_n = n_in.min(16);
+                    let mut bvals_stack = [GiBridgeVal::default(); 16];
+                    let mut keepers_stack: [BridgeKeeper; 16] =
+                        std::array::from_fn(|_| BridgeKeeper::None);
+                    for i in 0..use_n {
+                        let (bv, keep) = gi.js_to_bridge_val(&inv.args[i])?;
+                        bvals_stack[i] = bv;
+                        keepers_stack[i] = keep;
+                    }
+                    let ok = unsafe {
+                        gi_bridge_invoke_compiled(
+                            cfn,
+                            instance_ptr,
+                            bvals_stack.as_ptr(),
+                            use_n,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut ret,
+                            &mut err,
+                        )
+                    };
+                    drop(keepers_stack);
+                    ok
+                };
+
+                if !ok {
+                    let msg = unsafe { take_c_err(err) };
+                    return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                }
+                if ret.tag == GiBridgeValTag::Void {
+                    return inv.ctx.undefined();
+                }
+                let rv = gi.bridge_val_to_js(inv.ctx, &ret)?;
+                if ret.owned || ret.tag == GiBridgeValTag::Boxed {
+                    unsafe { gi_bridge_val_clear(&mut ret) };
+                }
+                Ok(rv)
+            });
+        }
 
         ctx.make_function(func_name, move |inv| {
             if cfn_addr == 0 {
@@ -2083,7 +2434,264 @@ impl GiContextState {
             "<gjs-gio-promisify>",
         )?;
         gio.set_property("_promisify", &promisify_fn)?;
+
+        // Native GIO D-Bus bus_own_name / bus_own_name_on_connection / bus_unown_name bridges
+        let gi_own = self.clone();
+        let f_bus_own = ctx.make_function("bus_own_name", move |inv| {
+            if inv.args.len() < 3 {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "Gio.bus_own_name(busType, name, flags, busAcquired, nameAcquired, nameLost) requires at least 3 args".into(),
+                ));
+            }
+            let bus_type = inv.args[0].as_i32()?;
+            let name = inv.args[1].to_js_string()?;
+            let flags = inv.args[2].as_f64()? as u32;
+            let bus_acq = inv.args.get(3).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+            let name_acq = inv.args.get(4).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+            let name_lost = inv.args.get(5).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+            let id = gi_own.dbus_own_name_js(inv.ctx, bus_type, &name, flags, bus_acq, name_acq, name_lost)?;
+            inv.ctx.make_f64(id as f64)
+        })?;
+        gio.set_property("bus_own_name", &f_bus_own)?;
+
+        let gi_own_conn = self.clone();
+        let f_bus_own_conn = ctx.make_function("bus_own_name_on_connection", move |inv| {
+            if inv.args.len() < 3 {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "Gio.bus_own_name_on_connection(conn, name, flags, nameAcquired, nameLost) requires at least 3 args".into(),
+                ));
+            }
+            let conn_ptr = inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_GOBJECT)?;
+            let name = inv.args[1].to_js_string()?;
+            let flags = inv.args[2].as_f64()? as u32;
+            let name_acq = inv.args.get(3).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+            let name_lost = inv.args.get(4).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+            let id = gi_own_conn.dbus_own_name_on_connection_js(inv.ctx, conn_ptr, &name, flags, name_acq, name_lost)?;
+            inv.ctx.make_f64(id as f64)
+        })?;
+        gio.set_property("bus_own_name_on_connection", &f_bus_own_conn)?;
+
+        let f_bus_unown = ctx.make_function("bus_unown_name", |inv| {
+            if let Some(a) = inv.args.first() {
+                let id = a.as_f64()? as u32;
+                unsafe { gi_bridge_dbus_unown_name(id) };
+            }
+            inv.ctx.undefined()
+        })?;
+        gio.set_property("bus_unown_name", &f_bus_unown)?;
+
         Ok(())
+    }
+
+    fn install_gio_dbus_namespace(
+        &self,
+        ctx: &EngineContext,
+        target: &JsValue,
+        gio_proxy: &JsValue,
+    ) -> EngineResult<()> {
+        let installer = ctx.eval_script(
+            r#"(function(target, Gio) {
+                const dbus = {
+                    get: (...args) => Gio.bus_get(...args),
+                    get_finish: (...args) => Gio.bus_get_finish(...args),
+                    get_sync: (...args) => Gio.bus_get_sync(...args),
+                    own_name: (...args) => Gio.bus_own_name(...args),
+                    own_name_on_connection: (...args) => Gio.bus_own_name_on_connection(...args),
+                    unown_name: (...args) => Gio.bus_unown_name(...args),
+                    watch_name: (...args) => Gio.bus_watch_name(...args),
+                    watch_name_on_connection: (...args) => Gio.bus_watch_name_on_connection(...args),
+                    unwatch_name: (...args) => Gio.bus_unwatch_name(...args),
+                };
+                Object.defineProperties(dbus, {
+                    session: {
+                        get() {
+                            return Gio.bus_get_sync(Gio.BusType.SESSION, null);
+                        },
+                        enumerable: false,
+                        configurable: true,
+                    },
+                    system: {
+                        get() {
+                            return Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
+                        },
+                        enumerable: false,
+                        configurable: true,
+                    },
+                });
+                target.DBus = dbus;
+            })"#,
+            "<gjs-gio-dbus-override>",
+        )?;
+        let _ = ctx.call(&installer, None, &[target, gio_proxy])?;
+        Ok(())
+    }
+
+    fn dbus_own_name_js(
+        &self,
+        ctx: &EngineContext,
+        bus_type: i32,
+        name: &str,
+        flags: u32,
+        bus_acquired: Option<JsValue>,
+        name_acquired: Option<JsValue>,
+        name_lost: Option<JsValue>,
+    ) -> EngineResult<u32> {
+        struct BusNameCbState {
+            ctx_weak: WeakEngineContext,
+            gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+            bus_acq_h: GjsValueHandle,
+            name_acq_h: GjsValueHandle,
+            name_lost_h: GjsValueHandle,
+        }
+        impl Drop for BusNameCbState {
+            fn drop(&mut self) {
+                if let Some(ctx) = self.ctx_weak.upgrade() {
+                    unsafe {
+                        for h in [self.bus_acq_h, self.name_acq_h, self.name_lost_h] {
+                            if h != GJS_VALUE_HANDLE_INVALID {
+                                (ctx.vt().value_release)(ctx.raw(), h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe fn invoke_bus_cb(state: &BusNameCbState, h: GjsValueHandle, conn: *mut c_void, name: *const c_char) {
+            if h == GJS_VALUE_HANDLE_INVALID {
+                return;
+            }
+            let Some(ctx) = state.ctx_weak.upgrade() else { return; };
+            let Some(gi_inner) = state.gi_weak.upgrade() else { return; };
+            let gi = GiContextState { inner: gi_inner };
+            let Ok(cb_fn) = ctx.wrap_retained(h) else { return; };
+            let Ok(conn_js) = gi.wrap_gobject(&ctx, conn, true) else { return; };
+            let name_s = if name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            };
+            let Ok(name_js) = ctx.make_string(&name_s) else { return; };
+            if let Err(e) = ctx.call(&cb_fn, None, &[&conn_js, &name_js]) {
+                eprintln!("Gjs-GI DBus own_name callback error: {e}");
+            }
+            let _ = ctx.drain_microtasks();
+        }
+        unsafe extern "C" fn on_bus_acq(ud: *mut c_void, conn: *mut c_void, name: *const c_char) {
+            invoke_bus_cb(&*(ud as *const BusNameCbState), (*(ud as *const BusNameCbState)).bus_acq_h, conn, name);
+        }
+        unsafe extern "C" fn on_name_acq(ud: *mut c_void, conn: *mut c_void, name: *const c_char) {
+            invoke_bus_cb(&*(ud as *const BusNameCbState), (*(ud as *const BusNameCbState)).name_acq_h, conn, name);
+        }
+        unsafe extern "C" fn on_name_lost(ud: *mut c_void, conn: *mut c_void, name: *const c_char) {
+            invoke_bus_cb(&*(ud as *const BusNameCbState), (*(ud as *const BusNameCbState)).name_lost_h, conn, name);
+        }
+        unsafe extern "C" fn on_destroy(ud: *mut c_void) {
+            if !ud.is_null() {
+                drop(Box::from_raw(ud as *mut BusNameCbState));
+            }
+        }
+
+        let has_bus = bus_acquired.is_some();
+        let has_acq = name_acquired.is_some();
+        let has_lost = name_lost.is_some();
+        let state = Box::into_raw(Box::new(BusNameCbState {
+            ctx_weak: ctx.downgrade(),
+            gi_weak: Rc::downgrade(&self.inner),
+            bus_acq_h: bus_acquired.map_or(GJS_VALUE_HANDLE_INVALID, |v| v.into_raw()),
+            name_acq_h: name_acquired.map_or(GJS_VALUE_HANDLE_INVALID, |v| v.into_raw()),
+            name_lost_h: name_lost.map_or(GJS_VALUE_HANDLE_INVALID, |v| v.into_raw()),
+        })) as *mut c_void;
+        let c_name = CString::new(name).unwrap_or_default();
+        Ok(unsafe {
+            gi_bridge_dbus_own_name(
+                bus_type,
+                c_name.as_ptr(),
+                flags,
+                if has_bus { Some(on_bus_acq) } else { None },
+                if has_acq { Some(on_name_acq) } else { None },
+                if has_lost { Some(on_name_lost) } else { None },
+                state,
+                on_destroy,
+            )
+        })
+    }
+
+    fn dbus_own_name_on_connection_js(
+        &self,
+        ctx: &EngineContext,
+        conn_ptr: *mut c_void,
+        name: &str,
+        flags: u32,
+        name_acquired: Option<JsValue>,
+        name_lost: Option<JsValue>,
+    ) -> EngineResult<u32> {
+        struct ConnNameCbState {
+            ctx_weak: WeakEngineContext,
+            gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+            name_acq_h: GjsValueHandle,
+            name_lost_h: GjsValueHandle,
+        }
+        impl Drop for ConnNameCbState {
+            fn drop(&mut self) {
+                if let Some(ctx) = self.ctx_weak.upgrade() {
+                    unsafe {
+                        for h in [self.name_acq_h, self.name_lost_h] {
+                            if h != GJS_VALUE_HANDLE_INVALID {
+                                (ctx.vt().value_release)(ctx.raw(), h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe fn invoke_cb(state: &ConnNameCbState, h: GjsValueHandle, conn: *mut c_void, name: *const c_char) {
+            if h == GJS_VALUE_HANDLE_INVALID { return; }
+            let Some(ctx) = state.ctx_weak.upgrade() else { return; };
+            let Some(gi_inner) = state.gi_weak.upgrade() else { return; };
+            let gi = GiContextState { inner: gi_inner };
+            let Ok(cb_fn) = ctx.wrap_retained(h) else { return; };
+            let Ok(conn_js) = gi.wrap_gobject(&ctx, conn, true) else { return; };
+            let name_s = if name.is_null() { String::new() } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
+            let Ok(name_js) = ctx.make_string(&name_s) else { return; };
+            if let Err(e) = ctx.call(&cb_fn, None, &[&conn_js, &name_js]) {
+                eprintln!("Gjs-GI DBus own_name_on_connection callback error: {e}");
+            }
+            let _ = ctx.drain_microtasks();
+        }
+        unsafe extern "C" fn on_name_acq(ud: *mut c_void, conn: *mut c_void, name: *const c_char) {
+            invoke_cb(&*(ud as *const ConnNameCbState), (*(ud as *const ConnNameCbState)).name_acq_h, conn, name);
+        }
+        unsafe extern "C" fn on_name_lost(ud: *mut c_void, conn: *mut c_void, name: *const c_char) {
+            invoke_cb(&*(ud as *const ConnNameCbState), (*(ud as *const ConnNameCbState)).name_lost_h, conn, name);
+        }
+        unsafe extern "C" fn on_destroy(ud: *mut c_void) {
+            if !ud.is_null() {
+                drop(Box::from_raw(ud as *mut ConnNameCbState));
+            }
+        }
+
+        let has_acq = name_acquired.is_some();
+        let has_lost = name_lost.is_some();
+        let state = Box::into_raw(Box::new(ConnNameCbState {
+            ctx_weak: ctx.downgrade(),
+            gi_weak: Rc::downgrade(&self.inner),
+            name_acq_h: name_acquired.map_or(GJS_VALUE_HANDLE_INVALID, |v| v.into_raw()),
+            name_lost_h: name_lost.map_or(GJS_VALUE_HANDLE_INVALID, |v| v.into_raw()),
+        })) as *mut c_void;
+        let c_name = CString::new(name).unwrap_or_default();
+        Ok(unsafe {
+            gi_bridge_dbus_own_name_on_connection(
+                conn_ptr,
+                c_name.as_ptr(),
+                flags,
+                if has_acq { Some(on_name_acq) } else { None },
+                if has_lost { Some(on_name_lost) } else { None },
+                state,
+                on_destroy,
+            )
+        })
     }
 
     fn apply_gobject_overrides(&self, ctx: &EngineContext, gobj: &JsValue) -> EngineResult<()> {
@@ -2594,18 +3202,35 @@ impl GiContextState {
     fn ensure_weakref_helpers(&self, ctx: &EngineContext) -> EngineResult<(GjsValueHandle, GjsValueHandle)> {
         {
             let inner = self.inner.borrow();
-            if let (Some(m), Some(d)) = (inner.weakref_make_fn, inner.weakref_deref_fn) {
-                return Ok((m, d));
+            if let (Some(w), Some(n)) = (inner.weakref_make_fn, inner.cached_null) {
+                return Ok((w, n));
             }
         }
-        let make_fn = ctx.eval_script("(function(o) { return new WeakRef(o); })", "<gjs-wr-make>")?;
-        let deref_fn = ctx.eval_script("(function(w) { return w.deref(); })", "<gjs-wr-deref>")?;
-        let mh = make_fn.into_raw();
-        let dh = deref_fn.into_raw();
+        // Fused WeakRef emitter wrapper: eliminates the second C->JS roundtrip per signal emission
+        // while keeping zero strong-ref cycles between GObject GClosure and JS wrapper.
+        let wrap_fn = ctx.eval_script(
+            r#"(function(cb, emitter) {
+                const wr = new WeakRef(emitter);
+                return function(p1, p2, p3) {
+                    const self = wr.deref();
+                    switch (arguments.length) {
+                        case 0: return cb(self);
+                        case 1: return cb(self, p1);
+                        case 2: return cb(self, p1, p2);
+                        case 3: return cb(self, p1, p2, p3);
+                        default: return cb(self, ...arguments);
+                    }
+                };
+            })"#,
+            "<gjs-sig-wrap>",
+        )?;
+        let null_v = ctx.null()?;
+        let wh = wrap_fn.into_raw();
+        let nh = null_v.into_raw();
         let mut inner = self.inner.borrow_mut();
-        inner.weakref_make_fn = Some(mh);
-        inner.weakref_deref_fn = Some(dh);
-        Ok((mh, dh))
+        inner.weakref_make_fn = Some(wh);
+        inner.cached_null = Some(nh);
+        Ok((wh, nh))
     }
 
     fn connect_signal_js(
@@ -2621,9 +3246,9 @@ impl GiContextState {
             ctx_weak: WeakEngineContext,
             gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
             cb_handle: GjsValueHandle,
+            wrapped_cb_handle: GjsValueHandle,
             emitter_ptr: *mut c_void,
-            emitter_weakref: GjsValueHandle,
-            deref_fn: GjsValueHandle,
+            cached_null_h: GjsValueHandle,
         }
 
         impl Drop for SignalCbState {
@@ -2631,8 +3256,8 @@ impl GiContextState {
                 if let Some(ctx) = self.ctx_weak.upgrade() {
                     unsafe {
                         (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
-                        if self.emitter_weakref != GJS_VALUE_HANDLE_INVALID {
-                            (ctx.vt().value_release)(ctx.raw(), self.emitter_weakref);
+                        if self.wrapped_cb_handle != GJS_VALUE_HANDLE_INVALID {
+                            (ctx.vt().value_release)(ctx.raw(), self.wrapped_cb_handle);
                         }
                     }
                 }
@@ -2660,53 +3285,44 @@ impl GiContextState {
             };
             let vt = ctx.vt();
             let raw_ctx = ctx.raw();
-            let mut js_args: [Option<JsValue>; 16] = std::array::from_fn(|_| None);
-            let mut raw_handles = [GJS_VALUE_HANDLE_INVALID; 16];
-            let mut argc = 0usize;
 
-            for pv in slice {
-                if pv.tag == GiBridgeValTag::GObject
-                    && pv.ptr_val == state.emitter_ptr
-                    && state.emitter_weakref != GJS_VALUE_HANDLE_INVALID
-                {
-                    let mut deref_h = GJS_VALUE_HANDLE_INVALID;
-                    let wr_arg = [state.emitter_weakref];
-                    let st = (vt.value_call)(
-                        raw_ctx,
-                        state.deref_fn,
-                        GJS_VALUE_HANDLE_INVALID,
-                        1,
-                        wr_arg.as_ptr(),
-                        &mut deref_h,
-                    );
-                    if st == GjsStatus::Ok && deref_h != GJS_VALUE_HANDLE_INVALID {
-                        let kind = (vt.value_typeof)(raw_ctx, deref_h);
-                        if kind != GjsValueKind::Undefined && kind != GjsValueKind::Invalid {
-                            raw_handles[argc] = deref_h;
-                            // Wrap without extra retain by storing raw handle and releasing after call:
-                            // use wrap_retained + release to stay safe with JsValue Drop.
-                            if let Ok(jv) = ctx.wrap_retained(deref_h) {
-                                (vt.value_release)(raw_ctx, deref_h);
-                                raw_handles[argc] = jv.raw();
-                                js_args[argc] = Some(jv);
-                                argc += 1;
-                                continue;
-                            }
-                        }
-                        (vt.value_release)(raw_ctx, deref_h);
-                    }
+            let use_fused = state.wrapped_cb_handle != GJS_VALUE_HANDLE_INVALID
+                && !slice.is_empty()
+                && slice[0].tag == GiBridgeValTag::GObject
+                && slice[0].ptr_val == state.emitter_ptr;
+
+            let call_fn = if use_fused {
+                state.wrapped_cb_handle
+            } else {
+                state.cb_handle
+            };
+            let param_slice = if use_fused { &slice[1..] } else { slice };
+
+            let mut raw_handles = [GJS_VALUE_HANDLE_INVALID; 16];
+            let mut owned_handles = [GJS_VALUE_HANDLE_INVALID; 16];
+            let mut argc = 0usize;
+            let mut n_owned = 0usize;
+
+            for pv in param_slice {
+                if pv.tag == GiBridgeValTag::Null && state.cached_null_h != GJS_VALUE_HANDLE_INVALID {
+                    raw_handles[argc] = state.cached_null_h;
+                    argc += 1;
+                    continue;
                 }
                 if let Ok(jv) = gi.bridge_val_to_js(&ctx, pv) {
-                    raw_handles[argc] = jv.raw();
-                    js_args[argc] = Some(jv);
+                    let h = jv.into_raw();
+                    raw_handles[argc] = h;
+                    owned_handles[n_owned] = h;
+                    n_owned += 1;
                     argc += 1;
                 }
             }
 
+            let want_ret = !out_ret.is_null();
             let mut out_h = GJS_VALUE_HANDLE_INVALID;
             let st = (vt.value_call)(
                 raw_ctx,
-                state.cb_handle,
+                call_fn,
                 GJS_VALUE_HANDLE_INVALID,
                 argc,
                 if argc == 0 {
@@ -2714,20 +3330,20 @@ impl GiContextState {
                 } else {
                     raw_handles.as_ptr()
                 },
-                &mut out_h,
+                if want_ret { &mut out_h } else { std::ptr::null_mut() },
             );
-            drop(js_args);
+            for h in &owned_handles[..n_owned] {
+                (vt.value_release)(raw_ctx, *h);
+            }
 
             if st == GjsStatus::Ok {
                 let _ = ctx.drain_microtasks();
-                if out_h != GJS_VALUE_HANDLE_INVALID {
-                    if !out_ret.is_null() {
-                        let kind = (vt.value_typeof)(raw_ctx, out_h);
-                        if kind != GjsValueKind::Undefined {
-                            if let Ok(rv) = ctx.wrap_retained(out_h) {
-                                if let Ok((bv, _keep)) = gi.js_to_bridge_val(&rv) {
-                                    *out_ret = bv;
-                                }
+                if want_ret && out_h != GJS_VALUE_HANDLE_INVALID {
+                    let kind = (vt.value_typeof)(raw_ctx, out_h);
+                    if kind != GjsValueKind::Undefined {
+                        if let Ok(rv) = ctx.wrap_retained(out_h) {
+                            if let Ok((bv, _keep)) = gi.js_to_bridge_val(&rv) {
+                                *out_ret = bv;
                             }
                         }
                     }
@@ -2744,24 +3360,25 @@ impl GiContextState {
             }
         }
 
-        let (emitter_weakref, deref_fn) = match self.ensure_weakref_helpers(ctx) {
-            Ok((make_h, deref_h)) => {
-                let mut wr_h = GJS_VALUE_HANDLE_INVALID;
-                let arg = [emitter_js.raw()];
+        let cb_raw = cb_fn.into_raw();
+        let (wrapped_cb_handle, cached_null_h) = match self.ensure_weakref_helpers(ctx) {
+            Ok((wrap_h, null_h)) => {
+                let mut wcb_h = GJS_VALUE_HANDLE_INVALID;
+                let args = [cb_raw, emitter_js.raw()];
                 let st = unsafe {
                     (ctx.vt().value_call)(
                         ctx.raw(),
-                        make_h,
+                        wrap_h,
                         GJS_VALUE_HANDLE_INVALID,
-                        1,
-                        arg.as_ptr(),
-                        &mut wr_h,
+                        2,
+                        args.as_ptr(),
+                        &mut wcb_h,
                     )
                 };
                 if st == GjsStatus::Ok {
-                    (wr_h, deref_h)
+                    (wcb_h, null_h)
                 } else {
-                    (GJS_VALUE_HANDLE_INVALID, GJS_VALUE_HANDLE_INVALID)
+                    (GJS_VALUE_HANDLE_INVALID, null_h)
                 }
             }
             Err(_) => (GJS_VALUE_HANDLE_INVALID, GJS_VALUE_HANDLE_INVALID),
@@ -2770,10 +3387,10 @@ impl GiContextState {
         let state = Box::new(SignalCbState {
             ctx_weak: ctx.downgrade(),
             gi_weak: Rc::downgrade(&self.inner),
-            cb_handle: cb_fn.into_raw(),
+            cb_handle: cb_raw,
+            wrapped_cb_handle,
             emitter_ptr: gobj,
-            emitter_weakref,
-            deref_fn,
+            cached_null_h,
         });
         let raw_state = Box::into_raw(state) as *mut c_void;
         let c_sig = CString::new(signal_name).unwrap_or_default();
@@ -3486,7 +4103,69 @@ mod tests {
         let out_app = ctx.eval_script(&app_script, "gio_app.js").unwrap();
         assert_eq!(out_app.as_string().unwrap(), "app-ok");
 
-        // 7. Headless Gtk 4.0 namespace loading (no display required)
+        // 7. M8 Modern GObject helpers: bind_property (SYNC_CREATE | BIDIRECTIONAL + unbind),
+        //    connectObject / disconnectObject, and _init / super._init subclassing
+        let m8_gobj_script = format!(
+            r#"
+            (() => {{
+                const Bindable = GObject.registerClass({{
+                    GTypeName: 'GjsV8Bindable_{suffix}',
+                    Properties: {{
+                        'value': GObject.ParamSpec.int('value', 'Value', 'Int value',
+                            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT, 0, 1000, 10),
+                        'text': GObject.ParamSpec.string('text', 'Text', 'String text',
+                            GObject.ParamFlags.READWRITE, ''),
+                    }},
+                    Signals: {{
+                        'ping': {{ param_types: [GObject.TYPE_INT] }},
+                    }},
+                }}, class Bindable extends GObject.Object {{
+                    _init(params = {{}}) {{
+                        super._init(params);
+                        this.inited = true;
+                    }}
+                }});
+                const objA = new Bindable({{ value: 42, text: 'hello' }});
+                const objB = new Bindable({{ value: 0, text: '' }});
+                if (!objA.inited || objA.value !== 42 || objA.text !== 'hello') throw new Error('_init failed');
+                const binding = objA.bind_property(
+                    'value',
+                    objB,
+                    'value',
+                    GObject.BindingFlags.SYNC_CREATE | GObject.BindingFlags.BIDIRECTIONAL
+                );
+                if (!(binding instanceof GObject.Binding)) throw new Error('expected GObject.Binding');
+                if (objB.value !== 42) throw new Error('SYNC_CREATE failed: ' + objB.value);
+                objA.value = 100;
+                if (objB.value !== 100) throw new Error('forward bind failed: ' + objB.value);
+                objB.value = 250;
+                if (objA.value !== 250) throw new Error('bidirectional bind failed: ' + objA.value);
+                binding.unbind();
+                objA.value = 300;
+                if (objB.value !== 250) throw new Error('unbind failed: ' + objB.value);
+
+                // connectObject / disconnectObject
+                const owner = {{ tag: 'owner' }};
+                const clog = [];
+                objA.connectObject(
+                    'ping', (_obj, n) => clog.push('p:' + n),
+                    'notify::text', () => clog.push('t:' + objA.text),
+                    owner
+                );
+                objA.emit('ping', 7);
+                objA.text = 'world';
+                objA.disconnectObject(owner);
+                objA.emit('ping', 8);
+                objA.text = 'ignored';
+                if (clog.join(',') !== 'p:7,t:world') throw new Error('connectObject log: ' + clog.join(','));
+                return 'm8-gobj-ok';
+            }})();
+            "#
+        );
+        let out_m8_gobj = ctx.eval_script(&m8_gobj_script, "m8_gobj.js").unwrap();
+        assert_eq!(out_m8_gobj.as_string().unwrap(), "m8-gobj-ok");
+
+        // 8. Headless Gtk 4.0 namespace loading + live GTK 4 widgets when display is available
         let gtk = gi.load_namespace(&ctx, "Gtk", Some("4.0")).unwrap();
         glob.set_property("Gtk", &gtk).unwrap();
         let gtk_script = r#"
@@ -3498,6 +4177,183 @@ mod tests {
         "#;
         let out_gtk = ctx.eval_script(gtk_script, "gtk4_headless.js").unwrap();
         assert_eq!(out_gtk.as_string().unwrap(), "gtk4-ok");
+
+        if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let live_gtk_script = format!(
+                r#"
+                (() => {{
+                    Gtk.init();
+                    const box = new Gtk.Box({{ orientation: Gtk.Orientation.VERTICAL, spacing: 6 }});
+                    const label = new Gtk.Label({{ label: 'initial' }});
+                    const btn = new Gtk.Button({{ label: 'Click' }});
+                    box.append(label);
+                    box.append(btn);
+                    if (box.get_first_child() === null || box.get_last_child() === null) {{
+                        throw new Error('box children missing');
+                    }}
+                    if (label.get_next_sibling() === null || btn.get_parent() === null) {{
+                        throw new Error('widget tree navigation failed');
+                    }}
+                    const iterChildren = [...box];
+                    if (iterChildren.length !== 2) throw new Error('Symbol.iterator expected 2 children');
+
+                    let clicks = 0;
+                    btn.connect('clicked', () => {{
+                        clicks++;
+                        label.set_label('clicked:' + clicks);
+                    }});
+                    btn.emit('clicked');
+                    btn.activate();
+                    if (clicks < 1 || label.get_label() !== 'clicked:' + clicks) {{
+                        throw new Error('button click failed: ' + clicks + ' ' + label.get_label());
+                    }}
+
+                    // GObject.registerClass subclassing Gtk.Box with super._init AND constructor
+                    const CustomBoxInit = GObject.registerClass({{
+                        GTypeName: 'GjsV8CustomBoxInit_{suffix}',
+                    }}, class CustomBoxInit extends Gtk.Box {{
+                        _init(params = {{}}) {{
+                            super._init({{ orientation: Gtk.Orientation.VERTICAL, spacing: 4, ...params }});
+                            this._lbl = new Gtk.Label({{ label: 'from-init' }});
+                            this.append(this._lbl);
+                        }}
+                    }});
+                    const cb1 = new CustomBoxInit({{ spacing: 10 }});
+                    if (!(cb1 instanceof CustomBoxInit) || !(cb1 instanceof Gtk.Box) || !(cb1 instanceof Gtk.Widget)) {{
+                        throw new Error('CustomBoxInit instanceof failed');
+                    }}
+                    if (cb1.spacing !== 10 || cb1.get_first_child().get_label() !== 'from-init') {{
+                        throw new Error('CustomBoxInit props/child failed');
+                    }}
+
+                    const CustomBoxCtor = GObject.registerClass({{
+                        GTypeName: 'GjsV8CustomBoxCtor_{suffix}',
+                    }}, class CustomBoxCtor extends Gtk.Box {{
+                        constructor(params = {{}}) {{
+                            super({{ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12, ...params }});
+                            this.append(new Gtk.Label({{ label: 'from-ctor' }}));
+                        }}
+                    }});
+                    const cb2 = new CustomBoxCtor();
+                    if (cb2.spacing !== 12 || cb2.get_first_child().get_label() !== 'from-ctor') {{
+                        throw new Error('CustomBoxCtor failed');
+                    }}
+
+                    // Gtk.Application + Gtk.ApplicationWindow + win.set_child(box) + destroy (GInitiallyUnowned!)
+                    const gtkApp = new Gtk.Application({{
+                        application_id: 'org.gjs.LiveGtkTest{suffix}',
+                        flags: Gio.ApplicationFlags.NON_UNIQUE,
+                    }});
+                    let winOk = false;
+                    gtkApp.connect('activate', () => {{
+                        const win = new Gtk.ApplicationWindow({{ application: gtkApp, title: 'Live GTK4' }});
+                        win.set_child(box);
+                        winOk = (win.title === 'Live GTK4' && win.get_child() instanceof Gtk.Box);
+                        win.destroy();
+                        gtkApp.quit();
+                    }});
+                    const rc = gtkApp.run([]);
+                    if (rc !== 0 || !winOk) throw new Error('Gtk.ApplicationWindow failed rc=' + rc);
+                    return 'gtk4-live-ok';
+                }})();
+                "#
+            );
+            let out_live_gtk = ctx.eval_script(&live_gtk_script, "gtk4_live.js").unwrap();
+            assert_eq!(out_live_gtk.as_string().unwrap(), "gtk4-live-ok");
+            rt.gc(true).unwrap();
+        }
+
+        // 9. Gio.DBus overrides + live D-Bus session RPC & own_name/unown_name when session bus is active
+        let dbus_check = r#"
+            if (typeof Gio.DBus !== 'object' || typeof Gio.DBus.own_name !== 'function' || typeof Gio.DBus.unown_name !== 'function') {
+                throw new Error('Gio.DBus override missing');
+            }
+            'dbus-override-ok';
+        "#;
+        let out_dbus_ovr = ctx.eval_script(dbus_check, "dbus_ovr.js").unwrap();
+        assert_eq!(out_dbus_ovr.as_string().unwrap(), "dbus-override-ok");
+
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            let live_dbus_script = format!(
+                r#"
+                (() => {{
+                    const bus = Gio.DBus.session;
+                    if (!(bus instanceof Gio.DBusConnection)) throw new Error('session not DBusConnection');
+                    const uniq = bus.get_unique_name();
+                    if (typeof uniq !== 'string' || !uniq.startsWith(':')) throw new Error('bad unique name: ' + uniq);
+
+                    const idVar = bus.call_sync(
+                        'org.freedesktop.DBus',
+                        '/org/freedesktop/DBus',
+                        'org.freedesktop.DBus',
+                        'GetId',
+                        null,
+                        new GLib.VariantType('(s)'),
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        null
+                    );
+                    const [busId] = idVar.deepUnpack();
+                    if (typeof busId !== 'string' || busId.length < 8) throw new Error('bad busId: ' + busId);
+
+                    const namesVar = bus.call_sync(
+                        'org.freedesktop.DBus',
+                        '/org/freedesktop/DBus',
+                        'org.freedesktop.DBus',
+                        'ListNames',
+                        null,
+                        new GLib.VariantType('(as)'),
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        null
+                    );
+                    const [names] = namesVar.deepUnpack();
+                    if (!Array.isArray(names) || !names.includes('org.freedesktop.DBus')) {{
+                        throw new Error('ListNames missing org.freedesktop.DBus');
+                    }}
+
+                    const hasVar = bus.call_sync(
+                        'org.freedesktop.DBus',
+                        '/org/freedesktop/DBus',
+                        'org.freedesktop.DBus',
+                        'NameHasOwner',
+                        new GLib.Variant('(s)', ['org.freedesktop.DBus']),
+                        new GLib.VariantType('(b)'),
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        null
+                    );
+                    if (hasVar.deepUnpack()[0] !== true) throw new Error('NameHasOwner expected true');
+
+                    // Test Gio.DBus.own_name / unown_name
+                    const dloop = new GLib.MainLoop(null, false);
+                    let acquiredName = '';
+                    const ownId = Gio.DBus.own_name(
+                        Gio.BusType.SESSION,
+                        'org.gjs.v8.TestOwnName.{suffix}',
+                        Gio.BusNameOwnerFlags.NONE,
+                        null,
+                        (_conn, nm) => {{
+                            acquiredName = nm;
+                            dloop.quit();
+                        }},
+                        () => {{
+                            dloop.quit();
+                        }}
+                    );
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {{ dloop.quit(); return GLib.SOURCE_REMOVE; }});
+                    dloop.run();
+                    Gio.DBus.unown_name(ownId);
+                    if (acquiredName !== 'org.gjs.v8.TestOwnName.{suffix}') {{
+                        throw new Error('own_name failed: ' + acquiredName);
+                    }}
+                    return 'dbus-live-ok';
+                }})();
+                "#
+            );
+            let out_dbus = ctx.eval_script(&live_dbus_script, "dbus_live.js").unwrap();
+            assert_eq!(out_dbus.as_string().unwrap(), "dbus-live-ok");
+        }
 
         // 8. GC finalization of GObject wrapper decrements refcount cleanly
         let raw_ptr: *mut c_void;
