@@ -1,3 +1,23 @@
+gjs-v8 (0.5.0-1) unstable; urgency=medium
+
+  * Add FOSS multi-provider V8 CMake support (-DGJS_V8_PROVIDER=auto|
+    system-libnode|system-v8|custom, -DGJS_V8_INCLUDE_DIR, -DGJS_V8_LIB),
+    independent opt-in engine toggles (-DGJS_BUILD_V8, -DGJS_BUILD_SPIDERMONKEY,
+    -DGJS_BUILD_GJS_LEGACY) enabling clean zero-V8 SpiderMonkey-only builds,
+    and automatic compile/link-time probing of V8_MAJOR_VERSION,
+    V8_COMPRESS_POINTERS, and V8_ENABLE_SANDBOX.
+  * Add V8 11 / 12 / 13 C++ API compatibility guards in libgjs_adapter_v8.so
+    (v8::ScriptOrigin, v8::CFunction / FastApiCallbackOptions, and
+    Isolate::CreateParams external references).
+  * Add optional V8 startup snapshot generator (gjs_v8_mksnapshot) producing
+    version-validated gjs_v8_snapshot.bin with silent fallback and
+    GJS_V8_NO_SNAPSHOT=1 / GJS_V8_SNAPSHOT_PATH runtime controls.
+  * Split Debian packaging into 5 per-engine packages: gjs-v8 (zero hard V8
+    dependency), gjs-v8-engine-v8, gjs-v8-engine-spidermonkey,
+    gjs-v8-engine-legacy, and gjs-v8-dev.
+
+ -- GJS-V8 Maintainers <dev@gjs-v8.local>  Sun, 27 Dec 2026 20:00:00 +1100
+
 gjs-v8 (0.4.0-1) unstable; urgency=medium
 
   * Upgrade engine C11 ABI to v4 with unhandled promise rejection tracking

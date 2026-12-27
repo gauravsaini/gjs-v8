@@ -5,8 +5,8 @@ adapterdir=${libdir}/adapters
 includedir=${prefix}/include/gjs-v8
 
 Name: gjs-v8
-Description: Engine-neutral GNOME GJS compatibility layer with Google V8 and SpiderMonkey adapters, C11 embedder, and drop-in libgjs_v8_compat.so
-Version: 0.4.0
+Description: Engine-neutral GNOME GJS compatibility layer with pluggable FOSS V8, SpiderMonkey, and legacy libgjs adapters, C11 embedder, and drop-in libgjs_v8_compat.so
+Version: 0.5.0
 Requires: glib-2.0, gobject-2.0, gio-2.0, girepository-2.0, cairo
 Libs: -L${libdir} -lgjs_v8_embed
 Cflags: -I${includedir}
