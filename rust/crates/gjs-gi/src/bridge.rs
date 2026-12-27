@@ -103,6 +103,18 @@ pub struct GiBridgeSignalDef {
 }
 
 #[repr(C)]
+pub struct GiBridgeTemplateDef {
+    pub css_name: *const c_char,
+    pub template_resource: *const c_char,
+    pub template_bytes: *const u8,
+    pub template_len: usize,
+    pub children: *const *const c_char,
+    pub n_children: usize,
+    pub internal_children: *const *const c_char,
+    pub n_internal_children: usize,
+}
+
+#[repr(C)]
 pub struct GiCompiledFunc {
     _private: [u8; 0],
 }
@@ -146,6 +158,8 @@ pub type GiBridgePropVisitor =
     unsafe extern "C" fn(name: *const c_char, readable: bool, writable: bool, userdata: *mut c_void);
 
 extern "C" {
+    pub fn gi_bridge_strdup(s: *const c_char) -> *mut c_char;
+    pub fn gi_bridge_filename_from_uri(uri: *const c_char, out_err: *mut *mut c_char) -> *mut c_char;
     pub fn gi_bridge_free_str(s: *mut c_char);
     pub fn gi_bridge_val_clear(v: *mut GiBridgeVal);
 
@@ -427,6 +441,32 @@ extern "C" {
         n_ifaces: usize,
         out_err: *mut *mut c_char,
     ) -> u64;
+    pub fn gi_bridge_register_gtype_ex(
+        type_name: *const c_char,
+        parent_gtype: u64,
+        props: *const GiBridgePropDef,
+        n_props: usize,
+        signals: *const GiBridgeSignalDef,
+        n_signals: usize,
+        iface_gtypes: *const u64,
+        n_ifaces: usize,
+        tmpl: *const GiBridgeTemplateDef,
+        out_err: *mut *mut c_char,
+    ) -> u64;
+    pub fn gi_bridge_widget_get_template_child(
+        widget: *mut c_void,
+        widget_gtype: u64,
+        child_name: *const c_char,
+    ) -> *mut c_void;
+    pub fn gi_bridge_gtk_closure_expression_new(
+        value_gtype: u64,
+        cb: GiBridgeSignalFn,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+        params: *const *mut c_void,
+        n_params: usize,
+    ) -> *mut c_void;
+    pub fn gi_bridge_gtk_expression_unref(expr: *mut c_void);
 
     pub fn gi_bridge_variant_new_basic(
         type_char: c_char,
