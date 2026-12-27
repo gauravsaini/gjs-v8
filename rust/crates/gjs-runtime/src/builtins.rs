@@ -31,6 +31,19 @@ pub fn install_gjs_globals(
     argv: &[String],
     search_paths: &[PathBuf],
 ) -> EngineResult<()> {
+    let _ = install_gjs_globals_with_console(ctx, gi, program_name, argv, search_paths)?;
+    Ok(())
+}
+
+/// Install all GJS-compatible global functions and objects and return the synthetic
+/// `'console'` ES module exports object (`{ getConsoleLogDomain, setConsoleLogDomain, DEFAULT_LOG_DOMAIN }`).
+pub(crate) fn install_gjs_globals_with_console(
+    ctx: &EngineContext,
+    gi: &GiContextState,
+    program_name: &str,
+    argv: &[String],
+    search_paths: &[PathBuf],
+) -> EngineResult<JsValue> {
     let global = ctx.global()?;
 
     // print(...args) -> stdout with newline
@@ -214,8 +227,546 @@ pub fn install_gjs_globals(
     let cairo_obj = gjs_cairo::build_cairo_module(ctx)?;
     install_text_encoding_globals(ctx)?;
     install_legacy_imports(ctx, gi, &sys_obj, &gettext_obj, &cairo_obj, search_paths)?;
+    let console_mod = install_console_globals(ctx)?;
 
+    Ok(console_mod)
+}
+
+/// Ensure a GI namespace object exposes non-enumerable `[Symbol.toStringTag] = 'GIRepositoryNamespace'`
+/// and `__name__ = name` (matching upstream GJS so `console.log(GLib)` formats as
+/// `[GIRepositoryNamespace GLib]` and `GLib.toString()` returns `[object GIRepositoryNamespace]`).
+pub(crate) fn tag_gi_namespace(
+    ctx: &EngineContext,
+    ns: &JsValue,
+    name: &str,
+) -> EngineResult<()> {
+    let tagger = ctx.eval_script(
+        r#"(function(ns, name) {
+            if (!ns || (typeof ns !== 'object' && typeof ns !== 'function')) return;
+            if (ns.__name__ === undefined) {
+                try {
+                    Object.defineProperty(ns, '__name__', {
+                        value: name,
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    });
+                } catch (_e) {}
+            }
+            if (ns[Symbol.toStringTag] === undefined) {
+                try {
+                    Object.defineProperty(ns, Symbol.toStringTag, {
+                        value: 'GIRepositoryNamespace',
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    });
+                } catch (_e) {}
+            }
+        })"#,
+        "<gjs-tag-gi-namespace>",
+    )?;
+    let name_val = ctx.make_string(name)?;
+    let _ = ctx.call(&tagger, None, &[ns, &name_val])?;
     Ok(())
+}
+
+/// Install WHATWG / upstream GJS 1.86.0 `globalThis.console` in its own bootstrap
+/// script (`<gjs-bootstrap-console>`) and return the `'console'` ES module exports object.
+fn install_console_globals(ctx: &EngineContext) -> EngineResult<JsValue> {
+    ctx.eval_script(
+        r#"
+        (function() {
+            'use strict';
+
+            // On V8, format Error.stack in SpiderMonkey/GJS `func@file:line:col` style
+            // so upstream GJS console.trace / stack frame extractors behave identically
+            // across V8 and SpiderMonkey.
+            if (typeof Error.captureStackTrace === 'function' && !Error.prepareStackTrace) {
+                Error.prepareStackTrace = function (_err, sites) {
+                    return sites.map(site => {
+                        let fn = site.getFunctionName() || '';
+                        if (fn === '<anonymous>' || fn.endsWith('.<anonymous>')) {
+                            fn = '';
+                        } else {
+                            fn = fn.replace(/[^A-Za-z0-9_./<]/g, '');
+                        }
+                        const file = site.getFileName() || '<unknown>';
+                        const line = site.getLineNumber() || 0;
+                        const col = site.getColumnNumber() || 0;
+                        return `${fn}@${file}:${line}:${col}`;
+                    }).join('\n') + '\n';
+                };
+            }
+
+            const _consoleOut = globalThis.__gjs_console_out;
+            const _consoleErr = globalThis.__gjs_console_err;
+            delete globalThis.__gjs_console_out;
+            delete globalThis.__gjs_console_err;
+
+            const DEFAULT_LOG_DOMAIN = 'Gjs-Console';
+
+            const FALLBACK_LEVEL_CRITICAL = 1 << 3;
+            const FALLBACK_LEVEL_WARNING = 1 << 4;
+            const FALLBACK_LEVEL_MESSAGE = 1 << 5;
+            const FALLBACK_LEVEL_INFO = 1 << 6;
+            const FALLBACK_LEVEL_DEBUG = 1 << 7;
+
+            const specifierTest = /%(d|i|s|f|o|O|c|%)/;
+
+            function _getGLib() {
+                try {
+                    return globalThis.imports && globalThis.imports.gi && globalThis.imports.gi.GLib;
+                } catch (_e) {
+                    return null;
+                }
+            }
+
+            function _nowMicros() {
+                const GLib = _getGLib();
+                if (GLib && typeof GLib.get_monotonic_time === 'function') {
+                    return GLib.get_monotonic_time();
+                }
+                if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+                    return performance.now() * 1000;
+                }
+                return Date.now() * 1000;
+            }
+
+            function _safeJsonStringify(item) {
+                try {
+                    const out = JSON.stringify(item, null, 4);
+                    return out === undefined ? String(item) : out;
+                } catch (_e) {
+                    return String(item);
+                }
+            }
+
+            function formatGenerically(item) {
+                return _safeJsonStringify(item);
+            }
+
+            function formatOptimally(item) {
+                const GLib = _getGLib();
+                if (item instanceof Error || (GLib && GLib.Error && item instanceof GLib.Error)) {
+                    return `${item.toString()}${item.stack ? '\n' : ''}${item.stack
+                        ? item.stack
+                            .split('\n')
+                            .map(line => line.padStart(2, ' '))
+                            .join('\n')
+                        : ''}`;
+                }
+
+                if (typeof item === 'object' && item !== null) {
+                    if (item[Symbol.toStringTag] === 'GIRepositoryNamespace') {
+                        return `[${item[Symbol.toStringTag]} ${item.__name__}]`;
+                    }
+                    const ctorName = item.constructor && item.constructor.name;
+                    if (ctorName && ctorName !== 'Object') {
+                        return `${ctorName} ${_safeJsonStringify(item)}`;
+                    }
+                }
+                return _safeJsonStringify(item);
+            }
+
+            class Console {
+                #groupIndentation = '';
+                #countLabels = Object.create(null);
+                #timeLabels = Object.create(null);
+                #logDomain = DEFAULT_LOG_DOMAIN;
+
+                get [Symbol.toStringTag]() {
+                    return 'Console';
+                }
+
+                assert(condition, ...data) {
+                    if (condition)
+                        return;
+
+                    const message = 'Assertion failed';
+
+                    if (data.length === 0) {
+                        data.push(message);
+                    } else if (typeof data[0] !== 'string') {
+                        data.unshift(message);
+                    } else {
+                        const first = data.shift();
+                        data.unshift(`${message}: ${first}`);
+                    }
+                    this.#logger('assert', data);
+                }
+
+                clear() {
+                    this.#groupIndentation = '';
+                    try {
+                        const GjsPrivate = globalThis.imports && globalThis.imports.gi && globalThis.imports.gi.GjsPrivate;
+                        if (GjsPrivate && typeof GjsPrivate.clear_terminal === 'function') {
+                            GjsPrivate.clear_terminal();
+                        }
+                    } catch (_e) {
+                        // GjsPrivate typelib may not be present; indentation is still reset.
+                    }
+                }
+
+                debug(...data) {
+                    this.#logger('debug', data);
+                }
+
+                error(...data) {
+                    this.#logger('error', data);
+                }
+
+                info(...data) {
+                    this.#logger('info', data);
+                }
+
+                log(...data) {
+                    this.#logger('log', data);
+                }
+
+                table(tabularData, _properties) {
+                    this.log(tabularData);
+                }
+
+                trace(...data) {
+                    if (data.length === 0)
+                        data = ['Trace'];
+                    this.#logger('trace', data);
+                }
+
+                warn(...data) {
+                    this.#logger('warn', data);
+                }
+
+                dir(item, options) {
+                    const object = formatGenerically(item);
+                    this.#printer('dir', [object], options);
+                }
+
+                dirxml(...data) {
+                    this.log(...data);
+                }
+
+                count(label = 'default') {
+                    const key = String(label);
+                    this.#countLabels[key] = (this.#countLabels[key] ?? 0) + 1;
+                    const concat = `${key}: ${this.#countLabels[key]}`;
+                    this.#logger('count', [concat]);
+                }
+
+                countReset(label = 'default') {
+                    const key = String(label);
+                    const count = this.#countLabels[key];
+                    if (typeof count !== 'number') {
+                        this.#printer('reportWarning', [`No count found for label: '${key}'.`]);
+                    } else {
+                        this.#countLabels[key] = 0;
+                    }
+                }
+
+                group(...data) {
+                    this.#logger('group', data);
+                    this.#groupIndentation += '  ';
+                }
+
+                groupCollapsed(...data) {
+                    this.group(...data);
+                }
+
+                groupEnd() {
+                    this.#groupIndentation = this.#groupIndentation.slice(0, -2);
+                }
+
+                time(label = 'default') {
+                    const key = String(label);
+                    this.#timeLabels[key] = _nowMicros();
+                }
+
+                timeLog(label = 'default', ...data) {
+                    const key = String(label);
+                    const startTime = this.#timeLabels[key];
+                    if (typeof startTime !== 'number') {
+                        this.#printer('reportWarning', [
+                            `No time log found for label: '${key}'.`,
+                        ]);
+                    } else {
+                        const durationMs = (_nowMicros() - startTime) / 1000;
+                        const concat = `${key}: ${durationMs.toFixed(3)} ms`;
+                        data.unshift(concat);
+                        this.#printer('timeLog', data);
+                    }
+                }
+
+                timeEnd(label = 'default') {
+                    const key = String(label);
+                    const startTime = this.#timeLabels[key];
+                    if (typeof startTime !== 'number') {
+                        this.#printer('reportWarning', [
+                            `No time log found for label: '${key}'.`,
+                        ]);
+                    } else {
+                        delete this.#timeLabels[key];
+                        const durationMs = (_nowMicros() - startTime) / 1000;
+                        const concat = `${key}: ${durationMs.toFixed(3)} ms`;
+                        this.#printer('timeEnd', [concat]);
+                    }
+                }
+
+                profile(_label) {}
+                profileEnd(_label) {}
+                timeStamp(_label) {}
+
+                setLogDomain(logDomain) {
+                    this.#logDomain = String(logDomain);
+                }
+
+                get logDomain() {
+                    return this.#logDomain;
+                }
+
+                #logger(logLevel, args) {
+                    if (args.length === 0)
+                        return;
+
+                    const [first, ...rest] = args;
+
+                    if (rest.length === 0) {
+                        this.#printer(logLevel, [first]);
+                        return undefined;
+                    }
+
+                    if (typeof first !== 'string' || !specifierTest.test(first)) {
+                        this.#printer(logLevel, args);
+                        return undefined;
+                    }
+
+                    this.#printer(logLevel, this.#formatter([first, ...rest]));
+                    return undefined;
+                }
+
+                #formatter(args) {
+                    const target = args[0];
+                    let idx = 1;
+                    let out = '';
+                    let i = 0;
+
+                    while (i < target.length) {
+                        if (target[i] === '%' && i + 1 < target.length) {
+                            const spec = target[i + 1];
+                            if (spec === '%') {
+                                out += '%';
+                                i += 2;
+                                continue;
+                            }
+                            if (idx < args.length && (
+                                spec === 's' || spec === 'd' || spec === 'i' ||
+                                spec === 'f' || spec === 'o' || spec === 'O' ||
+                                spec === 'c'
+                            )) {
+                                const current = args[idx++];
+                                switch (spec) {
+                                case 's':
+                                    out += String(current);
+                                    break;
+                                case 'd':
+                                case 'i':
+                                    out += String(typeof current === 'symbol'
+                                        ? Number.NaN
+                                        : parseInt(current, 10));
+                                    break;
+                                case 'f':
+                                    out += String(typeof current === 'symbol'
+                                        ? Number.NaN
+                                        : parseFloat(current));
+                                    break;
+                                case 'o':
+                                    out += formatOptimally(current);
+                                    break;
+                                case 'O':
+                                    out += formatGenerically(current);
+                                    break;
+                                case 'c':
+                                    break;
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        out += target[i++];
+                    }
+
+                    return [out, ...args.slice(idx)];
+                }
+
+                #printer(logLevel, args, options) {
+                    const GLib = _getGLib();
+                    const flags = (GLib && GLib.LogLevelFlags) || {
+                        LEVEL_CRITICAL: FALLBACK_LEVEL_CRITICAL,
+                        LEVEL_WARNING: FALLBACK_LEVEL_WARNING,
+                        LEVEL_MESSAGE: FALLBACK_LEVEL_MESSAGE,
+                        LEVEL_INFO: FALLBACK_LEVEL_INFO,
+                        LEVEL_DEBUG: FALLBACK_LEVEL_DEBUG,
+                    };
+
+                    let severity;
+                    switch (logLevel) {
+                    case 'log':
+                    case 'dir':
+                    case 'dirxml':
+                    case 'trace':
+                    case 'group':
+                    case 'groupCollapsed':
+                    case 'timeLog':
+                    case 'timeEnd':
+                        severity = flags.LEVEL_MESSAGE;
+                        break;
+                    case 'debug':
+                        severity = flags.LEVEL_DEBUG;
+                        break;
+                    case 'count':
+                    case 'info':
+                        severity = flags.LEVEL_INFO;
+                        break;
+                    case 'warn':
+                    case 'countReset':
+                    case 'reportWarning':
+                        severity = flags.LEVEL_WARNING;
+                        break;
+                    case 'error':
+                    case 'assert':
+                        severity = flags.LEVEL_CRITICAL;
+                        break;
+                    default:
+                        severity = flags.LEVEL_MESSAGE;
+                    }
+
+                    const output = args
+                        .map(a => {
+                            if (a === null)
+                                return 'null';
+                            else if (typeof a === 'object')
+                                return formatOptimally(a);
+                            else if (typeof a === 'function')
+                                return a.toString();
+                            else if (typeof a === 'undefined')
+                                return 'undefined';
+                            else if (typeof a === 'bigint')
+                                return `${a}n`;
+                            else
+                                return String(a);
+                        })
+                        .join(' ');
+
+                    let formattedOutput = this.#groupIndentation + output;
+                    const extraFields = {};
+
+                    let stackTrace = options && options.stackTrace;
+                    if (!stackTrace &&
+                        (logLevel === 'trace' || severity <= flags.LEVEL_WARNING)) {
+                        const rawStack = new Error().stack || '';
+                        const matchFile = rawStack.match(/^[^@]*@(.*):\d+:\d+$/m);
+                        const currentFile = matchFile ? matchFile[1] : null;
+                        if (currentFile) {
+                            const index = rawStack.lastIndexOf(currentFile) + currentFile.length;
+                            stackTrace = rawStack.substring(index).split('\n');
+                            // Remove the remainder of the first line
+                            stackTrace.shift();
+                            while (stackTrace.length > 0 && stackTrace[stackTrace.length - 1] === '') {
+                                stackTrace.pop();
+                            }
+                        } else {
+                            stackTrace = [];
+                        }
+                    }
+
+                    if (logLevel === 'trace') {
+                        if (stackTrace && stackTrace.length) {
+                            formattedOutput += `\n${stackTrace.map(s =>
+                                `${this.#groupIndentation}${s}`).join('\n')}`;
+                        } else {
+                            formattedOutput += `\n${this.#groupIndentation}No trace available`;
+                        }
+                    }
+
+                    if (stackTrace && stackTrace.length) {
+                        const [stackLine] = stackTrace;
+                        const match = stackLine.match(/^([^@]*)@(.*):(\d+):\d+$/);
+                        if (match) {
+                            const [, func, file, line] = match;
+                            if (func)
+                                extraFields.CODE_FUNC = func;
+                            if (file)
+                                extraFields.CODE_FILE = file;
+                            if (line)
+                                extraFields.CODE_LINE = line;
+                        }
+                    }
+
+                    if (GLib && typeof GLib.log_structured === 'function') {
+                        GLib.log_structured(this.#logDomain, severity, {
+                            MESSAGE: formattedOutput,
+                            ...extraFields,
+                            ...(options && options.fields ? options.fields : {}),
+                        });
+                    } else if (severity <= flags.LEVEL_WARNING) {
+                        _consoleErr(formattedOutput);
+                    } else {
+                        _consoleOut(formattedOutput);
+                    }
+                }
+            }
+
+            const consoleInstance = new Console();
+
+            function setConsoleLogDomain(domain) {
+                consoleInstance.setLogDomain(domain);
+            }
+
+            function getConsoleLogDomain() {
+                return consoleInstance.logDomain;
+            }
+
+            const globalConsole = Object.create({});
+            const propertyNames = Object.getOwnPropertyNames(Console.prototype);
+            const propertyDescriptors = Object.getOwnPropertyDescriptors(Console.prototype);
+            for (const key of propertyNames) {
+                if (key === 'constructor' || key === 'setLogDomain')
+                    continue;
+                const descriptor = propertyDescriptors[key];
+                if (typeof descriptor.value !== 'function')
+                    continue;
+                Object.defineProperty(globalConsole, key, {
+                    ...descriptor,
+                    value: descriptor.value.bind(consoleInstance),
+                });
+            }
+            Object.defineProperties(globalConsole, {
+                [Symbol.toStringTag]: {
+                    configurable: false,
+                    enumerable: true,
+                    get() {
+                        return 'console';
+                    },
+                },
+            });
+            Object.freeze(globalConsole);
+
+            Object.defineProperty(globalThis, 'console', {
+                configurable: false,
+                enumerable: true,
+                writable: false,
+                value: globalConsole,
+            });
+
+            return {
+                getConsoleLogDomain,
+                setConsoleLogDomain,
+                DEFAULT_LOG_DOMAIN,
+            };
+        })();
+        "#,
+        "<gjs-bootstrap-console>",
+    )
 }
 
 /// Install standard GJS `TextEncoder` and `TextDecoder` on `globalThis`.
@@ -670,179 +1221,6 @@ fn install_legacy_imports(
             globalThis.clearTimeout = clearTimeout;
             globalThis.clearInterval = clearInterval;
 
-            // --- Console (GJS / WHATWG compatible) ---
-            const _consoleOut = globalThis.__gjs_console_out;
-            const _consoleErr = globalThis.__gjs_console_err;
-            delete globalThis.__gjs_console_out;
-            delete globalThis.__gjs_console_err;
-
-            const _timers = new Map();
-            const _counts = new Map();
-            let _groupIndent = 0;
-
-            function _nowMs() {
-                if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-                    return performance.now();
-                }
-                return Date.now();
-            }
-
-            function _formatObj(val, generic) {
-                if (val === null) return 'null';
-                if (val === undefined) return 'undefined';
-                const t = typeof val;
-                if (t === 'string') return val;
-                if (t === 'number' || t === 'boolean' || t === 'bigint' || t === 'symbol') {
-                    return String(val);
-                }
-                if (t === 'function') {
-                    return val.name ? `[Function: ${val.name}]` : '[Function]';
-                }
-                if (!generic && val instanceof Error) {
-                    return val.stack ? `${val.name}: ${val.message}\n${val.stack}` : `${val.name}: ${val.message}`;
-                }
-                if (val[Symbol.toStringTag] && val.__name__) {
-                    return `[${val[Symbol.toStringTag]} ${val.__name__}]`;
-                }
-                try {
-                    const keys = Object.keys(val);
-                    const ctorName = val.constructor && val.constructor.name && val.constructor.name !== 'Object'
-                        ? `${val.constructor.name} `
-                        : '';
-                    if (Array.isArray(val)) {
-                        return JSON.stringify(val);
-                    }
-                    if (keys.length === 0) {
-                        return `${ctorName}{}`;
-                    }
-                    return `${ctorName}${JSON.stringify(val)}`;
-                } catch (_e) {
-                    return String(val);
-                }
-            }
-
-            function _formatConsoleArgs(args) {
-                if (args.length === 0) return '';
-                const first = args[0];
-                if (typeof first === 'string' && args.length > 1 && /%[sdifoOc]/.test(first)) {
-                    let idx = 1;
-                    const formatted = first.replace(/%([sdifoOc%])/g, (match, spec) => {
-                        if (spec === '%') return '%';
-                        if (idx >= args.length) return match;
-                        const arg = args[idx++];
-                        switch (spec) {
-                        case 's': return String(arg);
-                        case 'd':
-                        case 'i': return String(parseInt(arg, 10));
-                        case 'f': return String(parseFloat(arg));
-                        case 'o': return _formatObj(arg, false);
-                        case 'O': return _formatObj(arg, true);
-                        case 'c': return '';
-                        default: return match;
-                        }
-                    });
-                    const rest = args.slice(idx).map(a => _formatObj(a, false));
-                    return rest.length ? `${formatted} ${rest.join(' ')}` : formatted;
-                }
-                return args.map(a => _formatObj(a, false)).join(' ');
-            }
-
-            function _indentPrefix() {
-                return _groupIndent > 0 ? '  '.repeat(_groupIndent) : '';
-            }
-
-            const consoleObj = {
-                [Symbol.toStringTag]: 'console',
-                log(...args) {
-                    _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
-                },
-                info(...args) {
-                    _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
-                },
-                debug(...args) {
-                    _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
-                },
-                warn(...args) {
-                    _consoleErr(_indentPrefix() + _formatConsoleArgs(args));
-                },
-                error(...args) {
-                    _consoleErr(_indentPrefix() + _formatConsoleArgs(args));
-                },
-                assert(condition, ...args) {
-                    if (condition) return;
-                    if (args.length === 0) {
-                        _consoleErr(_indentPrefix() + 'Assertion failed');
-                    } else {
-                        _consoleErr(_indentPrefix() + _formatConsoleArgs(args));
-                    }
-                },
-                time(label = 'default') {
-                    const key = String(label);
-                    if (_timers.has(key)) {
-                        _consoleErr(_indentPrefix() + `Timer '${key}' already exists`);
-                        return;
-                    }
-                    _timers.set(key, _nowMs());
-                },
-                timeLog(label = 'default', ...args) {
-                    const key = String(label);
-                    if (!_timers.has(key)) {
-                        _consoleErr(_indentPrefix() + `No time log found for label: '${key}'.`);
-                        return;
-                    }
-                    const elapsed = (_nowMs() - _timers.get(key)).toFixed(3);
-                    const suffix = args.length ? ' ' + _formatConsoleArgs(args) : '';
-                    _consoleOut(_indentPrefix() + `${key}: ${elapsed}ms${suffix}`);
-                },
-                timeEnd(label = 'default') {
-                    const key = String(label);
-                    if (!_timers.has(key)) {
-                        _consoleErr(_indentPrefix() + `No time log found for label: '${key}'.`);
-                        return;
-                    }
-                    const elapsed = (_nowMs() - _timers.get(key)).toFixed(3);
-                    _timers.delete(key);
-                    _consoleOut(_indentPrefix() + `${key}: ${elapsed}ms`);
-                },
-                count(label = 'default') {
-                    const key = String(label);
-                    const next = (_counts.get(key) || 0) + 1;
-                    _counts.set(key, next);
-                    _consoleOut(_indentPrefix() + `${key}: ${next}`);
-                },
-                countReset(label = 'default') {
-                    const key = String(label);
-                    _counts.delete(key);
-                },
-                dir(item) {
-                    _consoleOut(_indentPrefix() + _formatObj(item, true));
-                },
-                trace(...args) {
-                    const msg = args.length ? _formatConsoleArgs(args) : 'Trace';
-                    const stack = (new Error()).stack || '';
-                    _consoleOut(_indentPrefix() + `${msg}\n${stack}`);
-                },
-                group(...args) {
-                    if (args.length) {
-                        _consoleOut(_indentPrefix() + _formatConsoleArgs(args));
-                    }
-                    _groupIndent++;
-                },
-                groupCollapsed(...args) {
-                    this.group(...args);
-                },
-                groupEnd() {
-                    if (_groupIndent > 0) _groupIndent--;
-                },
-                clear() {
-                    _groupIndent = 0;
-                },
-                table(tabularData) {
-                    _consoleOut(_indentPrefix() + _formatObj(tabularData, false));
-                },
-            };
-            globalThis.console = consoleObj;
-
             // --- imports.gi Proxy ---
             const versions = Object.create(null);
             const cache = Object.create(null);
@@ -854,6 +1232,28 @@ fn install_legacy_imports(
                     }
                     if (!(prop in cache)) {
                         const loaded = globalThis.__gjs_internal_load_gi(prop, versions[prop]);
+                        if (loaded && (typeof loaded === 'object' || typeof loaded === 'function')) {
+                            if (loaded.__name__ === undefined) {
+                                try {
+                                    Object.defineProperty(loaded, '__name__', {
+                                        value: prop,
+                                        writable: false,
+                                        enumerable: false,
+                                        configurable: true,
+                                    });
+                                } catch (_e) {}
+                            }
+                            if (loaded[Symbol.toStringTag] === undefined) {
+                                try {
+                                    Object.defineProperty(loaded, Symbol.toStringTag, {
+                                        value: 'GIRepositoryNamespace',
+                                        writable: false,
+                                        enumerable: false,
+                                        configurable: true,
+                                    });
+                                } catch (_e) {}
+                            }
+                        }
                         if (prop === 'cairo' && loaded && imports.cairo) {
                             for (const k of Object.keys(imports.cairo)) {
                                 loaded[k] = imports.cairo[k];
@@ -1288,7 +1688,120 @@ fn install_legacy_imports(
                 },
             };
 
-            // --- imports.package (minimal upstream GJS application helpers) ---
+            // --- imports.package (upstream GJS 1.86.0 application packaging helpers) ---
+            let _pkgname = '';
+            let _pkgBase = '';
+            let _submoduledir = '';
+
+            function _pkgBuildFilename(parts) {
+                const GLib = imports.gi.GLib;
+                if (GLib && typeof GLib.build_filenamev === 'function') {
+                    return GLib.build_filenamev(parts);
+                }
+                return parts.filter(Boolean).join('/').replace(/\/+/g, '/');
+            }
+
+            function _pkgFindEffectiveEntryPointName() {
+                const GLib = imports.gi.GLib;
+                let entryPoint = imports.system.programInvocationName || 'gjs-v8';
+                if (GLib && typeof GLib.file_test === 'function' && typeof GLib.file_read_link === 'function') {
+                    let hops = 0;
+                    while (hops < 40 && GLib.file_test(entryPoint, GLib.FileTest.IS_SYMLINK)) {
+                        const target = GLib.file_read_link(entryPoint);
+                        if (!target) break;
+                        if (target.startsWith('/')) {
+                            entryPoint = target;
+                        } else {
+                            const dir = typeof GLib.path_get_dirname === 'function'
+                                ? GLib.path_get_dirname(entryPoint)
+                                : '.';
+                            entryPoint = _pkgBuildFilename([dir, target]);
+                        }
+                        hops += 1;
+                    }
+                }
+                if (GLib && typeof GLib.path_get_basename === 'function') {
+                    return GLib.path_get_basename(entryPoint);
+                }
+                const slash = entryPoint.lastIndexOf('/');
+                return slash >= 0 ? entryPoint.slice(slash + 1) : entryPoint;
+            }
+
+            function _pkgRunningFromMesonSource() {
+                const GLib = imports.gi.GLib;
+                if (!GLib || typeof GLib.getenv !== 'function') return false;
+                return Boolean(GLib.getenv('MESON_BUILD_ROOT') && GLib.getenv('MESON_SOURCE_ROOT'));
+            }
+
+            function _pkgRunningFromSource(entryName) {
+                try {
+                    const Gio = imports.gi.Gio;
+                    const binary = Gio.File.new_for_path(imports.system.programInvocationName || '');
+                    const sourceBinary = Gio.File.new_for_path(`./src/${entryName}`);
+                    return binary.equal(sourceBinary);
+                } catch (_e) {
+                    return false;
+                }
+            }
+
+            function _pkgLoadAndRegisterResource(filePath) {
+                const GLib = imports.gi.GLib;
+                const Gio = imports.gi.Gio;
+                if (GLib && typeof GLib.file_test === 'function') {
+                    if (!GLib.file_test(filePath, GLib.FileTest.EXISTS)) {
+                        return false;
+                    }
+                }
+                const resource = Gio.Resource.load(filePath);
+                if (!resource) return false;
+                if (typeof resource._register === 'function') {
+                    resource._register();
+                } else if (typeof Gio.resources_register === 'function') {
+                    Gio.resources_register(resource);
+                }
+                return true;
+            }
+
+            function _pkgLoadSrcResource(dirPath, baseName) {
+                if (!baseName) return null;
+                const resFile = _pkgBuildFilename([dirPath, `${baseName}.src.gresource`]);
+                if (!_pkgLoadAndRegisterResource(resFile)) {
+                    return null;
+                }
+                return `resource:///${String(baseName).replaceAll('.', '/')}/js`;
+            }
+
+            function _pkgPrependGiPaths(girpath, libpath) {
+                try {
+                    if (!imports.gi.versions.GIRepository) {
+                        imports.gi.versions.GIRepository = '3.0';
+                    }
+                    const GIRepository = imports.gi.GIRepository;
+                    const Repo = GIRepository && GIRepository.Repository;
+                    if (!Repo) return;
+                    const giRepo = typeof Repo.dup_default === 'function'
+                        ? Repo.dup_default()
+                        : (typeof Repo.get_default === 'function' ? Repo.get_default() : null);
+                    if (giRepo) {
+                        if (girpath && typeof giRepo.prepend_search_path === 'function') {
+                            giRepo.prepend_search_path(girpath);
+                        }
+                        if (libpath && typeof giRepo.prepend_library_path === 'function') {
+                            giRepo.prepend_library_path(libpath);
+                        }
+                    } else {
+                        if (girpath && typeof Repo.prepend_search_path === 'function') {
+                            Repo.prepend_search_path(girpath);
+                        }
+                        if (libpath && typeof Repo.prepend_library_path === 'function') {
+                            Repo.prepend_library_path(libpath);
+                        }
+                    }
+                } catch (_e) {
+                    // GIRepository 3.0 typelib is optional in minimal environments.
+                }
+            }
+
             const pkgMod = {
                 name: '',
                 version: '',
@@ -1300,59 +1813,193 @@ fn install_legacy_imports(
                 moduledir: '',
                 localedir: '',
                 init(params = {}) {
+                    const GLib = imports.gi.GLib;
                     globalThis.pkg = pkgMod;
-                    pkgMod.name = params.name || imports.system.programInvocationName || 'gjs-v8';
+                    _pkgname = params.name || imports.system.programInvocationName || 'gjs-v8';
+                    pkgMod.name = _pkgFindEffectiveEntryPointName();
                     pkgMod.version = params.version || '0.0.0';
+
+                    try {
+                        if (GLib && typeof GLib.set_prgname === 'function') {
+                            GLib.set_prgname(pkgMod.name);
+                        }
+                    } catch (_e) {}
+
                     pkgMod.prefix = params.prefix || '/usr/local';
-                    pkgMod.libdir = params.libdir || `${pkgMod.prefix}/lib`;
-                    pkgMod.datadir = `${pkgMod.prefix}/share`;
-                    pkgMod.pkgdatadir = `${pkgMod.datadir}/${pkgMod.name}`;
-                    pkgMod.pkglibdir = `${pkgMod.libdir}/${pkgMod.name}`;
-                    pkgMod.moduledir = pkgMod.pkgdatadir;
-                    pkgMod.localedir = `${pkgMod.datadir}/locale`;
+                    pkgMod.libdir = params.libdir || _pkgBuildFilename([pkgMod.prefix, 'lib']);
+                    pkgMod.datadir = _pkgBuildFilename([pkgMod.prefix, 'share']);
+
+                    let libpath;
+                    let girpath;
+
+                    if (_pkgRunningFromMesonSource()) {
+                        log('Running from Meson, using local files');
+                        const bld = GLib.getenv('MESON_BUILD_ROOT');
+                        pkgMod.pkglibdir = libpath = girpath = _pkgBuildFilename([bld, 'lib']);
+                        pkgMod.pkgdatadir = _pkgBuildFilename([bld, 'data']);
+                        pkgMod.localedir = _pkgBuildFilename([bld, 'po']);
+                        _submoduledir = _pkgBuildFilename([bld, 'subprojects']);
+
+                        try {
+                            GLib.setenv('GSETTINGS_SCHEMA_DIR', pkgMod.pkgdatadir, true);
+                        } catch (_e) {}
+
+                        const bldPath = _pkgBuildFilename([bld, 'src']);
+                        let resUri = null;
+                        try {
+                            resUri = _pkgLoadSrcResource(bldPath, pkgMod.name);
+                        } catch (_e) {}
+                        if (resUri) {
+                            pkgMod.moduledir = resUri;
+                        } else {
+                            try {
+                                resUri = _pkgLoadSrcResource(bldPath, _pkgname);
+                            } catch (_e) {}
+                            if (resUri) {
+                                pkgMod.moduledir = resUri;
+                                pkgMod.name = _pkgname;
+                            } else {
+                                const src = GLib.getenv('MESON_SOURCE_ROOT');
+                                pkgMod.moduledir = _pkgBuildFilename([src, 'src']);
+                            }
+                        }
+                    } else if (_pkgRunningFromSource(pkgMod.name)) {
+                        log('Running from source tree, using local files');
+                        _pkgBase = GLib.get_current_dir();
+                        _submoduledir = _pkgBase;
+                        pkgMod.pkglibdir = _pkgBuildFilename([_pkgBase, 'lib']);
+                        libpath = _pkgBuildFilename([pkgMod.pkglibdir, '.libs']);
+                        girpath = pkgMod.pkglibdir;
+                        pkgMod.pkgdatadir = _pkgBuildFilename([_pkgBase, 'data']);
+                        pkgMod.localedir = _pkgBuildFilename([_pkgBase, 'po']);
+                        pkgMod.moduledir = _pkgBuildFilename([_pkgBase, 'src']);
+
+                        try {
+                            GLib.setenv('GSETTINGS_SCHEMA_DIR', pkgMod.pkgdatadir, true);
+                        } catch (_e) {}
+                    } else {
+                        _pkgBase = pkgMod.prefix;
+                        pkgMod.pkglibdir = _pkgBuildFilename([pkgMod.libdir, _pkgname]);
+                        libpath = pkgMod.pkglibdir;
+                        girpath = _pkgBuildFilename([pkgMod.pkglibdir, 'girepository-1.0']);
+                        pkgMod.pkgdatadir = _pkgBuildFilename([pkgMod.datadir, _pkgname]);
+                        pkgMod.localedir = _pkgBuildFilename([pkgMod.datadir, 'locale']);
+
+                        let resUri = null;
+                        try {
+                            resUri = _pkgLoadSrcResource(pkgMod.pkgdatadir, pkgMod.name);
+                        } catch (_e) {}
+                        if (resUri) {
+                            pkgMod.moduledir = resUri;
+                        } else {
+                            try {
+                                resUri = _pkgLoadSrcResource(pkgMod.pkgdatadir, _pkgname);
+                            } catch (_e) {}
+                            if (resUri) {
+                                pkgMod.moduledir = resUri;
+                                pkgMod.name = _pkgname;
+                            } else {
+                                pkgMod.moduledir = pkgMod.pkgdatadir;
+                            }
+                        }
+                    }
+
+                    imports.searchPath.unshift(pkgMod.moduledir);
+                    _pkgPrependGiPaths(girpath, libpath);
+
+                    // Register optional data GResource (<name>.data.gresource or <_pkgname>.data.gresource)
+                    let dataLoaded = false;
+                    try {
+                        dataLoaded = _pkgLoadAndRegisterResource(
+                            _pkgBuildFilename([pkgMod.pkgdatadir, `${pkgMod.name}.data.gresource`])
+                        );
+                    } catch (_e) {}
+                    if (!dataLoaded && _pkgname && _pkgname !== pkgMod.name) {
+                        try {
+                            _pkgLoadAndRegisterResource(
+                                _pkgBuildFilename([pkgMod.pkgdatadir, `${_pkgname}.data.gresource`])
+                            );
+                        } catch (_e) {}
+                    }
                 },
                 initFormat() {
                     String.prototype.format = imports.format.format;
                 },
                 initGettext() {
                     const gt = imports.gettext;
-                    gt.bindtextdomain(pkgMod.name, pkgMod.localedir);
-                    gt.textdomain(pkgMod.name);
+                    const domain = _pkgname || pkgMod.name;
+                    gt.bindtextdomain(domain, pkgMod.localedir);
+                    gt.textdomain(domain);
                     globalThis._ = gt.gettext;
                     globalThis.C_ = gt.pgettext;
                     globalThis.N_ = s => s;
                     globalThis.ngettext = gt.ngettext;
                 },
+                initSubmodule(moduleName) {
+                    if (_pkgRunningFromMesonSource() || _pkgRunningFromSource(pkgMod.name)) {
+                        const submoduledir = _pkgBuildFilename([_submoduledir, moduleName]);
+                        const libpath = _pkgRunningFromMesonSource()
+                            ? submoduledir
+                            : _pkgBuildFilename([submoduledir, '.libs']);
+                        _pkgPrependGiPaths(submoduledir, libpath);
+                    }
+                },
                 require(libs) {
                     if (!libs || typeof libs !== 'object') return;
-                    for (const [lib, ver] of Object.entries(libs)) {
-                        if (ver) imports.gi.versions[lib] = ver;
-                        const _loaded = imports.gi[lib];
-                        if (!_loaded) {
-                            throw new Error(`Unsatisfied dependency: ${lib} ${ver}`);
-                        }
+                    for (const l in libs) {
+                        pkgMod.requireSymbol(l, libs[l]);
                     }
                 },
                 checkSymbol(lib, ver, symbol) {
+                    let Lib = null;
+                    if (ver)
+                        imports.gi.versions[lib] = ver;
                     try {
-                        if (ver) imports.gi.versions[lib] = ver;
-                        const ns = imports.gi[lib];
-                        if (!ns) return false;
-                        if (!symbol) return true;
-                        let cur = ns;
-                        for (const part of String(symbol).split('.')) {
-                            if (cur == null) return false;
-                            cur = cur[part];
-                            if (cur === undefined) return false;
+                        Lib = imports.gi[lib];
+                    } catch (_e) {
+                        return false;
+                    }
+                    if (!Lib)
+                        return false;
+                    if (!symbol)
+                        return true;
+
+                    const [klass, sym] = String(symbol).split('.');
+                    if (klass === symbol)
+                        return typeof Lib[symbol] !== 'undefined';
+
+                    const obj = Lib[klass];
+                    if (typeof obj === 'undefined')
+                        return false;
+
+                    if (typeof obj[sym] !== 'undefined' ||
+                        (obj.prototype && typeof obj.prototype[sym] !== 'undefined'))
+                        return true;
+
+                    // GObject property lookup
+                    try {
+                        const GObject = imports.gi.GObject;
+                        let pspec = null;
+                        if (obj.$gtype && GObject) {
+                            if (GObject.type_is_a(obj.$gtype, GObject.TYPE_INTERFACE)) {
+                                const iface = GObject.type_default_interface_get(obj.$gtype);
+                                pspec = GObject.Object.interface_find_property(iface, sym);
+                            } else if (GObject.type_is_a(obj.$gtype, GObject.TYPE_OBJECT)) {
+                                pspec = GObject.Object.find_property.call(obj.$gtype, sym);
+                            }
                         }
-                        return cur !== undefined;
+                        return pspec !== null;
                     } catch (_e) {
                         return false;
                     }
                 },
                 requireSymbol(lib, ver, symbol) {
                     if (!pkgMod.checkSymbol(lib, ver, symbol)) {
-                        throw new Error(`Unsatisfied dependency: ${lib} ${ver} (${symbol})`);
+                        if (symbol)
+                            printerr(`Unsatisfied dependency: No ${symbol} in ${lib}`);
+                        else
+                            printerr(`Unsatisfied dependency: ${lib}`);
+                        imports.system.exit(1);
                     }
                 },
                 run(moduleObj) {
@@ -1363,6 +2010,9 @@ fn install_legacy_imports(
                 },
                 start(params) {
                     pkgMod.init(params);
+                    if (imports.main) {
+                        return pkgMod.run(imports.main);
+                    }
                     return 0;
                 },
             };

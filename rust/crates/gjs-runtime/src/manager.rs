@@ -1,6 +1,8 @@
 //! Rust Runtime Manager: engine selection, adapter loading, module resolution, and diagnostics.
 
-use crate::builtins::{build_gettext_module, build_system_module, install_gjs_globals};
+use crate::builtins::{
+    build_gettext_module, build_system_module, install_gjs_globals_with_console, tag_gi_namespace,
+};
 use crate::resolver::{path_to_file_uri, resolve_specifier, ResolvedTarget};
 use gjs_engine_abi::raw::GjsEngineKind;
 use gjs_engine_abi::{
@@ -156,7 +158,7 @@ impl GjsRuntimeManager {
 
         let info = adapter.info();
         if info.has_value_api() {
-            install_gjs_globals(
+            let console_mod = install_gjs_globals_with_console(
                 &context,
                 &gi,
                 &opts.program_name,
@@ -168,6 +170,7 @@ impl GjsRuntimeManager {
             let sp_res = opts.search_paths.clone();
             let prog_res = opts.program_name.clone();
             let argv_res = opts.argv.clone();
+            let console_res = console_mod.clone();
 
             context.set_module_resolver(move |_ctx, referrer, specifier| {
                 match resolve_specifier(referrer, specifier, &sp_res) {
@@ -182,6 +185,7 @@ impl GjsRuntimeManager {
                             export_names: vec!["default".into()],
                             evaluator: Box::new(move |ctx, _| {
                                 let ns_obj = gi_eval.load_namespace(ctx, &name, version.as_deref())?;
+                                let _ = tag_gi_namespace(ctx, &ns_obj, &name);
                                 if name == "cairo" {
                                     // Match upstream GJS `overrides/cairo.js`: merge built-in
                                     // cairo bindings (`ImageSurface`, `Context`, `Format`, ...)
@@ -290,6 +294,35 @@ impl GjsRuntimeManager {
                             ])
                         }),
                     },
+                    Ok(ResolvedTarget::BuiltinConsole) => {
+                        let cmod = console_res.clone();
+                        ResolvedModuleSpec::Synthetic {
+                            canonical_specifier: "console".into(),
+                            export_names: vec![
+                                "default".into(),
+                                "getConsoleLogDomain".into(),
+                                "setConsoleLogDomain".into(),
+                                "DEFAULT_LOG_DOMAIN".into(),
+                            ],
+                            evaluator: Box::new(move |_ctx, _| {
+                                Ok(vec![
+                                    ("default".into(), cmod.clone()),
+                                    (
+                                        "getConsoleLogDomain".into(),
+                                        cmod.get_property("getConsoleLogDomain")?,
+                                    ),
+                                    (
+                                        "setConsoleLogDomain".into(),
+                                        cmod.get_property("setConsoleLogDomain")?,
+                                    ),
+                                    (
+                                        "DEFAULT_LOG_DOMAIN".into(),
+                                        cmod.get_property("DEFAULT_LOG_DOMAIN")?,
+                                    ),
+                                ])
+                            }),
+                        }
+                    }
                     Ok(ResolvedTarget::ResourceModule {
                         canonical_uri,
                         resource_path,
@@ -768,5 +801,196 @@ mod tests {
     #[test]
     fn m2_builtins_and_cairo_spidermonkey() {
         run_m2_builtins_and_cairo(SelectedEngine::SpiderMonkey);
+    }
+
+    fn run_console_and_package_parity(engine: SelectedEngine) {
+        let mgr = GjsRuntimeManager::new(RuntimeOptions {
+            engine,
+            program_name: "/usr/share/gnome-shell/org.gnome.Extensions".into(),
+            ..RuntimeOptions::default()
+        })
+        .expect("init runtime manager");
+
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        mgr.eval_module_code(
+            r#"
+            import GLib from 'gi://GLib';
+            import ConsoleMod, {
+                DEFAULT_LOG_DOMAIN,
+                getConsoleLogDomain,
+                setConsoleLogDomain,
+            } from 'console';
+
+            if (DEFAULT_LOG_DOMAIN !== 'Gjs-Console') {
+                throw new Error('bad DEFAULT_LOG_DOMAIN: ' + DEFAULT_LOG_DOMAIN);
+            }
+            if (ConsoleMod.DEFAULT_LOG_DOMAIN !== 'Gjs-Console') {
+                throw new Error('bad default.DEFAULT_LOG_DOMAIN');
+            }
+            if (getConsoleLogDomain() !== 'Gjs-Console') {
+                throw new Error('bad initial domain: ' + getConsoleLogDomain());
+            }
+            if (console.toString() !== '[object console]') {
+                throw new Error('bad console tag: ' + console.toString());
+            }
+            if (GLib[Symbol.toStringTag] !== 'GIRepositoryNamespace' || GLib.__name__ !== 'GLib') {
+                throw new Error('bad GLib namespace tag/name');
+            }
+
+            // Capture structured log dispatches using a temporary shim if GLib.log_structured
+            // is not yet present on GLib, or temporarily wrap it.
+            const records = [];
+            const origLogStructured = GLib.log_structured;
+            GLib.log_structured = (domain, level, fields) => {
+                records.push({ domain, level, fields });
+            };
+            try {
+                console.log('a %s %d %i %f %c%% end', 'str', 10, 26, 3.5, 'css');
+                if (records.length !== 1) throw new Error('expected 1 log record');
+                if (records[0].domain !== 'Gjs-Console') throw new Error('bad domain');
+                if (records[0].level !== GLib.LogLevelFlags.LEVEL_MESSAGE) throw new Error('bad log level');
+                if (records[0].fields.MESSAGE !== 'a str 10 26 3.5 % end') {
+                    throw new Error('bad formatted msg: ' + JSON.stringify(records[0].fields.MESSAGE));
+                }
+
+                // %o, %O, GLib, Object.create(null), custom ctor, symbol -> NaN, missing substitution
+                records.length = 0;
+                function CustomBox() {}
+                console.log(new CustomBox());
+                console.log(Object.create(null));
+                console.log(GLib);
+                console.log('err %O', new Error('x'));
+                console.log('err %o', new Error('x'));
+                console.log('sym %i %f', Symbol('s'), Symbol('s'));
+                console.log('missing %s');
+                if (records[0].fields.MESSAGE !== 'CustomBox {}') throw new Error('CustomBox: ' + records[0].fields.MESSAGE);
+                if (records[1].fields.MESSAGE !== '{}') throw new Error('null proto: ' + records[1].fields.MESSAGE);
+                if (records[2].fields.MESSAGE !== '[GIRepositoryNamespace GLib]') throw new Error('GLib: ' + records[2].fields.MESSAGE);
+                if (records[3].fields.MESSAGE !== 'err {}') throw new Error('%O Error: ' + records[3].fields.MESSAGE);
+                if (!/^err Error: x\n/.test(records[4].fields.MESSAGE)) throw new Error('%o Error: ' + records[4].fields.MESSAGE);
+                if (records[5].fields.MESSAGE !== 'sym NaN NaN') throw new Error('sym: ' + records[5].fields.MESSAGE);
+                if (records[6].fields.MESSAGE !== 'missing %s') throw new Error('missing: ' + records[6].fields.MESSAGE);
+
+                // setConsoleLogDomain / group / clear / count / countReset / assert / trace / time
+                records.length = 0;
+                setConsoleLogDomain('Custom-Domain');
+                if (getConsoleLogDomain() !== 'Custom-Domain') throw new Error('domain update failed');
+                console.group('grp');
+                console.log('nested');
+                console.groupEnd();
+                console.groupCollapsed('grp2');
+                console.clear();
+                console.log('after-clear');
+                if (records[0].domain !== 'Custom-Domain') throw new Error('custom domain not used');
+                if (records[1].fields.MESSAGE !== '  nested') throw new Error('bad indent: ' + records[1].fields.MESSAGE);
+                if (records[3].fields.MESSAGE !== 'after-clear') throw new Error('clear did not reset indent');
+
+                records.length = 0;
+                console.assert(true, 'nope');
+                if (records.length !== 0) throw new Error('assert(true) should not log');
+                console.assert(false);
+                console.assert(false, 'boom');
+                if (records[0].level !== GLib.LogLevelFlags.LEVEL_CRITICAL || records[0].fields.MESSAGE !== 'Assertion failed') {
+                    throw new Error('assert(false) mismatch: ' + JSON.stringify(records[0]));
+                }
+                if (records[1].fields.MESSAGE !== 'Assertion failed: boom') {
+                    throw new Error('assert(false, msg) mismatch: ' + JSON.stringify(records[1]));
+                }
+                if (!records[0].fields.CODE_FILE) throw new Error('missing CODE_FILE on assert');
+
+                records.length = 0;
+                console.count('c1');
+                console.count('c1');
+                console.countReset('c1');
+                console.countReset('missing-c');
+                if (records[0].fields.MESSAGE !== 'c1: 1' || records[1].fields.MESSAGE !== 'c1: 2') {
+                    throw new Error('count mismatch');
+                }
+                if (records[2].level !== GLib.LogLevelFlags.LEVEL_WARNING) {
+                    throw new Error('countReset missing should warn');
+                }
+
+                records.length = 0;
+                console.time('t1');
+                if (records.length !== 0) throw new Error('time should not log');
+                console.timeLog('t1');
+                console.timeEnd('t1');
+                console.timeLog('t1');
+                if (!/^t1: .*ms$/.test(records[0].fields.MESSAGE)) throw new Error('timeLog format');
+                if (!/^t1: .*ms$/.test(records[1].fields.MESSAGE)) throw new Error('timeEnd format');
+                if (records[2].level !== GLib.LogLevelFlags.LEVEL_WARNING ||
+                    records[2].fields.MESSAGE !== "No time log found for label: 't1'.") {
+                    throw new Error('missing timeLog warning mismatch: ' + JSON.stringify(records[2]));
+                }
+
+                records.length = 0;
+                console.trace('tr');
+                if (records[0].level !== GLib.LogLevelFlags.LEVEL_MESSAGE) throw new Error('trace level');
+                if (!records[0].fields.CODE_FILE || !records[0].fields.CODE_LINE) {
+                    throw new Error('trace missing CODE_FILE/CODE_LINE: ' + JSON.stringify(records[0].fields));
+                }
+                const traceLines = records[0].fields.MESSAGE.split('\n').filter(Boolean);
+                if (traceLines[0] !== 'tr' || traceLines.length < 2) {
+                    throw new Error('trace output bad: ' + records[0].fields.MESSAGE);
+                }
+                if (!/^[\w./<]*@.*:\d+:\d+/.test(traceLines[1])) {
+                    throw new Error('trace frame bad: ' + traceLines[1]);
+                }
+
+                records.length = 0;
+                console.dir({ a: 1 });
+                console.dirxml('xml');
+                console.table(['title', 1, 2]);
+                if (records.length !== 3) throw new Error('dir/dirxml/table count');
+                if (!records[2].fields.MESSAGE.includes('title')) throw new Error('table missing title');
+            } finally {
+                setConsoleLogDomain(DEFAULT_LOG_DOMAIN);
+                if (origLogStructured === undefined) {
+                    delete GLib.log_structured;
+                } else {
+                    GLib.log_structured = origLogStructured;
+                }
+            }
+
+            // Test imports.package.init with .src.gresource loading + initSubmodule + requireSymbol
+            const Pkg = imports.package;
+            Pkg.init({
+                name: 'gnome-shell',
+                version: '49.0',
+                prefix: '/usr',
+                libdir: '/usr/lib',
+            });
+            const hasExtRes = GLib.file_test(
+                '/usr/share/gnome-shell/org.gnome.Extensions.src.gresource',
+                GLib.FileTest.EXISTS
+            );
+            if (hasExtRes) {
+                if (Pkg.moduledir !== 'resource:///org/gnome/Extensions/js') {
+                    throw new Error('expected resource moduledir, got: ' + Pkg.moduledir);
+                }
+            } else if (Pkg.moduledir !== '/usr/share/gnome-shell') {
+                throw new Error('unexpected fallback moduledir: ' + Pkg.moduledir);
+            }
+            if (typeof Pkg.initSubmodule !== 'function') throw new Error('missing initSubmodule');
+            Pkg.initSubmodule('dummy');
+            Pkg.requireSymbol('GLib', '2.0', 'MainLoop');
+            if (!Pkg.checkSymbol('GLib', '2.0', 'MainLoop')) throw new Error('checkSymbol failed');
+            if (Pkg.checkSymbol('GLib', '2.0', 'DefinitelyNonExistentSymbol123')) {
+                throw new Error('checkSymbol false positive');
+            }
+            "#,
+            &cwd,
+        )
+        .expect("eval console and package parity module");
+    }
+
+    #[test]
+    fn console_and_package_parity_v8() {
+        run_console_and_package_parity(SelectedEngine::V8);
+    }
+
+    #[test]
+    fn console_and_package_parity_spidermonkey() {
+        run_console_and_package_parity(SelectedEngine::SpiderMonkey);
     }
 }
