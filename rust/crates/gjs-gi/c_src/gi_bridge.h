@@ -84,6 +84,11 @@ typedef struct GiBridgeSignalDef {
     uint64_t return_gtype;
     const uint64_t* param_gtypes;
     uint32_t n_params;
+    uint32_t flags;
+    uint32_t accumulator;
+    void* class_handler; /* GiBridgeSignalFn */
+    void* class_userdata;
+    void* class_destroy; /* GiBridgeDestroyFn */
 } GiBridgeSignalDef;
 
 typedef struct GiBridgeTemplateDef {
@@ -423,6 +428,7 @@ uint64_t gi_bridge_register_gtype_ex(const char* type_name,
                                      char** out_err);
 uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
                                          uint64_t parent_gtype,
+                                         uint32_t type_flags,
                                          const GiBridgePropDef* props,
                                          size_t n_props,
                                          const GiBridgeSignalDef* signals,
@@ -433,6 +439,38 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
                                          const GiBridgeVFuncDef* vfuncs,
                                          size_t n_vfuncs,
                                          char** out_err);
+typedef bool (*GiBridgeBindTransformFn)(void* userdata,
+                                        void* binding,
+                                        const GiBridgeVal* from_val,
+                                        GiBridgeVal* out_to_val);
+void* gi_bridge_bind_property_full(void* source,
+                                   const char* source_prop,
+                                   void* target,
+                                   const char* target_prop,
+                                   uint32_t flags,
+                                   GiBridgeBindTransformFn to_cb,
+                                   void* to_ud,
+                                   GiBridgeDestroyFn to_destroy,
+                                   GiBridgeBindTransformFn from_cb,
+                                   void* from_ud,
+                                   GiBridgeDestroyFn from_destroy);
+void gi_bridge_binding_group_bind_full(void* group,
+                                       const char* source_prop,
+                                       void* target,
+                                       const char* target_prop,
+                                       uint32_t flags,
+                                       GiBridgeBindTransformFn to_cb,
+                                       void* to_ud,
+                                       GiBridgeDestroyFn to_destroy,
+                                       GiBridgeBindTransformFn from_cb,
+                                       void* from_ud,
+                                       GiBridgeDestroyFn from_destroy);
+bool gi_bridge_gtype_is_vfunc_static(uint64_t parent_gtype,
+                                     const uint64_t* iface_gtypes,
+                                     size_t n_ifaces,
+                                     const char* vfunc_name,
+                                     bool* out_exists,
+                                     bool* out_is_static);
 uint64_t gi_bridge_register_ginterface(const char* type_name,
                                        const uint64_t* req_gtypes,
                                        size_t n_reqs,

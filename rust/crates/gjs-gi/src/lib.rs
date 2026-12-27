@@ -403,7 +403,18 @@ fn find_js_wrapper_for_dyn_prop(gobj: *mut c_void) -> Option<(EngineContext, GiC
         }
         None
     });
-    ctor_this.map(|obj| (ctx, gi, obj))
+    if let Some(obj) = ctor_this {
+        return Some((ctx, gi, obj));
+    }
+
+    // 3. Fallback: C-constructed dynamic JS GObject (e.g. Gtk.Builder constructing Gjs_MyObject):
+    //    materialize its JS wrapper right now so construct-time `dyn_set_property` calls JS setters.
+    if IN_GC_FINALIZER.with(|c| c.get() == 0) && !IN_GC_TEARDOWN.with(|c| c.get()) {
+        if let Ok(obj) = gi.wrap_gobject(&ctx, gobj, true) {
+            return Some((ctx, gi, obj));
+        }
+    }
+    None
 }
 
 fn format_dyn_prop_error(err: &EngineError) -> String {
@@ -448,10 +459,22 @@ unsafe extern "C" fn dyn_prop_get_trampoline(
 
     IN_DYN_PROP_JS.with(|c| c.set(true));
     let helper = ctx.eval_script(
-        r#"(function(obj, names) {
+        r#"(function(obj, names, kebab) {
+            const symGet = Symbol.for('gjs.user_prop_get.' + kebab);
             let cur = Object.getPrototypeOf(obj);
             while (cur && cur !== Object.prototype) {
                 if (cur.hasOwnProperty('_init') && cur.hasOwnProperty('connectObject')) break;
+                const savedGet = Object.getOwnPropertyDescriptor(cur, symGet);
+                if (savedGet && typeof savedGet.value === 'function') {
+                    try {
+                        return { handled: true, ok: true, value: savedGet.value.call(obj) };
+                    } catch (e) {
+                        const msg = (e && e.name && e.message !== undefined)
+                            ? `${e.name}: ${e.message}`
+                            : String(e);
+                        return { handled: true, ok: false, error: msg };
+                    }
+                }
                 for (const n of names) {
                     const desc = Object.getOwnPropertyDescriptor(cur, n);
                     if (desc && typeof desc.get === 'function' && !desc.get.__gjs_gi_accessor) {
@@ -478,7 +501,8 @@ unsafe extern "C" fn dyn_prop_get_trampoline(
             let _ = arr.array_set(0, &ctx.make_string(&snake).unwrap_or_else(|_| js_obj.clone()));
             let _ = arr.array_set(1, &ctx.make_string(&camel).unwrap_or_else(|_| js_obj.clone()));
             let _ = arr.array_set(2, &ctx.make_string(&kebab).unwrap_or_else(|_| js_obj.clone()));
-            match ctx.call(&hfn, None, &[&js_obj, &arr]) {
+            let kebab_js = ctx.make_string(&kebab).unwrap_or_else(|_| js_obj.clone());
+            match ctx.call(&hfn, None, &[&js_obj, &arr, &kebab_js]) {
                 Ok(res) => {
                     handled = res.get_property("handled").and_then(|v| v.as_bool()).unwrap_or(false);
                     if handled {
@@ -549,10 +573,23 @@ unsafe extern "C" fn dyn_prop_set_trampoline(
 
     IN_DYN_PROP_JS.with(|c| c.set(true));
     let helper = ctx.eval_script(
-        r#"(function(obj, names, val) {
+        r#"(function(obj, names, val, kebab) {
+            const symSet = Symbol.for('gjs.user_prop_set.' + kebab);
             let cur = Object.getPrototypeOf(obj);
             while (cur && cur !== Object.prototype) {
                 if (cur.hasOwnProperty('_init') && cur.hasOwnProperty('connectObject')) break;
+                const savedSet = Object.getOwnPropertyDescriptor(cur, symSet);
+                if (savedSet && typeof savedSet.value === 'function') {
+                    try {
+                        savedSet.value.call(obj, val);
+                        return { handled: true, ok: true };
+                    } catch (e) {
+                        const msg = (e && e.name && e.message !== undefined)
+                            ? `${e.name}: ${e.message}`
+                            : String(e);
+                        return { handled: true, ok: false, error: msg };
+                    }
+                }
                 for (const n of names) {
                     const desc = Object.getOwnPropertyDescriptor(cur, n);
                     if (desc && typeof desc.set === 'function' && !desc.set.__gjs_gi_accessor) {
@@ -580,7 +617,8 @@ unsafe extern "C" fn dyn_prop_set_trampoline(
             let _ = arr.array_set(0, &ctx.make_string(&snake).unwrap_or_else(|_| js_obj.clone()));
             let _ = arr.array_set(1, &ctx.make_string(&camel).unwrap_or_else(|_| js_obj.clone()));
             let _ = arr.array_set(2, &ctx.make_string(&kebab).unwrap_or_else(|_| js_obj.clone()));
-            match ctx.call(&hfn, None, &[&js_obj, &arr, &js_val]) {
+            let kebab_js = ctx.make_string(&kebab).unwrap_or_else(|_| js_obj.clone());
+            match ctx.call(&hfn, None, &[&js_obj, &arr, &js_val, &kebab_js]) {
                 Ok(res) => {
                     handled = res.get_property("handled").and_then(|v| v.as_bool()).unwrap_or(false);
                     if handled {
@@ -2097,6 +2135,20 @@ impl GiContextState {
     ) -> EngineResult<()> {
         let mut target_gtype = fallback_gtype;
         if let Ok(ctor_prop) = this_val.get_property("constructor") {
+            let has_own_gtype = ctx
+                .eval_script(
+                    "(function(c) { return !!(c && Object.prototype.hasOwnProperty.call(c, '$gtype')); })",
+                    "<gjs-check-own-gtype>",
+                )
+                .and_then(|f| ctx.call(&f, None, &[&ctor_prop]))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !has_own_gtype {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrType,
+                    "Tried to construct an object without a GType; are you missing a call to GObject.registerClass()?".into(),
+                ));
+            }
             if let Some(gt) = extract_gtype_from_js(&ctor_prop) {
                 if gt > 0 {
                     target_gtype = gt;
@@ -2119,7 +2171,26 @@ impl GiContextState {
         let mut prop_vals: Vec<GiBridgeVal> = Vec::new();
         let mut keepers: Vec<BridgeKeeper> = Vec::new();
         if let Some(bag) = bag_opt {
-            if bag.kind() == GjsValueKind::Object {
+            if !bag.is_undefined() && !bag.is_null() {
+                let is_plain = bag.kind() == GjsValueKind::Object
+                    && ctx.get_native_ptr(bag, CLASS_TAG_GOBJECT).is_err()
+                    && ctx.get_native_ptr(bag, CLASS_TAG_BOXED).is_err()
+                    && ctx.get_native_ptr(bag, CLASS_TAG_GTYPE).is_err()
+                    && ctx.get_native_ptr(bag, CLASS_TAG_PSPEC).is_err()
+                    && ctx
+                        .eval_script(
+                            "(function(o) { const p = Object.getPrototypeOf(o); return p === Object.prototype || p === null; })",
+                            "<gjs-check-plain-bag>",
+                        )
+                        .and_then(|f| ctx.call(&f, None, &[bag]))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                if !is_plain {
+                    return Err(EngineError::Status(
+                        GjsStatus::ErrType,
+                        "Argument to the constructor should be a plain JS object with properties to set".into(),
+                    ));
+                }
                 let keys = ctx.own_keys(bag)?;
                 for k in keys {
                     let v = bag.get_property(&k)?;
@@ -2192,6 +2263,13 @@ impl GiContextState {
                 if let Ok(set_fn) = map_obj.get_property("set") {
                     let _ = ctx.call(&set_fn, Some(&map_obj), &[this_val, &val]);
                 }
+            }
+        }
+
+        // Invoke optional GNOME GJS `_instance_init()` hook after C GObject initialization
+        if let Ok(inst_init) = this_val.get_property("_instance_init") {
+            if let Some(callable_ii) = self.normalize_callable(ctx, &inst_init)? {
+                ctx.call(&callable_ii, Some(this_val), &[])?;
             }
         }
         Ok(())
@@ -2405,6 +2483,145 @@ impl GiContextState {
             inv.ctx.undefined()
         })?;
         proto.set_property("disconnect", &disc_fn)?;
+
+        // Wrap connect / connect_after / disconnect with a per-instance WeakMap registry for
+        // `GObject.signal_handler_find` & `signal_handlers_*_matched`, plus `connect_object`.
+        let wrap_sig_registry = ctx.eval_script(
+            r#"(function(proto) {
+                const regSym = Symbol.for('gjs.signal_registry');
+                let reg = globalThis[regSym];
+                if (!reg) {
+                    reg = new WeakMap(); // instance -> Array<{ id, signalId, detail, func }>
+                    Object.defineProperty(globalThis, regSym, {
+                        value: reg,
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    });
+                }
+                const origConnect = proto.connect;
+                const origConnectAfter = proto.connect_after;
+                const origDisconnect = proto.disconnect;
+                function parseSig(sig) {
+                    const s = String(sig);
+                    const idx = s.indexOf('::');
+                    if (idx >= 0) {
+                        return [s.slice(0, idx).replace(/_/g, '-'), s.slice(idx + 2)];
+                    }
+                    return [s.replace(/_/g, '-'), ''];
+                }
+                function record(inst, id, sig, cb) {
+                    if (!id) return id;
+                    const [signalId, detail] = parseSig(sig);
+                    let list = reg.get(inst);
+                    if (!list) {
+                        list = [];
+                        reg.set(inst, list);
+                    }
+                    list.push({ id, signalId, detail, func: cb });
+                    return id;
+                }
+                proto.connect = function connect(sig, cb) {
+                    const id = origConnect.call(this, sig, cb);
+                    return record(this, id, sig, cb);
+                };
+                proto.connect_after = function connect_after(sig, cb) {
+                    const id = origConnectAfter.call(this, sig, cb);
+                    return record(this, id, sig, cb);
+                };
+                proto.disconnect = function disconnect(id) {
+                    const list = reg.get(this);
+                    if (list) {
+                        const i = list.findIndex(e => e.id === id);
+                        if (i >= 0) list.splice(i, 1);
+                    }
+                    return origDisconnect.call(this, id);
+                };
+
+                // GObject.Object.prototype.connect_object(sig, cb, target, flags)
+                // Keeps `cb` alive only as long as `target` is alive (WeakMap keyed by `target`)
+                // so cyclic `cb.target = target` does not prevent GC of `target`.
+                const targetKeep = new WeakMap();
+                proto.connect_object = function connect_object(sig, cb, target, flags = 0) {
+                    if (typeof cb !== 'function') {
+                        throw new TypeError('connect_object callback must be a function');
+                    }
+                    const after = (flags & 1) !== 0;
+                    const swapped = (flags & 2) !== 0;
+                    if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
+                        return after ? this.connect_after(sig, cb) : this.connect(sig, cb);
+                    }
+                    let kept = targetKeep.get(target);
+                    if (!kept) {
+                        kept = [];
+                        targetKeep.set(target, kept);
+                    }
+                    kept.push(cb);
+                    const tRef = new WeakRef(target);
+                    const cRef = new WeakRef(cb);
+                    let id = 0;
+                    const wrapper = function(...args) {
+                        const t = tRef.deref();
+                        const f = cRef.deref();
+                        if (!t || !f) {
+                            if (id) {
+                                try { this.disconnect(id); } catch (_) {}
+                            }
+                            return undefined;
+                        }
+                        return swapped ? f.apply(t, args) : f.apply(this, args);
+                    };
+                    id = after ? this.connect_after(sig, wrapper) : this.connect(sig, wrapper);
+                    return id;
+                };
+            })"#,
+            "<gjs-signal-registry>",
+        )?;
+        let _ = ctx.call(&wrap_sig_registry, None, &[proto])?;
+
+        // GObject.Object.prototype.bind_property_full(sourceProp, target, targetProp, flags, toCb, fromCb)
+        let gi_bpf = self.clone();
+        let bind_prop_full_fn = ctx.make_function("bind_property_full", move |inv| {
+            let src_ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+            if inv.args.len() < 4 {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "bind_property_full requires at least 4 arguments".into(),
+                ));
+            }
+            let src_prop = inv.args[0].to_js_string()?;
+            let tgt_ptr = inv.ctx.get_native_ptr(&inv.args[1], CLASS_TAG_GOBJECT)?;
+            let tgt_prop = inv.args[2].to_js_string()?;
+            let flags = inv.args[3].as_f64().unwrap_or(0.0) as u32;
+            let to_cb_js = inv.args.get(4).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+            let from_cb_js = inv.args.get(5).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+
+            let (to_fn, to_ud, to_dest) = gi_bpf.make_bind_transform_cb(inv.ctx, to_cb_js);
+            let (from_fn, from_ud, from_dest) = gi_bpf.make_bind_transform_cb(inv.ctx, from_cb_js);
+            let c_sp = CString::new(src_prop).unwrap_or_default();
+            let c_tp = CString::new(tgt_prop).unwrap_or_default();
+            let b_ptr = unsafe {
+                gi_bridge_bind_property_full(
+                    src_ptr,
+                    c_sp.as_ptr(),
+                    tgt_ptr,
+                    c_tp.as_ptr(),
+                    flags,
+                    to_fn,
+                    to_ud,
+                    to_dest,
+                    from_fn,
+                    from_ud,
+                    from_dest,
+                )
+            };
+            if b_ptr.is_null() {
+                inv.ctx.null()
+            } else {
+                gi_bpf.wrap_gobject(inv.ctx, b_ptr, true)
+            }
+        })?;
+        proto.set_property("bind_property_full", &bind_prop_full_fn)?;
 
         // block_signal_handler / unblock_signal_handler
         let gi_blk = self.clone();
@@ -2869,6 +3086,7 @@ impl GiContextState {
                                 .borrow_mut()
                                 .class_protos_by_gtype
                                 .insert(gtype, sub_proto.clone().into_raw());
+                            let _ = self.install_gtype_property_accessors(ctx, &sub_proto, gtype);
                             return Ok(sub_proto);
                         }
                         self.inner
@@ -5361,6 +5579,104 @@ impl GiContextState {
         }
 
         // GJS per-class prototype overrides (lazy, zero startup cost until class is resolved)
+        if is_root_gobject {
+            let impl_fn = ctx.make_function("implements", |inv| {
+                let Some(cls_gt) = extract_gtype_from_js(&inv.this_val) else {
+                    return inv.ctx.make_bool(false);
+                };
+                let Some(iface_arg) = inv.args.first() else {
+                    return inv.ctx.make_bool(false);
+                };
+                let Some(iface_gt) = extract_gtype_from_js(iface_arg) else {
+                    return inv.ctx.make_bool(false);
+                };
+                inv.ctx.make_bool(unsafe { gi_bridge_gtype_is_a(cls_gt, iface_gt) })
+            })?;
+            let _ = ctor.set_property("implements", &impl_fn);
+
+            // Install bind_property_full AFTER GI methods so it overrides raw GI g_object_bind_property_full
+            let gi_bpf = self.clone();
+            let bind_prop_full_fn = ctx.make_function("bind_property_full", move |inv| {
+                let src_ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                if inv.args.len() < 4 {
+                    return Err(EngineError::Status(
+                        GjsStatus::ErrInvalidArg,
+                        "bind_property_full requires at least 4 arguments".into(),
+                    ));
+                }
+                let src_prop = inv.args[0].to_js_string()?;
+                let tgt_ptr = inv.ctx.get_native_ptr(&inv.args[1], CLASS_TAG_GOBJECT)?;
+                let tgt_prop = inv.args[2].to_js_string()?;
+                let flags = inv.args[3].as_f64().unwrap_or(0.0) as u32;
+                let to_cb_js = inv.args.get(4).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+                let from_cb_js = inv.args.get(5).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+
+                let (to_fn, to_ud, to_dest) = gi_bpf.make_bind_transform_cb(inv.ctx, to_cb_js);
+                let (from_fn, from_ud, from_dest) = gi_bpf.make_bind_transform_cb(inv.ctx, from_cb_js);
+                let c_sp = CString::new(src_prop).unwrap_or_default();
+                let c_tp = CString::new(tgt_prop).unwrap_or_default();
+                let b_ptr = unsafe {
+                    gi_bridge_bind_property_full(
+                        src_ptr,
+                        c_sp.as_ptr(),
+                        tgt_ptr,
+                        c_tp.as_ptr(),
+                        flags,
+                        to_fn,
+                        to_ud,
+                        to_dest,
+                        from_fn,
+                        from_ud,
+                        from_dest,
+                    )
+                };
+                if b_ptr.is_null() {
+                    inv.ctx.null()
+                } else {
+                    gi_bpf.wrap_gobject(inv.ctx, b_ptr, true)
+                }
+            })?;
+            let _ = proto.set_property("bind_property_full", &bind_prop_full_fn);
+        }
+        if namespace == "GObject" && obj_name == "BindingGroup" {
+            let gi_bg = self.clone();
+            let bind_full_fn = ctx.make_function("bind_full", move |inv| {
+                let grp_ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                if inv.args.len() < 4 {
+                    return Err(EngineError::Status(
+                        GjsStatus::ErrInvalidArg,
+                        "BindingGroup.bind_full requires at least 4 arguments".into(),
+                    ));
+                }
+                let src_prop = inv.args[0].to_js_string()?;
+                let tgt_ptr = inv.ctx.get_native_ptr(&inv.args[1], CLASS_TAG_GOBJECT)?;
+                let tgt_prop = inv.args[2].to_js_string()?;
+                let flags = inv.args[3].as_f64().unwrap_or(0.0) as u32;
+                let to_cb_js = inv.args.get(4).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+                let from_cb_js = inv.args.get(5).filter(|v| v.kind() == GjsValueKind::Function).cloned();
+                let (to_fn, to_ud, to_dest) = gi_bg.make_bind_transform_cb(inv.ctx, to_cb_js);
+                let (from_fn, from_ud, from_dest) = gi_bg.make_bind_transform_cb(inv.ctx, from_cb_js);
+                let c_sp = CString::new(src_prop).unwrap_or_default();
+                let c_tp = CString::new(tgt_prop).unwrap_or_default();
+                unsafe {
+                    gi_bridge_binding_group_bind_full(
+                        grp_ptr,
+                        c_sp.as_ptr(),
+                        tgt_ptr,
+                        c_tp.as_ptr(),
+                        flags,
+                        to_fn,
+                        to_ud,
+                        to_dest,
+                        from_fn,
+                        from_ud,
+                        from_dest,
+                    );
+                }
+                inv.ctx.undefined()
+            })?;
+            let _ = proto.set_property("bind_full", &bind_full_fn);
+        }
         if namespace == "Gio"
             && (obj_name == "ActionMap"
                 || obj_name == "SimpleActionGroup"
@@ -6593,6 +6909,93 @@ impl GiContextState {
         };
         set_fn_meta(ctx, &final_fn, &js_sym_name, js_len);
         Ok(final_fn)
+    }
+
+    fn make_bind_transform_cb(
+        &self,
+        ctx: &EngineContext,
+        cb_opt: Option<JsValue>,
+    ) -> (Option<GiBridgeBindTransformFn>, *mut c_void, Option<GiBridgeDestroyFn>) {
+        let Some(cb_fn) = cb_opt else {
+            return (None, std::ptr::null_mut(), None);
+        };
+        struct BindCbState {
+            ctx_weak: WeakEngineContext,
+            gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+            cb_handle: GjsValueHandle,
+        }
+        impl Drop for BindCbState {
+            fn drop(&mut self) {
+                if let Some(ctx) = self.ctx_weak.upgrade() {
+                    unsafe {
+                        (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
+                    }
+                }
+            }
+        }
+        unsafe extern "C" fn bind_trampoline(
+            ud: *mut c_void,
+            binding_ptr: *mut c_void,
+            from_val: *const GiBridgeVal,
+            out_to_val: *mut GiBridgeVal,
+        ) -> bool {
+            if ud.is_null() || from_val.is_null() || out_to_val.is_null() {
+                return false;
+            }
+            let st = &*(ud as *const BindCbState);
+            let Some(ctx) = st.ctx_weak.upgrade() else {
+                return false;
+            };
+            let Some(gi_inner) = st.gi_weak.upgrade() else {
+                return false;
+            };
+            let gi = GiContextState { inner: gi_inner };
+            let Ok(cb_js) = ctx.wrap_retained(st.cb_handle) else {
+                return false;
+            };
+            let binding_js = gi
+                .wrap_gobject(&ctx, binding_ptr, true)
+                .unwrap_or_else(|_| ctx.null().unwrap());
+            let Ok(from_js) = gi.bridge_val_to_js(&ctx, &*from_val) else {
+                return false;
+            };
+            let Ok(res) = ctx.call(&cb_js, None, &[&binding_js, &from_js]) else {
+                return false;
+            };
+            let _ = ctx.drain_microtasks();
+            if res.kind() == GjsValueKind::Array && res.array_length().unwrap_or(0) >= 2 {
+                let ok_flag = res
+                    .array_get(0)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !ok_flag {
+                    return false;
+                }
+                if let Ok(to_js) = res.array_get(1) {
+                    if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&to_js) {
+                        if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                            bv.str_val = gi_bridge_strdup(bv.str_val);
+                            bv.owned = true;
+                        }
+                        *out_to_val = bv;
+                        drop(keep);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        unsafe extern "C" fn bind_destroy(ud: *mut c_void) {
+            if !ud.is_null() {
+                drop(Box::from_raw(ud as *mut BindCbState));
+            }
+        }
+        let ud = Box::into_raw(Box::new(BindCbState {
+            ctx_weak: ctx.downgrade(),
+            gi_weak: Rc::downgrade(&self.inner),
+            cb_handle: cb_fn.into_raw(),
+        })) as *mut c_void;
+        (Some(bind_trampoline), ud, Some(bind_destroy))
     }
 
     fn make_async_ready_cb(&self, ctx: &EngineContext, cb_fn: JsValue) -> *mut c_void {
@@ -7909,26 +8312,103 @@ impl GiContextState {
             let _ = ctx.call(&install_builtin_gtypes, None, &[gobj]);
         }
 
-        for (sig_helper_name, action) in [
-            ("signal_handlers_disconnect_by_func", "disconnect any signal on it"),
-            ("signal_handlers_block_by_func", "block any signal on it"),
-            ("signal_handlers_unblock_by_func", "unblock any signal on it"),
-            ("signal_handler_find", "find any signal on it"),
-            ("signal_handlers_disconnect_matched", "disconnect any signal on it"),
-            ("signal_handlers_block_matched", "block any signal on it"),
-            ("signal_handlers_unblock_matched", "unblock any signal on it"),
-        ] {
-            let gi_sh = self.clone();
-            let f_sh = ctx.make_function(sig_helper_name, move |inv| {
-                if let Some(inst) = inv.args.first() {
-                    if let Ok(ptr) = inv.ctx.get_native_ptr(inst, CLASS_TAG_GOBJECT) {
-                        gi_sh.warn_if_disposed(ptr, action);
-                    }
+        let gi_sh_warn = self.clone();
+        let warn_disp_sig = ctx.make_function("__gjs_warn_disposed_sig", move |inv| {
+            if let (Some(inst), Some(act)) = (inv.args.first(), inv.args.get(1)) {
+                if let Ok(ptr) = inv.ctx.get_native_ptr(inst, CLASS_TAG_GOBJECT) {
+                    let act_s = act.to_js_string().unwrap_or_else(|_| "access signals on it".into());
+                    let st = gi_sh_warn.warn_if_disposed(ptr, &act_s);
+                    return inv.ctx.make_bool(st != DisposedState::Alive);
                 }
-                inv.ctx.make_i32(0)
-            })?;
-            gobj.set_property(sig_helper_name, &f_sh)?;
-        }
+            }
+            inv.ctx.make_bool(false)
+        })?;
+        let install_sig_matchers = ctx.eval_script(
+            r#"(function(GObject, warnDisposed) {
+                const regSym = Symbol.for('gjs.signal_registry');
+                function getList(inst) {
+                    const reg = globalThis[regSym];
+                    return reg ? reg.get(inst) : null;
+                }
+                function matches(entry, spec) {
+                    if (!spec || typeof spec !== 'object') return false;
+                    if (spec.signalId !== undefined) {
+                        const want = String(spec.signalId).replace(/_/g, '-');
+                        if (entry.signalId !== want) return false;
+                    }
+                    if (spec.detail !== undefined) {
+                        if (entry.detail !== String(spec.detail)) return false;
+                    }
+                    if (spec.func !== undefined) {
+                        if (entry.func !== spec.func) return false;
+                    }
+                    return true;
+                }
+                GObject.signal_handler_find = function signal_handler_find(inst, spec) {
+                    if (warnDisposed(inst, 'find any signal on it')) return 0;
+                    const list = getList(inst);
+                    if (!list) return 0;
+                    for (const e of list) {
+                        if (matches(e, spec)) return e.id;
+                    }
+                    return 0;
+                };
+                GObject.signal_handlers_block_matched = function signal_handlers_block_matched(inst, spec) {
+                    if (warnDisposed(inst, 'block any signal on it')) return 0;
+                    const list = getList(inst);
+                    if (!list) return 0;
+                    let n = 0;
+                    for (const e of list.slice()) {
+                        if (matches(e, spec)) {
+                            inst.block_signal_handler(e.id);
+                            n++;
+                        }
+                    }
+                    return n;
+                };
+                GObject.signal_handlers_unblock_matched = function signal_handlers_unblock_matched(inst, spec) {
+                    if (warnDisposed(inst, 'unblock any signal on it')) return 0;
+                    const list = getList(inst);
+                    if (!list) return 0;
+                    let n = 0;
+                    for (const e of list.slice()) {
+                        if (matches(e, spec)) {
+                            inst.unblock_signal_handler(e.id);
+                            n++;
+                        }
+                    }
+                    return n;
+                };
+                GObject.signal_handlers_disconnect_matched = function signal_handlers_disconnect_matched(inst, spec) {
+                    if (warnDisposed(inst, 'disconnect any signal on it')) return 0;
+                    const list = getList(inst);
+                    if (!list) return 0;
+                    let n = 0;
+                    for (const e of list.slice()) {
+                        if (matches(e, spec)) {
+                            inst.disconnect(e.id);
+                            n++;
+                        }
+                    }
+                    return n;
+                };
+                GObject.signal_handlers_block_by_func = function signal_handlers_block_by_func(inst, func) {
+                    return GObject.signal_handlers_block_matched(inst, { func });
+                };
+                GObject.signal_handlers_unblock_by_func = function signal_handlers_unblock_by_func(inst, func) {
+                    return GObject.signal_handlers_unblock_matched(inst, { func });
+                };
+                GObject.signal_handlers_disconnect_by_func = function signal_handlers_disconnect_by_func(inst, func) {
+                    return GObject.signal_handlers_disconnect_matched(inst, { func });
+                };
+                GObject.signal_handlers_disconnect_by_data = function signal_handlers_disconnect_by_data() {
+                    throw new Error('GObject.signal_handlers_disconnect_by_data is not supported in GJS');
+                };
+                GObject.gtypeNameBasedOnJSPath = false;
+            })"#,
+            "<gjs-signal-matchers>",
+        )?;
+        let _ = ctx.call(&install_sig_matchers, None, &[gobj, &warn_disp_sig])?;
 
         // Standard GJS GObject fundamental type aliases (e.g. GObject.VoidType, GObject.Int, etc.)
         let gobj_aliases: &[(&str, u64)] = unsafe {
@@ -8175,23 +8655,54 @@ impl GiContextState {
 
         let gi_ovr = self.clone();
         let ps_override = ctx.make_function("override", move |inv| {
+            if inv.args.len() < 2 {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrInvalidArg,
+                    "GObject.ParamSpec.override requires (name, targetClass)".into(),
+                ));
+            }
+            let pname = inv.args[0].to_js_string()?;
+            let target_gt = extract_gtype_from_js(&inv.args[1]).unwrap_or(0);
+            let c_pname = CString::new(pname.as_str()).unwrap_or_default();
+            let raw_ps = if target_gt != 0 {
+                unsafe { gi_bridge_gobject_find_raw_pspec(target_gt, c_pname.as_ptr()) }
+            } else {
+                std::ptr::null_mut()
+            };
+            if raw_ps.is_null() {
+                return Err(EngineError::Status(
+                    GjsStatus::ErrException,
+                    format!("No property '{pname}' to override on target type"),
+                ));
+            }
+            let vt = unsafe { gi_bridge_pspec_get_value_type(raw_ps) };
+            let fl = unsafe { gi_bridge_pspec_get_flags(raw_ps) };
+            let mut def_bval = GiBridgeVal::default();
+            let def_js = if unsafe { gi_bridge_pspec_get_default_value(raw_ps, &mut def_bval) } {
+                let jv = gi_ovr.bridge_val_to_js(inv.ctx, &def_bval)?;
+                if def_bval.owned || def_bval.tag == GiBridgeValTag::Boxed {
+                    unsafe { gi_bridge_val_clear(&mut def_bval) };
+                }
+                jv
+            } else {
+                inv.ctx.null()?
+            };
+            unsafe { gi_bridge_pspec_unref(raw_ps) };
+
             let obj = inv.ctx.make_object()?;
             if let Ok(p) = inv.ctx.wrap_retained(ps_proto_h) {
                 let _ = inv.ctx.set_prototype(&obj, &p);
             }
-            if inv.args.len() >= 2 {
-                obj.set_property("name", &inv.args[0])?;
-                obj.set_property("nick", &inv.args[0])?;
-                obj.set_property("_nick", &inv.args[0])?;
-                obj.set_property("blurb", &inv.ctx.make_string("")?)?;
-                obj.set_property("_blurb", &inv.ctx.make_string("")?)?;
-                obj.set_property("flags", &inv.ctx.make_i32(3)?)?;
-                obj.set_property("__override_target", &inv.args[1])?;
-            }
-            obj.set_property(
-                "value_type",
-                &gi_ovr.wrap_gtype(inv.ctx, unsafe { gi_bridge_gtype_none() })?,
-            )?;
+            obj.set_property("name", &inv.args[0])?;
+            obj.set_property("nick", &inv.args[0])?;
+            obj.set_property("_nick", &inv.args[0])?;
+            obj.set_property("blurb", &inv.ctx.make_string("")?)?;
+            obj.set_property("_blurb", &inv.ctx.make_string("")?)?;
+            obj.set_property("flags", &inv.ctx.make_f64(fl as f64)?)?;
+            obj.set_property("default_value", &def_js)?;
+            obj.set_property("__override_target", &inv.args[1])?;
+            obj.set_property("__is_override", &inv.ctx.make_bool(true)?)?;
+            obj.set_property("value_type", &gi_ovr.wrap_gtype(inv.ctx, vt)?)?;
             Ok(obj)
         })?;
         ps.set_property("override", &ps_override)?;
@@ -8497,31 +9008,54 @@ impl GiContextState {
                     }
                 })
                 .collect();
+            static ANON_GTYPE_SEQ: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(1);
             let mut type_name = if sanitized_name.is_empty() {
-                "Gjs_AnonymousSubclass".to_string()
+                let id = ANON_GTYPE_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("Gjs_AnonymousSubclass_{id}")
             } else {
                 format!("Gjs_{sanitized_name}")
             };
 
-            // Determine parent GType from prototype chain (and detect `extends GObject.Interface`)
+            // Determine parent GType from direct superclass (must have own `$gtype` and derive
+            // from GObject.Object or GObject.Interface, matching GNOME GJS `registerClass`).
             let gtype_interface = unsafe { gi_bridge_gtype_interface() };
-            let mut parent_gtype = unsafe { gi_bridge_gtype_object() };
-            if let Ok(proto) = klass.get_property("prototype") {
-                if let Ok(parent_proto) = inv.ctx.get_prototype(&proto) {
-                    if let Ok(parent_ctor) = parent_proto.get_property("constructor") {
-                        if let Some(gt) = extract_gtype_from_js(&parent_ctor) {
-                            if gt > 0 {
-                                parent_gtype = gt;
-                            }
+            let gtype_object = unsafe { gi_bridge_gtype_object() };
+            let mut parent_gtype = 0u64;
+            if let Ok(parent_ctor) = inv.ctx.get_prototype(&klass) {
+                let has_own_gt = inv
+                    .ctx
+                    .eval_script(
+                        "(function(c) { return !!(c && Object.prototype.hasOwnProperty.call(c, '$gtype')); })",
+                        "<gjs-reg-parent-gt>",
+                    )
+                    .and_then(|f| inv.ctx.call(&f, None, &[&parent_ctor]))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if has_own_gt {
+                    if let Some(gt) = extract_gtype_from_js(&parent_ctor) {
+                        if gt == gtype_interface
+                            || unsafe { gi_bridge_gtype_is_a(gt, gtype_object) }
+                        {
+                            parent_gtype = gt;
                         }
                     }
                 }
             }
+            if parent_gtype == 0 {
+                let ptr_hex = format!("0x{:x}", klass.raw() as usize);
+                return Err(EngineError::Status(
+                    GjsStatus::ErrType,
+                    format!("Object {ptr_hex} is not a subclass of GObject_Object, it's a Object"),
+                ));
+            }
             let is_ginterface = parent_gtype == gtype_interface;
 
+            let mut type_flags: u32 = 0;
             let mut prop_c_strings: Vec<(CString, CString, CString, Option<CString>)> = Vec::new();
             let mut prop_defs: Vec<GiBridgePropDef> = Vec::new();
             let mut jsobj_specs: Vec<(String, bool, bool)> = Vec::new();
+            let mut auto_prop_meta: Vec<(String, u32, bool, JsValue)> = Vec::new();
             let mut sig_c_names: Vec<CString> = Vec::new();
             let mut sig_param_vecs: Vec<Vec<u64>> = Vec::new();
             let mut sig_defs: Vec<GiBridgeSignalDef> = Vec::new();
@@ -8535,6 +9069,11 @@ impl GiContextState {
             let mut internal_child_names: Vec<String> = Vec::new();
 
             if let Some(meta) = meta_opt {
+                if let Ok(tf) = meta.get_property("GTypeFlags") {
+                    if let Ok(v) = tf.as_f64() {
+                        type_flags = v as u32;
+                    }
+                }
                 if let Ok(tn) = meta.get_property("GTypeName") {
                     if tn.kind() == GjsValueKind::String {
                         let raw_tn = tn.as_string()?;
@@ -8708,10 +9247,16 @@ impl GiContextState {
                                 .get_property("__is_jsobject")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
+                            let kebab_name = to_kebab_case(&pname);
                             if is_jsobj {
                                 let readable = (flags & 1) != 0;
                                 let writable = (flags & 2) != 0 && (flags & 8) == 0;
-                                jsobj_specs.push((to_kebab_case(&pname), readable, writable));
+                                jsobj_specs.push((kebab_name.clone(), readable, writable));
+                            } else {
+                                let def_for_auto = spec
+                                    .get_property("default_value")
+                                    .unwrap_or_else(|_| inv.ctx.null().unwrap());
+                                auto_prop_meta.push((kebab_name, flags, is_jsobj, def_for_auto));
                             }
                             let js_to_i64_for_gtype = |val_opt: Option<&JsValue>, gt: u64, fallback: i64| -> i64 {
                                 let Some(v) = val_opt else { return fallback };
@@ -8786,11 +9331,75 @@ impl GiContextState {
                 }
                 if let Ok(sigs_obj) = meta.get_property("Signals") {
                     if sigs_obj.kind() == GjsValueKind::Object {
+                        struct ClassHandlerState {
+                            ctx_weak: WeakEngineContext,
+                            gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+                            method_name: String,
+                        }
+                        unsafe extern "C" fn class_handler_trampoline(
+                            ud: *mut c_void,
+                            params: *const GiBridgeVal,
+                            n_params: usize,
+                            out_ret: *mut GiBridgeVal,
+                        ) {
+                            if ud.is_null() || params.is_null() || n_params == 0 {
+                                return;
+                            }
+                            let st = &*(ud as *const ClassHandlerState);
+                            let Some(ctx) = st.ctx_weak.upgrade() else { return };
+                            let Some(gi_inner) = st.gi_weak.upgrade() else { return };
+                            let gi = GiContextState { inner: gi_inner };
+                            let slice = std::slice::from_raw_parts(params, n_params);
+                            let Ok(this_js) = gi.bridge_val_to_js(&ctx, &slice[0]) else { return };
+                            let Ok(method_val) = this_js.get_property(&st.method_name) else { return };
+                            let Ok(Some(callable)) = gi.normalize_callable(&ctx, &method_val) else { return };
+                            let mut js_args = Vec::with_capacity(n_params.saturating_sub(1));
+                            for bv in &slice[1..] {
+                                if let Ok(v) = gi.bridge_val_to_js(&ctx, bv) {
+                                    js_args.push(v);
+                                }
+                            }
+                            let arg_refs: Vec<&JsValue> = js_args.iter().collect();
+                            if let Ok(res) = ctx.call(&callable, Some(&this_js), &arg_refs) {
+                                let _ = ctx.drain_microtasks();
+                                if !out_ret.is_null() && !res.is_undefined() {
+                                    let expected_gt = (*out_ret).gtype_val;
+                                    let jsobj_gt = gi_bridge_gtype_jsobject();
+                                    if expected_gt == jsobj_gt {
+                                        if res.is_null() {
+                                            (*out_ret).tag = GiBridgeValTag::Pointer;
+                                            (*out_ret).ptr_val = std::ptr::null_mut();
+                                        } else if matches!(
+                                            res.kind(),
+                                            GjsValueKind::Object | GjsValueKind::Function | GjsValueKind::Array
+                                        ) {
+                                            (*out_ret).tag = GiBridgeValTag::Pointer;
+                                            (*out_ret).ptr_val = (res.into_raw() as usize) as *mut c_void;
+                                        }
+                                    } else if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&res) {
+                                        if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                            bv.str_val = gi_bridge_strdup(bv.str_val);
+                                            bv.owned = true;
+                                        }
+                                        *out_ret = bv;
+                                        drop(keep);
+                                    }
+                                }
+                            }
+                        }
+                        unsafe extern "C" fn class_handler_destroy(ud: *mut c_void) {
+                            if !ud.is_null() {
+                                drop(Box::from_raw(ud as *mut ClassHandlerState));
+                            }
+                        }
+
                         let keys = inv.ctx.own_keys(&sigs_obj)?;
                         for k in keys {
                             let sdesc = sigs_obj.get_property(&k)?;
                             let mut ptypes = Vec::new();
                             let mut rtype = unsafe { gi_bridge_gtype_none() };
+                            let mut sflags: u32 = 0;
+                            let mut saccum: u32 = 0;
                             if sdesc.kind() == GjsValueKind::Object {
                                 if let Ok(pt_arr) = sdesc.get_property("param_types") {
                                     if pt_arr.kind() == GjsValueKind::Array {
@@ -8807,7 +9416,23 @@ impl GiContextState {
                                         rtype = gt;
                                     }
                                 }
+                                if let Ok(fl_v) = sdesc.get_property("flags") {
+                                    if let Ok(f) = fl_v.as_f64() {
+                                        sflags = f as u32;
+                                    }
+                                }
+                                if let Ok(ac_v) = sdesc.get_property("accumulator") {
+                                    if let Ok(a) = ac_v.as_f64() {
+                                        saccum = a as u32;
+                                    }
+                                }
                             }
+                            let method_name = format!("on_{}", k.replace('-', "_"));
+                            let ch_ud = Box::into_raw(Box::new(ClassHandlerState {
+                                ctx_weak: inv.ctx.downgrade(),
+                                gi_weak: Rc::downgrade(&gi_reg.inner),
+                                method_name,
+                            })) as *mut c_void;
                             sig_c_names.push(CString::new(k).unwrap_or_default());
                             sig_param_vecs.push(ptypes);
                             sig_defs.push(GiBridgeSignalDef {
@@ -8815,6 +9440,11 @@ impl GiContextState {
                                 return_gtype: rtype,
                                 param_gtypes: std::ptr::null(),
                                 n_params: 0,
+                                flags: sflags,
+                                accumulator: saccum,
+                                class_handler: class_handler_trampoline as *mut c_void,
+                                class_userdata: ch_ud,
+                                class_destroy: class_handler_destroy as *mut c_void,
                             });
                         }
                     }
@@ -9017,12 +9647,50 @@ impl GiContextState {
             let mut vfunc_c_names: Vec<CString> = Vec::new();
             let mut vfunc_defs: Vec<GiBridgeVFuncDef> = Vec::new();
             if !is_ginterface {
+                let get_names = inv.ctx.eval_script(
+                    "(function(o) { return Object.getOwnPropertyNames(o); })",
+                    "<gjs-vfunc-own-names>",
+                )?;
+                // Validate static `vfunc_*` definitions on `klass` (must exist AND be static)
+                if let Ok(static_names_arr) = inv.ctx.call(&get_names, None, &[&klass]) {
+                    let slen = static_names_arr.array_length().unwrap_or(0);
+                    for idx in 0..slen {
+                        let Ok(kv) = static_names_arr.array_get(idx) else { continue };
+                        let Ok(k) = kv.as_string() else { continue };
+                        if let Some(vname) = k.strip_prefix("vfunc_") {
+                            if vname.is_empty() {
+                                continue;
+                            }
+                            let c_vn = CString::new(vname).unwrap_or_default();
+                            let mut exists = false;
+                            let mut is_static = false;
+                            unsafe {
+                                gi_bridge_gtype_is_vfunc_static(
+                                    parent_gtype,
+                                    if iface_gtypes.is_empty() { std::ptr::null() } else { iface_gtypes.as_ptr() },
+                                    iface_gtypes.len(),
+                                    c_vn.as_ptr(),
+                                    &mut exists,
+                                    &mut is_static,
+                                );
+                            }
+                            if !exists {
+                                return Err(EngineError::Status(
+                                    GjsStatus::ErrException,
+                                    format!("Static virtual function vfunc_{vname} does not exist on {type_name}"),
+                                ));
+                            }
+                            if !is_static {
+                                return Err(EngineError::Status(
+                                    GjsStatus::ErrException,
+                                    format!("Found static definition of non-static virtual function vfunc_{vname}"),
+                                ));
+                            }
+                        }
+                    }
+                }
                 if let Ok(proto) = klass.get_property("prototype") {
                     // Use Object.getOwnPropertyNames(proto) because ES6 class methods are non-enumerable!
-                    let get_names = inv.ctx.eval_script(
-                        "(function(o) { return Object.getOwnPropertyNames(o); })",
-                        "<gjs-vfunc-own-names>",
-                    )?;
                     if let Ok(names_arr) = inv.ctx.call(&get_names, None, &[&proto]) {
                         let len = names_arr.array_length().unwrap_or(0);
                         for idx in 0..len {
@@ -9031,6 +9699,25 @@ impl GiContextState {
                             if let Some(vname) = k.strip_prefix("vfunc_") {
                                 if vname.is_empty() {
                                     continue;
+                                }
+                                let c_vn = CString::new(vname).unwrap_or_default();
+                                let mut exists = false;
+                                let mut is_static = false;
+                                unsafe {
+                                    gi_bridge_gtype_is_vfunc_static(
+                                        parent_gtype,
+                                        if iface_gtypes.is_empty() { std::ptr::null() } else { iface_gtypes.as_ptr() },
+                                        iface_gtypes.len(),
+                                        c_vn.as_ptr(),
+                                        &mut exists,
+                                        &mut is_static,
+                                    );
+                                }
+                                if exists && is_static {
+                                    return Err(EngineError::Status(
+                                        GjsStatus::ErrException,
+                                        format!("Found non-static definition of static virtual function vfunc_{vname}"),
+                                    ));
                                 }
                                 if let Ok(val) = proto.get_property(&k) {
                                     if let Ok(Some(callable)) = gi_reg.normalize_callable(inv.ctx, &val) {
@@ -9144,6 +9831,7 @@ impl GiContextState {
                     gi_bridge_register_gtype_vfuncs(
                         c_tname.as_ptr(),
                         parent_gtype,
+                        type_flags,
                         if prop_defs.is_empty() {
                             std::ptr::null()
                         } else {
@@ -9185,6 +9873,12 @@ impl GiContextState {
             drop(tmpl_bytes_vec);
             if gtype == 0 {
                 let msg = unsafe { take_c_err(err) };
+                if let Ok(err_ctor) = inv.ctx.eval_script("(function(m) { return new Error(m); })", "<gjs-reg-err>") {
+                    if let Ok(err_obj) = inv.ctx.call(&err_ctor, None, &[&inv.ctx.make_string(&msg)?]) {
+                        let (_, sentinel_fn) = gi_reg.ensure_throw_helpers(inv.ctx)?;
+                        return inv.ctx.call(&sentinel_fn, None, &[&err_obj]);
+                    }
+                }
                 return Err(EngineError::Status(GjsStatus::ErrException, msg));
             }
 
@@ -9263,27 +9957,175 @@ impl GiContextState {
                         .borrow_mut()
                         .class_protos_by_gtype
                         .insert(gtype, proto.clone().into_raw());
+
+                    // Normalize JS-defined & auto-generated property accessors across snake/camel/kebab aliases
+                    // BEFORE `install_gtype_property_accessors` runs.
+                    if !auto_prop_meta.is_empty() {
+                        let norm_props_fn = inv.ctx.eval_script(
+                            r#"(function(proto, kebab, snake, camel, flags, defaultVal) {
+                                const readable = (flags & 1) !== 0;
+                                const writable = (flags & 2) !== 0;
+                                const constructOnly = (flags & 8) !== 0;
+                                const aliases = [kebab];
+                                if (snake !== kebab) aliases.push(snake);
+                                if (camel !== kebab && camel !== snake) aliases.push(camel);
+
+                                let userGet = null;
+                                let userSet = null;
+                                for (const a of aliases) {
+                                    const d = Object.getOwnPropertyDescriptor(proto, a);
+                                    if (d) {
+                                        if (typeof d.get === 'function' && !d.get.__gjs_gi_accessor && !userGet) {
+                                            userGet = d.get;
+                                        }
+                                        if (typeof d.set === 'function' && !d.set.__gjs_gi_accessor && !userSet) {
+                                            userSet = d.set;
+                                        }
+                                    }
+                                }
+                                if (userGet) {
+                                    Object.defineProperty(proto, Symbol.for('gjs.user_prop_get.' + kebab), {
+                                        value: userGet,
+                                        writable: true,
+                                        configurable: true,
+                                        enumerable: false,
+                                    });
+                                }
+                                if (userSet) {
+                                    Object.defineProperty(proto, Symbol.for('gjs.user_prop_set.' + kebab), {
+                                        value: userSet,
+                                        writable: true,
+                                        configurable: true,
+                                        enumerable: false,
+                                    });
+                                }
+
+                                let finalGet = null;
+                                let finalSet = null;
+
+                                if (userGet || userSet) {
+                                    // User defined at least one accessor -> copy across all aliases & enforce rules
+                                    if (userGet) {
+                                        finalGet = userGet;
+                                    } else if (readable) {
+                                        finalGet = function() {
+                                            throw new Error(`Property '${kebab}' has no getter defined`);
+                                        };
+                                        finalGet.__gjs_gi_accessor = true;
+                                    }
+                                    if (constructOnly) {
+                                        finalSet = function() {
+                                            // CONSTRUCT_ONLY: ignore post-construction JS writes (construct-time
+                                            // sets invoke the saved userSet via dyn_prop_set_trampoline).
+                                        };
+                                        finalSet.__gjs_gi_accessor = true;
+                                    } else if (userSet) {
+                                        finalSet = userSet;
+                                    } else if (writable) {
+                                        finalSet = function() {
+                                            throw new Error(`Property '${kebab}' has no setter defined`);
+                                        };
+                                        finalSet.__gjs_gi_accessor = true;
+                                    }
+                                } else {
+                                    // Neither getter nor setter defined by user
+                                    if (readable && !writable) {
+                                        finalGet = function() {
+                                            throw new Error(`Readonly property '${kebab}' has no getter defined`);
+                                        };
+                                        finalGet.__gjs_gi_accessor = true;
+                                    } else if (writable && !readable) {
+                                        finalSet = function() {
+                                            throw new Error(`Writeonly property '${kebab}' has no setter defined`);
+                                        };
+                                        finalSet.__gjs_gi_accessor = true;
+                                    } else if (readable && writable) {
+                                        // Auto-generated READWRITE accessors backed by C GObject property storage
+                                        // with change-only notify tracking via WeakMap.
+                                        const lastVals = new WeakMap();
+                                        finalGet = function() {
+                                            const v = this.get_property(kebab);
+                                            return v === undefined ? defaultVal : v;
+                                        };
+                                        finalGet.__gjs_gi_accessor = true;
+                                        if (constructOnly) {
+                                            finalSet = function() {};
+                                            finalSet.__gjs_gi_accessor = true;
+                                        } else {
+                                            finalSet = function(v) {
+                                                if (lastVals.has(this) && lastVals.get(this) === v) {
+                                                    return;
+                                                }
+                                                lastVals.set(this, v);
+                                                this.set_property(kebab, v);
+                                            };
+                                            finalSet.__gjs_gi_accessor = true;
+                                        }
+                                    }
+                                }
+
+                                if (finalGet || finalSet) {
+                                    const desc = { configurable: true, enumerable: true };
+                                    if (finalGet) desc.get = finalGet;
+                                    if (finalSet) desc.set = finalSet;
+                                    for (const a of aliases) {
+                                        Object.defineProperty(proto, a, desc);
+                                    }
+                                }
+                            })"#,
+                            "<gjs-normalize-dyn-props>",
+                        )?;
+                        for (kebab, flags, _is_jsobj, def_val) in auto_prop_meta {
+                            let snake = kebab_to_snake(&kebab);
+                            let camel = kebab_to_camel(&kebab);
+                            let _ = inv.ctx.call(
+                                &norm_props_fn,
+                                None,
+                                &[
+                                    &proto,
+                                    &inv.ctx.make_string(&kebab)?,
+                                    &inv.ctx.make_string(&snake)?,
+                                    &inv.ctx.make_string(&camel)?,
+                                    &inv.ctx.make_f64(flags as f64)?,
+                                    &def_val,
+                                ],
+                            );
+                        }
+                    }
+
                     gi_reg.install_gtype_property_accessors(inv.ctx, &proto, gtype)?;
 
-                    // Copy methods from implemented interfaces in REVERSE order so the last
-                    // interface in `Implements: [A, B]` takes precedence (matching GJS semantics).
+                    // Copy methods AND static methods from implemented interfaces in REVERSE order
+                    // so the last interface in `Implements: [A, B]` takes precedence (matching GJS).
                     if !iface_ctors.is_empty() {
                         let copy_iface_methods = inv.ctx.eval_script(
-                            r#"(function(targetProto, ifaceCtor) {
+                            r#"(function(targetCtor, targetProto, ifaceCtor) {
                                 const iproto = ifaceCtor && ifaceCtor.prototype;
-                                if (!iproto) return;
-                                for (const key of Reflect.ownKeys(iproto)) {
-                                    if (key === 'constructor' || key === '_init') continue;
-                                    if (!(key in targetProto)) {
-                                        const desc = Object.getOwnPropertyDescriptor(iproto, key);
-                                        if (desc) Object.defineProperty(targetProto, key, desc);
+                                if (iproto) {
+                                    for (const key of Reflect.ownKeys(iproto)) {
+                                        if (key === 'constructor' || key === '_init') continue;
+                                        if (!(key in targetProto)) {
+                                            const desc = Object.getOwnPropertyDescriptor(iproto, key);
+                                            if (desc) Object.defineProperty(targetProto, key, desc);
+                                        }
+                                    }
+                                }
+                                if (ifaceCtor) {
+                                    for (const key of Object.getOwnPropertyNames(ifaceCtor)) {
+                                        if (key === 'prototype' || key === 'name' || key === 'length' || key === '$gtype' || key === 'toString') continue;
+                                        if (!(key in targetCtor)) {
+                                            const desc = Object.getOwnPropertyDescriptor(ifaceCtor, key);
+                                            if (desc && typeof desc.value === 'function') {
+                                                Object.defineProperty(targetCtor, key, desc);
+                                            }
+                                        }
                                     }
                                 }
                             })"#,
                             "<gjs-copy-iface-methods>",
                         )?;
                         for ict in iface_ctors.iter().rev() {
-                            let _ = inv.ctx.call(&copy_iface_methods, None, &[&proto, ict]);
+                            let _ = inv.ctx.call(&copy_iface_methods, None, &[&klass, &proto, ict]);
                         }
                     }
                 }
@@ -9435,6 +10277,8 @@ impl GiContextState {
             }
             Ok(klass)
         })?;
+        let (wrap_reg_fn, _) = self.ensure_throw_helpers(ctx)?;
+        let reg_fn = ctx.call(&wrap_reg_fn, None, &[&reg_fn])?;
         gobj.set_property("registerClass", &reg_fn)?;
 
         // Install GNOME 45–49 GObject helpers: GObject.NotImplementedError and static-symbol
@@ -9485,6 +10329,7 @@ impl GiContextState {
                         const own = (sym) => Object.prototype.hasOwnProperty.call(klass, sym);
                         const hasSymMeta =
                             own(symGTypeName) ||
+                            own(symGTypeFlags) ||
                             own(symProperties) ||
                             own(symSignals) ||
                             own(symInterfaces) ||
@@ -9497,6 +10342,8 @@ impl GiContextState {
                             if (!meta) meta = {};
                             if (meta.GTypeName === undefined && own(symGTypeName))
                                 meta.GTypeName = klass[symGTypeName];
+                            if (meta.GTypeFlags === undefined && own(symGTypeFlags))
+                                meta.GTypeFlags = klass[symGTypeFlags];
                             if (meta.Properties === undefined && own(symProperties))
                                 meta.Properties = klass[symProperties];
                             if (meta.Signals === undefined && own(symSignals))
@@ -9513,6 +10360,27 @@ impl GiContextState {
                                 meta.InternalChildren = klass[symGtkInternalChildren];
                             if (meta.CssName === undefined && own(symGtkCssName))
                                 meta.CssName = klass[symGtkCssName];
+                        }
+                        if (GObject.gtypeNameBasedOnJSPath && (!meta || meta.GTypeName === undefined)) {
+                            const stack = String(new Error().stack || '');
+                            let pathPart = '';
+                            for (const line of stack.split('\n')) {
+                                if (line.includes('<gjs-')) continue;
+                                const matches = Array.from(line.matchAll(/file:\/\/([^:),\s]+)/g));
+                                if (matches.length > 0) {
+                                    const rawPath = matches[matches.length - 1][1];
+                                    let p = rawPath.replace(/\.m?js$/, '');
+                                    const parts = p.split('/').filter(Boolean);
+                                    const tail = parts.slice(-2).join('_');
+                                    pathPart = tail.replace(/[^a-zA-Z0-9+_-]/g, '_');
+                                    break;
+                                }
+                            }
+                            if (pathPart) {
+                                if (!meta) meta = {};
+                                const cname = (klass.name || 'AnonymousSubclass').replace(/[^a-zA-Z0-9+_-]/g, '_');
+                                meta.GTypeName = `Gjs_${pathPart}_${cname}`;
+                            }
                         }
                     }
                     return meta ? nativeRegisterClass(meta, klass) : nativeRegisterClass(klass);
@@ -11379,6 +12247,7 @@ mod tests {
 
                 const SubModel = GObject.registerClass({{
                     GTypeName: 'TestVFuncSubModel_{suffix}',
+                    Implements: [Gio.ListModel],
                 }}, class SubModel extends BaseModel {{
                     _init() {{
                         super._init();

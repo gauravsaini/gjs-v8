@@ -105,6 +105,11 @@ pub struct GiBridgeSignalDef {
     pub return_gtype: u64,
     pub param_gtypes: *const u64,
     pub n_params: u32,
+    pub flags: u32,
+    pub accumulator: u32,
+    pub class_handler: *mut c_void,
+    pub class_userdata: *mut c_void,
+    pub class_destroy: *mut c_void,
 }
 
 #[repr(C)]
@@ -207,6 +212,13 @@ pub type GiBridgeDynPropSetFn = unsafe extern "C" fn(
     out_handled: *mut bool,
 ) -> bool;
 pub type GiBridgeWeakFn = unsafe extern "C" fn(userdata: *mut c_void, gobj: *mut c_void);
+
+pub type GiBridgeBindTransformFn = unsafe extern "C" fn(
+    userdata: *mut c_void,
+    binding: *mut c_void,
+    from_val: *const GiBridgeVal,
+    out_to_val: *mut GiBridgeVal,
+) -> bool;
 
 extern "C" {
     pub fn gi_bridge_strdup(s: *const c_char) -> *mut c_char;
@@ -642,6 +654,7 @@ extern "C" {
     pub fn gi_bridge_register_gtype_vfuncs(
         type_name: *const c_char,
         parent_gtype: u64,
+        type_flags: u32,
         props: *const GiBridgePropDef,
         n_props: usize,
         signals: *const GiBridgeSignalDef,
@@ -653,6 +666,40 @@ extern "C" {
         n_vfuncs: usize,
         out_err: *mut *mut c_char,
     ) -> u64;
+    pub fn gi_bridge_gtype_is_vfunc_static(
+        parent_gtype: u64,
+        iface_gtypes: *const u64,
+        n_ifaces: usize,
+        vfunc_name: *const c_char,
+        out_exists: *mut bool,
+        out_is_static: *mut bool,
+    ) -> bool;
+    pub fn gi_bridge_bind_property_full(
+        source: *mut c_void,
+        source_prop: *const c_char,
+        target: *mut c_void,
+        target_prop: *const c_char,
+        flags: u32,
+        to_cb: Option<GiBridgeBindTransformFn>,
+        to_ud: *mut c_void,
+        to_destroy: Option<GiBridgeDestroyFn>,
+        from_cb: Option<GiBridgeBindTransformFn>,
+        from_ud: *mut c_void,
+        from_destroy: Option<GiBridgeDestroyFn>,
+    ) -> *mut c_void;
+    pub fn gi_bridge_binding_group_bind_full(
+        group: *mut c_void,
+        source_prop: *const c_char,
+        target: *mut c_void,
+        target_prop: *const c_char,
+        flags: u32,
+        to_cb: Option<GiBridgeBindTransformFn>,
+        to_ud: *mut c_void,
+        to_destroy: Option<GiBridgeDestroyFn>,
+        from_cb: Option<GiBridgeBindTransformFn>,
+        from_ud: *mut c_void,
+        from_destroy: Option<GiBridgeDestroyFn>,
+    );
     pub fn gi_bridge_register_ginterface(
         type_name: *const c_char,
         req_gtypes: *const u64,

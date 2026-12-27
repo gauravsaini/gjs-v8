@@ -288,7 +288,9 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                         } else {
                             fn = fn.replace(/[^A-Za-z0-9_./<]/g, '');
                         }
-                        const file = site.getFileName() || '<unknown>';
+                        const file = (typeof site.getScriptNameOrSourceURL === 'function' && site.getScriptNameOrSourceURL())
+                            || site.getFileName()
+                            || '<unknown>';
                         const line = site.getLineNumber() || 0;
                         const col = site.getColumnNumber() || 0;
                         return `${fn}@${file}:${line}:${col}`;

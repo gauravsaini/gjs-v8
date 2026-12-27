@@ -4327,6 +4327,12 @@ void* gi_bridge_gobject_new(uint64_t gtype,
         set_err(out_err, "gtype is not a GObject subtype");
         return NULL;
     }
+    if (G_TYPE_IS_ABSTRACT(gt)) {
+        char* msg = g_strdup_printf("Cannot instantiate abstract type %s", g_type_name(gt));
+        set_err(out_err, msg);
+        g_free(msg);
+        return NULL;
+    }
     GObjectClass* klass = g_type_class_ref(gt);
     if (!klass) {
         set_err(out_err, "failed to ref GObjectClass");
@@ -4918,10 +4924,10 @@ bool gi_bridge_gobject_set_property_pspec(void* obj, void* pspec_ptr,
     }
     GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
     if ((cps->flags & G_PARAM_CONSTRUCT_ONLY) != 0) {
-        char* msg = g_strdup_printf("Property '%s' is construct-only", cps->pspec->name);
-        set_err(out_err, msg);
-        g_free(msg);
-        return false;
+        g_log("GLib-GObject", G_LOG_LEVEL_CRITICAL,
+              "construct property \"%s\" for object '%s' can't be set after construction",
+              cps->pspec->name, G_OBJECT_TYPE_NAME(obj));
+        return true;
     }
     GValue gv = G_VALUE_INIT;
     if (!bval_to_gvalue(val, cps->value_type, &gv)) {
@@ -5267,6 +5273,11 @@ typedef struct {
     GType return_gtype;
     GType* param_gtypes;
     guint n_params;
+    guint flags;
+    guint accumulator;
+    GiBridgeSignalFn class_handler;
+    void* class_userdata;
+    GiBridgeDestroyFn class_destroy;
 } StoredSignalSpec;
 
 typedef struct {
@@ -5585,10 +5596,31 @@ static void dyn_class_init(gpointer g_class, gpointer class_data) {
 
     for (size_t i = 0; i < data->n_signals; ++i) {
         StoredSignalSpec* ss = &data->signals[i];
+        GSignalFlags sflags = ss->flags ? (GSignalFlags)ss->flags : G_SIGNAL_RUN_FIRST;
+        GSignalAccumulator accum = NULL;
+        if (ss->accumulator == 1) {
+            accum = g_signal_accumulator_first_wins;
+        } else if (ss->accumulator == 2) {
+            accum = g_signal_accumulator_true_handled;
+        }
+        GClosure* class_closure = NULL;
+        if (ss->class_handler) {
+            BridgeSignalClosure* bc =
+                (BridgeSignalClosure*)g_closure_new_simple(sizeof(BridgeSignalClosure), NULL);
+            bc->cb = ss->class_handler;
+            bc->userdata = ss->class_userdata;
+            bc->destroy_cb = ss->class_destroy;
+            g_closure_set_marshal(&bc->base, bridge_signal_marshal);
+            g_closure_add_invalidate_notifier(&bc->base, NULL, bridge_signal_invalidate);
+            class_closure = &bc->base;
+        }
         g_signal_newv(ss->name,
                       this_type,
-                      G_SIGNAL_RUN_FIRST,
-                      NULL, NULL, NULL, NULL,
+                      sflags,
+                      class_closure,
+                      accum,
+                      NULL,
+                      NULL,
                       ss->return_gtype,
                       ss->n_params,
                       ss->n_params > 0 ? ss->param_gtypes : NULL);
@@ -5980,44 +6012,90 @@ static bool resolve_vfunc_for_type(GType parent_gtype,
         if (info) gi_base_info_unref(info);
     }
 
-    /* 3. Also check interfaces inherited from parent_gtype */
+    /* 3. Do NOT silently override parent-implemented interface vfuncs when the subclass
+          omitted that interface from `Implements`; callers check parent interfaces to produce
+          the exact GNOME GJS error message. */
+    return false;
+}
+
+static bool find_parent_iface_for_vfunc(GType parent_gtype,
+                                        const char* vfunc_name,
+                                        char** out_iface_full_name) {
+    GIRepository* repo = get_repo();
     guint n_parent_ifaces = 0;
     GType* parent_ifaces = g_type_interfaces(parent_gtype, &n_parent_ifaces);
-    for (guint i = 0; i < n_parent_ifaces; ++i) {
+    bool found = false;
+    for (guint i = 0; i < n_parent_ifaces && !found; ++i) {
         GType igt = parent_ifaces[i];
         GIBaseInfo* info = gi_repository_find_by_gtype(repo, igt);
         if (info && GI_IS_INTERFACE_INFO(info)) {
             GIVFuncInfo* vf = gi_interface_info_find_vfunc(GI_INTERFACE_INFO(info), vfunc_name);
             if (vf) {
-                size_t off = 0;
-                GIStructInfo* if_struct = gi_interface_info_get_iface_struct(GI_INTERFACE_INFO(info));
-                if (if_struct) {
-                    GIFieldInfo* fld = gi_struct_info_find_field(if_struct, vfunc_name);
-                    if (fld) {
-                        off = gi_field_info_get_offset(fld);
-                        gi_base_info_unref(GI_BASE_INFO(fld));
-                    }
-                    gi_base_info_unref(GI_BASE_INFO(if_struct));
-                }
-                if (off == 0) {
-                    size_t vo = gi_vfunc_info_get_offset(vf);
-                    if (vo != 0xFFFF) off = vo;
-                }
-                gi_base_info_unref(info);
-                g_free(parent_ifaces);
-                if (off > 0) {
-                    *out_vf = vf;
-                    *out_iface_gtype = igt;
-                    *out_offset = off;
-                    return true;
+                if (out_iface_full_name) {
+                    const char* ins = gi_base_info_get_namespace(info);
+                    const char* iname = gi_base_info_get_name(info);
+                    *out_iface_full_name = g_strdup_printf("%s.%s", ins ? ins : "", iname ? iname : "");
                 }
                 gi_base_info_unref(GI_BASE_INFO(vf));
-                return false;
+                found = true;
             }
         }
         if (info) gi_base_info_unref(info);
     }
     g_free(parent_ifaces);
+    return found;
+}
+
+bool gi_bridge_gtype_is_vfunc_static(uint64_t parent_gtype,
+                                     const uint64_t* iface_gtypes,
+                                     size_t n_ifaces,
+                                     const char* vfunc_name,
+                                     bool* out_exists,
+                                     bool* out_is_static) {
+    if (out_exists) *out_exists = false;
+    if (out_is_static) *out_is_static = false;
+    if (!vfunc_name) return false;
+    GIVFuncInfo* vf = NULL;
+    GType vf_iface = G_TYPE_INVALID;
+    size_t vf_off = 0;
+    if (resolve_vfunc_for_type((GType)parent_gtype, iface_gtypes, n_ifaces, vfunc_name,
+                               &vf, &vf_iface, &vf_off)) {
+        if (out_exists) *out_exists = true;
+        bool is_meth = gi_callable_info_is_method(GI_CALLABLE_INFO(vf)) != FALSE;
+        if (out_is_static) *out_is_static = !is_meth;
+        gi_base_info_unref(GI_BASE_INFO(vf));
+        return true;
+    }
+    /* Also check static callback fields on parent ObjectClass struct (e.g. vfunc_static_name) */
+    GIRepository* repo = get_repo();
+    for (GType cur = (GType)parent_gtype; cur != G_TYPE_INVALID && cur != 0; cur = g_type_parent(cur)) {
+        GIBaseInfo* info = gi_repository_find_by_gtype(repo, cur);
+        if (info && GI_IS_OBJECT_INFO(info)) {
+            GIStructInfo* cls_struct = gi_object_info_get_class_struct(GI_OBJECT_INFO(info));
+            if (cls_struct) {
+                GIFieldInfo* fld = gi_struct_info_find_field(cls_struct, vfunc_name);
+                if (fld) {
+                    GITypeInfo* ft = gi_field_info_get_type_info(fld);
+                    GIBaseInfo* fi = (ft && gi_type_info_get_tag(ft) == GI_TYPE_TAG_INTERFACE)
+                        ? gi_type_info_get_interface(ft) : NULL;
+                    bool is_cb = fi && GI_IS_CALLBACK_INFO(fi);
+                    if (fi) gi_base_info_unref(fi);
+                    if (ft) gi_base_info_unref(GI_BASE_INFO(ft));
+                    gi_base_info_unref(GI_BASE_INFO(fld));
+                    gi_base_info_unref(GI_BASE_INFO(cls_struct));
+                    gi_base_info_unref(info);
+                    if (is_cb) {
+                        if (out_exists) *out_exists = true;
+                        if (out_is_static) *out_is_static = true;
+                        return true;
+                    }
+                    return false;
+                }
+                gi_base_info_unref(GI_BASE_INFO(cls_struct));
+            }
+        }
+        if (info) gi_base_info_unref(info);
+    }
     return false;
 }
 
@@ -6043,13 +6121,14 @@ uint64_t gi_bridge_register_gtype_ex(const char* type_name,
                                      size_t n_ifaces,
                                      const GiBridgeTemplateDef* tmpl,
                                      char** out_err) {
-    return gi_bridge_register_gtype_vfuncs(type_name, parent_gtype, props, n_props,
+    return gi_bridge_register_gtype_vfuncs(type_name, parent_gtype, 0, props, n_props,
                                            signals, n_signals, iface_gtypes, n_ifaces,
                                            tmpl, NULL, 0, out_err);
 }
 
 uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
                                          uint64_t parent_gtype,
+                                         uint32_t type_flags,
                                          const GiBridgePropDef* props,
                                          size_t n_props,
                                          const GiBridgeSignalDef* signals,
@@ -6064,14 +6143,20 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
         set_err(out_err, "GTypeName cannot be empty");
         return G_TYPE_INVALID;
     }
-    GType existing = g_type_from_name(type_name);
-    if (existing != G_TYPE_INVALID) {
-        return (uint64_t)existing;
-    }
 
     GType parent = (parent_gtype != 0 && parent_gtype != G_TYPE_INVALID)
         ? (GType)parent_gtype
         : G_TYPE_OBJECT;
+
+    if (G_TYPE_IS_FINAL(parent)) {
+        set_err(out_err, "Cannot inherit from a final type");
+        return G_TYPE_INVALID;
+    }
+
+    GType existing = g_type_from_name(type_name);
+    if (existing != G_TYPE_INVALID) {
+        return (uint64_t)existing;
+    }
 
     GTypeQuery q;
     g_type_query(parent, &q);
@@ -6109,6 +6194,11 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
                 ? (GType)signals[i].return_gtype
                 : G_TYPE_NONE;
             data->signals[i].n_params = signals[i].n_params;
+            data->signals[i].flags = signals[i].flags;
+            data->signals[i].accumulator = signals[i].accumulator;
+            data->signals[i].class_handler = (GiBridgeSignalFn)signals[i].class_handler;
+            data->signals[i].class_userdata = signals[i].class_userdata;
+            data->signals[i].class_destroy = (GiBridgeDestroyFn)signals[i].class_destroy;
             if (signals[i].n_params > 0) {
                 data->signals[i].param_gtypes = g_new0(GType, signals[i].n_params);
                 for (uint32_t j = 0; j < signals[i].n_params; ++j) {
@@ -6163,7 +6253,51 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
             if (!resolve_vfunc_for_type(parent, iface_gtypes, n_ifaces, vd->name,
                                         &vf, &vf_iface, &vf_offset)) {
                 if (vd->destroy_cb && vd->userdata) vd->destroy_cb(vd->userdata);
-                continue;
+                char* p_iface_name = NULL;
+                if (find_parent_iface_for_vfunc(parent, vd->name, &p_iface_name)) {
+                    char* msg = g_strdup_printf(
+                        "%s does not implement %s, add %s to your implements array",
+                        type_name, p_iface_name, p_iface_name);
+                    set_err(out_err, msg);
+                    g_free(msg);
+                    g_free(p_iface_name);
+                } else {
+                    char* msg = g_strdup_printf(
+                        "Virtual function vfunc_%s does not exist on %s",
+                        vd->name, type_name);
+                    set_err(out_err, msg);
+                    g_free(msg);
+                }
+                return G_TYPE_INVALID;
+            }
+            /* Reject unsupported async callback vfuncs like Gio.AsyncInitable.init_async */
+            {
+                GICallableInfo* vc = GI_CALLABLE_INFO(vf);
+                unsigned int vn = gi_callable_info_get_n_args(vc);
+                for (unsigned int a = 0; a < vn; ++a) {
+                    GIArgInfo* ai = gi_callable_info_get_arg(vc, a);
+                    GITypeInfo* ti = gi_arg_info_get_type_info(ai);
+                    bool is_async = false;
+                    GiIfaceKind ik = GI_IFACE_OTHER;
+                    GITypeTag tt = GI_TYPE_TAG_VOID;
+                    GType dummy_gt = G_TYPE_INVALID;
+                    char* dummy_fn = NULL;
+                    GITypeTag dummy_et = GI_TYPE_TAG_VOID;
+                    classify_type_info(ti, &tt, &ik, &dummy_gt, &dummy_fn, &dummy_et, &is_async);
+                    if (dummy_fn) g_free(dummy_fn);
+                    gi_base_info_unref(GI_BASE_INFO(ti));
+                    gi_base_info_unref(GI_BASE_INFO(ai));
+                    if (is_async || ik == GI_IFACE_CALLBACK) {
+                        if (vd->destroy_cb && vd->userdata) vd->destroy_cb(vd->userdata);
+                        gi_base_info_unref(GI_BASE_INFO(vf));
+                        char* msg = g_strdup_printf(
+                            "Unsupported callback argument in vfunc_%s on %s",
+                            vd->name, type_name);
+                        set_err(out_err, msg);
+                        g_free(msg);
+                        return G_TYPE_INVALID;
+                    }
+                }
             }
             StoredVFunc* svf = &data->vfuncs[compiled_n];
             svf->name = g_strdup(vd->name);
@@ -6237,7 +6371,7 @@ uint64_t gi_bridge_register_gtype_vfuncs(const char* type_name,
         tinfo.instance_init = dyn_instance_init;
     }
 
-    GType registered = g_type_register_static(parent, type_name, &tinfo, 0);
+    GType registered = g_type_register_static(parent, type_name, &tinfo, (GTypeFlags)type_flags);
     if (registered == G_TYPE_INVALID) {
         set_err(out_err, "g_type_register_static failed");
         return G_TYPE_INVALID;
@@ -6286,9 +6420,163 @@ uint64_t gi_bridge_register_gtype(const char* type_name,
                                   const uint64_t* iface_gtypes,
                                   size_t n_ifaces,
                                   char** out_err) {
-    return gi_bridge_register_gtype_vfuncs(type_name, parent_gtype, props, n_props,
+    return gi_bridge_register_gtype_vfuncs(type_name, parent_gtype, 0, props, n_props,
                                            signals, n_signals, iface_gtypes, n_ifaces,
                                            NULL, NULL, 0, out_err);
+}
+
+typedef struct {
+    GiBridgeBindTransformFn to_cb;
+    void* to_ud;
+    GiBridgeDestroyFn to_destroy;
+    GiBridgeBindTransformFn from_cb;
+    void* from_ud;
+    GiBridgeDestroyFn from_destroy;
+} BridgeBindData;
+
+static gboolean bridge_bind_transform_to(GBinding* binding,
+                                         const GValue* from_value,
+                                         GValue* to_value,
+                                         gpointer user_data) {
+    BridgeBindData* bd = (BridgeBindData*)user_data;
+    if (!bd || !bd->to_cb) {
+        return g_value_transform(from_value, to_value);
+    }
+    GiBridgeVal fv;
+    memset(&fv, 0, sizeof(fv));
+    gvalue_to_bval_ex(from_value, &fv, true);
+    GiBridgeVal tv;
+    memset(&tv, 0, sizeof(tv));
+    bool ok = bd->to_cb(bd->to_ud, (void*)binding, &fv, &tv);
+    if (fv.owned) gi_bridge_val_clear(&fv);
+    if (!ok) {
+        if (tv.owned) gi_bridge_val_clear(&tv);
+        return FALSE;
+    }
+    GValue tmp = G_VALUE_INIT;
+    gboolean res = FALSE;
+    if (bval_to_gvalue(&tv, G_VALUE_TYPE(to_value), &tmp)) {
+        g_value_copy(&tmp, to_value);
+        g_value_unset(&tmp);
+        res = TRUE;
+    }
+    if (tv.owned) gi_bridge_val_clear(&tv);
+    return res;
+}
+
+static gboolean bridge_bind_transform_from(GBinding* binding,
+                                           const GValue* from_value,
+                                           GValue* to_value,
+                                           gpointer user_data) {
+    BridgeBindData* bd = (BridgeBindData*)user_data;
+    if (!bd || !bd->from_cb) {
+        return g_value_transform(from_value, to_value);
+    }
+    GiBridgeVal fv;
+    memset(&fv, 0, sizeof(fv));
+    gvalue_to_bval_ex(from_value, &fv, true);
+    GiBridgeVal tv;
+    memset(&tv, 0, sizeof(tv));
+    bool ok = bd->from_cb(bd->from_ud, (void*)binding, &fv, &tv);
+    if (fv.owned) gi_bridge_val_clear(&fv);
+    if (!ok) {
+        if (tv.owned) gi_bridge_val_clear(&tv);
+        return FALSE;
+    }
+    GValue tmp = G_VALUE_INIT;
+    gboolean res = FALSE;
+    if (bval_to_gvalue(&tv, G_VALUE_TYPE(to_value), &tmp)) {
+        g_value_copy(&tmp, to_value);
+        g_value_unset(&tmp);
+        res = TRUE;
+    }
+    if (tv.owned) gi_bridge_val_clear(&tv);
+    return res;
+}
+
+static void bridge_bind_data_destroy(gpointer data) {
+    BridgeBindData* bd = (BridgeBindData*)data;
+    if (!bd) return;
+    if (bd->to_destroy && bd->to_ud) bd->to_destroy(bd->to_ud);
+    if (bd->from_destroy && bd->from_ud) bd->from_destroy(bd->from_ud);
+    g_free(bd);
+}
+
+void* gi_bridge_bind_property_full(void* source,
+                                   const char* source_prop,
+                                   void* target,
+                                   const char* target_prop,
+                                   uint32_t flags,
+                                   GiBridgeBindTransformFn to_cb,
+                                   void* to_ud,
+                                   GiBridgeDestroyFn to_destroy,
+                                   GiBridgeBindTransformFn from_cb,
+                                   void* from_ud,
+                                   GiBridgeDestroyFn from_destroy) {
+    if (!source || !G_IS_OBJECT(source) || !target || !G_IS_OBJECT(target) ||
+        !source_prop || !target_prop) {
+        if (to_destroy && to_ud) to_destroy(to_ud);
+        if (from_destroy && from_ud) from_destroy(from_ud);
+        return NULL;
+    }
+    BridgeBindData* bd = g_new0(BridgeBindData, 1);
+    bd->to_cb = to_cb;
+    bd->to_ud = to_ud;
+    bd->to_destroy = to_destroy;
+    bd->from_cb = from_cb;
+    bd->from_ud = from_ud;
+    bd->from_destroy = from_destroy;
+    char* sp = canonicalize_prop_name(source_prop);
+    char* tp = canonicalize_prop_name(target_prop);
+    GBinding* binding = g_object_bind_property_full(
+        G_OBJECT(source), sp,
+        G_OBJECT(target), tp,
+        (GBindingFlags)flags,
+        to_cb ? bridge_bind_transform_to : NULL,
+        from_cb ? bridge_bind_transform_from : NULL,
+        bd,
+        bridge_bind_data_destroy);
+    g_free(sp);
+    g_free(tp);
+    return (void*)binding;
+}
+
+void gi_bridge_binding_group_bind_full(void* group,
+                                       const char* source_prop,
+                                       void* target,
+                                       const char* target_prop,
+                                       uint32_t flags,
+                                       GiBridgeBindTransformFn to_cb,
+                                       void* to_ud,
+                                       GiBridgeDestroyFn to_destroy,
+                                       GiBridgeBindTransformFn from_cb,
+                                       void* from_ud,
+                                       GiBridgeDestroyFn from_destroy) {
+    if (!group || !G_IS_BINDING_GROUP(group) || !target || !G_IS_OBJECT(target) ||
+        !source_prop || !target_prop) {
+        if (to_destroy && to_ud) to_destroy(to_ud);
+        if (from_destroy && from_ud) from_destroy(from_ud);
+        return;
+    }
+    BridgeBindData* bd = g_new0(BridgeBindData, 1);
+    bd->to_cb = to_cb;
+    bd->to_ud = to_ud;
+    bd->to_destroy = to_destroy;
+    bd->from_cb = from_cb;
+    bd->from_ud = from_ud;
+    bd->from_destroy = from_destroy;
+    char* sp = canonicalize_prop_name(source_prop);
+    char* tp = canonicalize_prop_name(target_prop);
+    g_binding_group_bind_full(
+        G_BINDING_GROUP(group), sp,
+        G_OBJECT(target), tp,
+        (GBindingFlags)flags,
+        to_cb ? bridge_bind_transform_to : NULL,
+        from_cb ? bridge_bind_transform_from : NULL,
+        bd,
+        bridge_bind_data_destroy);
+    g_free(sp);
+    g_free(tp);
 }
 
 static GParamSpec* create_pspec_from_stored(const StoredPropSpec* sp) {
@@ -6349,10 +6637,31 @@ static void dyn_iface_default_init(gpointer g_iface, gpointer iface_data) {
     }
     for (size_t i = 0; i < data->n_signals; ++i) {
         StoredSignalSpec* ss = &data->signals[i];
+        GSignalFlags sflags = ss->flags ? (GSignalFlags)ss->flags : G_SIGNAL_RUN_FIRST;
+        GSignalAccumulator accum = NULL;
+        if (ss->accumulator == 1) {
+            accum = g_signal_accumulator_first_wins;
+        } else if (ss->accumulator == 2) {
+            accum = g_signal_accumulator_true_handled;
+        }
+        GClosure* class_closure = NULL;
+        if (ss->class_handler) {
+            BridgeSignalClosure* bc =
+                (BridgeSignalClosure*)g_closure_new_simple(sizeof(BridgeSignalClosure), NULL);
+            bc->cb = ss->class_handler;
+            bc->userdata = ss->class_userdata;
+            bc->destroy_cb = ss->class_destroy;
+            g_closure_set_marshal(&bc->base, bridge_signal_marshal);
+            g_closure_add_invalidate_notifier(&bc->base, NULL, bridge_signal_invalidate);
+            class_closure = &bc->base;
+        }
         g_signal_newv(ss->name,
                       this_type,
-                      G_SIGNAL_RUN_FIRST,
-                      NULL, NULL, NULL, NULL,
+                      sflags,
+                      class_closure,
+                      accum,
+                      NULL,
+                      NULL,
                       ss->return_gtype,
                       ss->n_params,
                       ss->n_params > 0 ? ss->param_gtypes : NULL);
@@ -6405,6 +6714,11 @@ uint64_t gi_bridge_register_ginterface(const char* type_name,
                 ? (GType)signals[i].return_gtype
                 : G_TYPE_NONE;
             data->signals[i].n_params = signals[i].n_params;
+            data->signals[i].flags = signals[i].flags;
+            data->signals[i].accumulator = signals[i].accumulator;
+            data->signals[i].class_handler = (GiBridgeSignalFn)signals[i].class_handler;
+            data->signals[i].class_userdata = signals[i].class_userdata;
+            data->signals[i].class_destroy = (GiBridgeDestroyFn)signals[i].class_destroy;
             if (signals[i].n_params > 0) {
                 data->signals[i].param_gtypes = g_new0(GType, signals[i].n_params);
                 for (uint32_t j = 0; j < signals[i].n_params; ++j) {
