@@ -13,12 +13,37 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${GJS_GI_TESTS_OUT_DIR:-${ROOT_DIR}/build/gi-tests}"
-GI_TEST_SRC="/usr/share/gobject-introspection-1.0/tests"
+GI_TESTS_REV="56dae4fa1d0cf9b2e936361b945879e4ebf647d4"
+GI_TESTS_REF="${ROOT_DIR}/reference/gobject-introspection-tests"
+
+# Prefer upstream gobject-introspection-tests pinned to GJS 1.86.0's wrap commit
+# (provides regressextra.c and gimarshallingtestsextra.c); fall back to system
+# /usr/share/gobject-introspection-1.0/tests if offline.
+if [[ ! -f "${GI_TESTS_REF}/regressextra.c" ]]; then
+    if command -v git >/dev/null 2>&1; then
+        mkdir -p "${GI_TESTS_REF}"
+        if (cd "${GI_TESTS_REF}" && \
+            git init -q && \
+            (git remote get-url origin >/dev/null 2>&1 || git remote add origin https://gitlab.gnome.org/GNOME/gobject-introspection-tests.git) && \
+            git fetch -q --depth 1 origin "${GI_TESTS_REV}" && \
+            git checkout -q FETCH_HEAD); then
+            echo "[gi-tests] Checked out gobject-introspection-tests @ ${GI_TESTS_REV}"
+        fi
+    fi
+fi
+
+if [[ -f "${GI_TESTS_REF}/regress.c" ]]; then
+    GI_TEST_SRC="${GI_TESTS_REF}"
+else
+    GI_TEST_SRC="/usr/share/gobject-introspection-1.0/tests"
+fi
 
 if [[ ! -d "${GI_TEST_SRC}" ]]; then
     echo "ERROR: Missing ${GI_TEST_SRC} (install libgirepository1.0-dev / gobject-introspection)" >&2
     exit 1
 fi
+
+GI_TEST_EXTERN_DEF='-DGI_TEST_EXTERN=__attribute__((visibility("default"))) extern'
 
 mkdir -p "${OUT_DIR}"
 
@@ -76,21 +101,30 @@ if needs_rebuild "${OUT_DIR}/Utility-1.0.typelib" \
         -o "${OUT_DIR}/Utility-1.0.typelib"
 fi
 
-# 2. Regress-1.0 (regress + annotation + drawable + foo)
+# 2. Regress-1.0 (regress + annotation + drawable + foo [+ regressextra])
+REGRESS_EXTRA_C=()
+REGRESS_EXTRA_H=()
+if [[ -f "${GI_TEST_SRC}/regressextra.c" ]]; then
+    REGRESS_EXTRA_C=("${GI_TEST_SRC}/regressextra.c")
+    REGRESS_EXTRA_H=("${GI_TEST_SRC}/regressextra.h")
+fi
 if needs_rebuild "${OUT_DIR}/Regress-1.0.typelib" \
     "${GI_TEST_SRC}/regress.c" "${GI_TEST_SRC}/regress.h" \
     "${GI_TEST_SRC}/annotation.c" "${GI_TEST_SRC}/annotation.h" \
     "${GI_TEST_SRC}/drawable.c" "${GI_TEST_SRC}/drawable.h" \
     "${GI_TEST_SRC}/foo.c" "${GI_TEST_SRC}/foo.h" \
+    "${REGRESS_EXTRA_C[@]}" "${REGRESS_EXTRA_H[@]}" \
     "${OUT_DIR}/Utility-1.0.typelib"; then
     echo "[gi-tests] Building Regress-1.0..."
     # shellcheck disable=SC2086
     gcc -shared -fPIC -O2 -Wno-deprecated-declarations \
+        "${GI_TEST_EXTERN_DEF}" \
         -I"${GI_TEST_SRC}" ${GLIB_CFLAGS} ${CAIRO_CFLAGS} \
         "${GI_TEST_SRC}/regress.c" \
         "${GI_TEST_SRC}/annotation.c" \
         "${GI_TEST_SRC}/drawable.c" \
         "${GI_TEST_SRC}/foo.c" \
+        "${REGRESS_EXTRA_C[@]}" \
         -L"${OUT_DIR}" -Wl,-rpath,'$ORIGIN' -lutility \
         -Wl,-soname,libregress.so \
         -o "${OUT_DIR}/libregress.so" ${GLIB_LIBS} ${CAIRO_LIBS} -lm
@@ -108,7 +142,8 @@ if needs_rebuild "${OUT_DIR}/Regress-1.0.typelib" \
         "${GI_TEST_SRC}/regress.h" "${GI_TEST_SRC}/regress.c" \
         "${GI_TEST_SRC}/annotation.h" "${GI_TEST_SRC}/annotation.c" \
         "${GI_TEST_SRC}/drawable.h" "${GI_TEST_SRC}/drawable.c" \
-        "${GI_TEST_SRC}/foo.h" "${GI_TEST_SRC}/foo.c"
+        "${GI_TEST_SRC}/foo.h" "${GI_TEST_SRC}/foo.c" \
+        "${REGRESS_EXTRA_H[@]}" "${REGRESS_EXTRA_C[@]}"
 
     g-ir-compiler --includedir="${OUT_DIR}" \
         "${OUT_DIR}/Regress-1.0.gir" \
@@ -142,13 +177,22 @@ if [[ -f "${GI_TEST_SRC}/regress-unix.c" ]] && needs_rebuild "${OUT_DIR}/Regress
 fi
 
 # 4. GIMarshallingTests-1.0
+GIM_EXTRA_C=()
+GIM_EXTRA_H=()
+if [[ -f "${GI_TEST_SRC}/gimarshallingtestsextra.c" ]]; then
+    GIM_EXTRA_C=("${GI_TEST_SRC}/gimarshallingtestsextra.c")
+    GIM_EXTRA_H=("${GI_TEST_SRC}/gimarshallingtestsextra.h")
+fi
 if needs_rebuild "${OUT_DIR}/GIMarshallingTests-1.0.typelib" \
-    "${GI_TEST_SRC}/gimarshallingtests.c" "${GI_TEST_SRC}/gimarshallingtests.h"; then
+    "${GI_TEST_SRC}/gimarshallingtests.c" "${GI_TEST_SRC}/gimarshallingtests.h" \
+    "${GIM_EXTRA_C[@]}" "${GIM_EXTRA_H[@]}"; then
     echo "[gi-tests] Building GIMarshallingTests-1.0..."
     # shellcheck disable=SC2086
     gcc -shared -fPIC -O2 -Wno-deprecated-declarations \
+        "${GI_TEST_EXTERN_DEF}" \
         -I"${GI_TEST_SRC}" ${GLIB_CFLAGS} \
         "${GI_TEST_SRC}/gimarshallingtests.c" \
+        "${GIM_EXTRA_C[@]}" \
         -Wl,-soname,libgimarshallingtests.so \
         -o "${OUT_DIR}/libgimarshallingtests.so" ${GLIB_LIBS}
 
@@ -160,7 +204,8 @@ if needs_rebuild "${OUT_DIR}/GIMarshallingTests-1.0.typelib" \
         --pkg=gio-2.0 \
         -I"${GI_TEST_SRC}" \
         --output="${OUT_DIR}/GIMarshallingTests-1.0.gir" \
-        "${GI_TEST_SRC}/gimarshallingtests.h" "${GI_TEST_SRC}/gimarshallingtests.c"
+        "${GI_TEST_SRC}/gimarshallingtests.h" "${GI_TEST_SRC}/gimarshallingtests.c" \
+        "${GIM_EXTRA_H[@]}" "${GIM_EXTRA_C[@]}"
 
     g-ir-compiler --includedir="${OUT_DIR}" \
         "${OUT_DIR}/GIMarshallingTests-1.0.gir" \

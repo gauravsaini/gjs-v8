@@ -71,6 +71,9 @@ if (GRESOURCE_PATH) {
         // Optional resource bundle
     }
 }
+if (typeof imports !== 'undefined' && Array.isArray(imports.searchPath)) {
+    imports.searchPath.unshift('resource:///org/gjs/jsunit/modules');
+}
 
 function readUtf8(path) {
     const file = Gio.File.new_for_path(path);
@@ -156,7 +159,7 @@ GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
     } else {
         try {
             const testSrc = readUtf8(TEST_PATH);
-            (0, eval)(testSrc);
+            (0, eval)(`${testSrc}\n//# sourceURL=file://${TEST_PATH}\n`);
             startExecution();
         } catch (e) {
             reportLoadError(e);
@@ -181,6 +184,7 @@ def build_env():
     env["GI_TYPELIB_PATH"] = f"{gi_dir}:{env['GI_TYPELIB_PATH']}" if env.get("GI_TYPELIB_PATH") else gi_dir
     env["LD_LIBRARY_PATH"] = f"{gi_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else gi_dir
     env["GSETTINGS_SCHEMA_DIR"] = gi_dir
+    env["G_FILENAME_ENCODING"] = "latin1"
     return env
 
 
