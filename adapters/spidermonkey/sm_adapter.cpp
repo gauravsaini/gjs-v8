@@ -1296,6 +1296,16 @@ JSObject* make_sm_function_obj(SmContext* ctx, const char* name, GjsNativeCallba
     if (!fn) return nullptr;
     JSObject* fn_obj = JS_GetFunctionObject(fn);
     js::SetFunctionNativeReserved(fn_obj, 0, JS::PrivateValue(raw));
+    if (constructible) {
+        JS::RootedObject rfn(cx, fn_obj);
+        JS::RootedObject proto(cx, JS_NewPlainObject(cx));
+        if (proto) {
+            JS::RootedValue proto_v(cx, JS::ObjectValue(*proto));
+            JS_DefineProperty(cx, rfn, "prototype", proto_v, 0);
+            JS::RootedValue fn_v(cx, JS::ObjectValue(*rfn));
+            JS_DefineProperty(cx, proto, "constructor", fn_v, 0);
+        }
+    }
     return fn_obj;
 }
 

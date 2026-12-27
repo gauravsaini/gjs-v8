@@ -1245,7 +1245,23 @@ GjsStatus v8_object_define_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
         if (!ft->GetFunction(scope.local_ctx).ToLocal(&setter_fn)) return GJS_ERR_INTERNAL;
     }
 
-    ov.As<v8::Object>()->SetAccessorProperty(cstr_to_v8(iso, key), getter_fn, setter_fn, v8::None);
+    v8::Local<v8::Value> getter_val = getter_fn.IsEmpty()
+        ? v8::Undefined(iso).As<v8::Value>()
+        : getter_fn.As<v8::Value>();
+    v8::Local<v8::Value> setter_val = setter_fn.IsEmpty()
+        ? v8::Undefined(iso).As<v8::Value>()
+        : setter_fn.As<v8::Value>();
+
+    v8::PropertyDescriptor desc(getter_val, setter_val);
+    desc.set_enumerable(true);
+    desc.set_configurable(true);
+    v8::TryCatch tc(iso);
+    v8::Maybe<bool> ok = ov.As<v8::Object>()->DefineProperty(
+        scope.local_ctx, cstr_to_v8(iso, key), desc);
+    if (ok.IsNothing() || !ok.FromJust()) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
     return GJS_OK;
 }
 
