@@ -117,86 +117,102 @@ impl GiContextState {
             return Err(EngineError::Status(GjsStatus::ErrModuleNotFound, msg));
         }
 
-        let ns_obj = ctx.make_object()?;
-        // Insert early to handle recursive type references cleanly
+        let target_obj = ctx.make_object()?;
+
+        // Apply GJS compatibility overrides for GLib and GObject up front (only ~12 properties)
+        if namespace == "GLib" {
+            self.apply_glib_overrides(ctx, &target_obj)?;
+        } else if namespace == "GObject" {
+            self.apply_gobject_overrides(ctx, &target_obj)?;
+        }
+
+        // Wrap namespace in a lazy JS Proxy resolving GI symbols on first access
+        // (matching GNOME GJS gi/ns.cpp) and caching them directly on target_obj!
+        let gi_lazy = self.clone();
+        let ns_owned = namespace.to_string();
+        let resolve_fn = ctx.make_function("__gjs_gi_resolve_member", move |inv| {
+            let sym_name = inv.args[0].to_js_string()?;
+            gi_lazy.resolve_namespace_member(inv.ctx, &ns_owned, &sym_name)
+        })?;
+
+        let proxy_factory = ctx.eval_script(
+            r#"(function(target, resolve) {
+                return new Proxy(target, {
+                    get(t, prop, receiver) {
+                        if (typeof prop !== 'string' || prop in t || prop === 'then' || prop === 'toJSON') {
+                            return Reflect.get(t, prop, receiver);
+                        }
+                        const val = resolve(prop);
+                        if (val !== undefined) {
+                            t[prop] = val;
+                        }
+                        return val;
+                    }
+                });
+            })"#,
+            "<gjs-gi-ns-proxy>",
+        )?;
+        let ns_proxy = ctx.call(&proxy_factory, None, &[&target_obj, &resolve_fn])?;
+
         {
             let mut inner = self.inner.borrow_mut();
             inner
                 .namespaces
-                .insert(namespace.to_string(), ns_obj.clone().into_raw());
+                .insert(namespace.to_string(), ns_proxy.clone().into_raw());
             inner.loaded_namespace_names.push(namespace.to_string());
         }
 
-        let n_infos = unsafe { gi_bridge_get_n_infos(c_ns.as_ptr()) };
-        for i in 0..n_infos {
-            let mut meta = GiBridgeInfoMeta {
-                name: std::ptr::null_mut(),
-                kind: GiBridgeInfoKind::Unknown,
-                gtype: 0,
-                is_constructor: false,
-                is_method: false,
-            };
-            let got = unsafe { gi_bridge_get_info_meta(c_ns.as_ptr(), i, &mut meta) };
-            if !got {
-                continue;
-            }
-            let item_name = if meta.name.is_null() {
-                String::new()
-            } else {
-                unsafe { CStr::from_ptr(meta.name).to_string_lossy().into_owned() }
-            };
-            let kind = meta.kind;
-            let gtype = meta.gtype;
-            unsafe { gi_bridge_free_info_meta(&mut meta) };
-            if item_name.is_empty() {
-                continue;
-            }
+        Ok(ns_proxy)
+    }
 
-            match kind {
-                GiBridgeInfoKind::Constant => {
-                    let c_item = CString::new(item_name.as_str()).unwrap_or_default();
-                    let mut bval = GiBridgeVal::default();
-                    if unsafe { gi_bridge_read_constant(c_ns.as_ptr(), c_item.as_ptr(), &mut bval) }
-                    {
-                        if let Ok(jsv) = self.bridge_val_to_js(ctx, &bval) {
-                            let _ = ns_obj.set_property(&item_name, &jsv);
-                        }
-                        unsafe { gi_bridge_val_clear(&mut bval) };
-                    }
-                }
-                GiBridgeInfoKind::Enum | GiBridgeInfoKind::Flags => {
-                    if let Ok(enum_obj) = build_enum_object(ctx, namespace, &item_name) {
-                        let _ = ns_obj.set_property(&item_name, &enum_obj);
-                    }
-                }
-                GiBridgeInfoKind::Function => {
-                    if let Ok(fn_val) = self.make_gi_function(ctx, namespace, None, &item_name, false)
-                    {
-                        let _ = ns_obj.set_property(&item_name, &fn_val);
-                    }
-                }
-                GiBridgeInfoKind::Struct | GiBridgeInfoKind::Union => {
-                    if let Ok(ctor) = self.build_struct_class(ctx, namespace, &item_name, gtype) {
-                        let _ = ns_obj.set_property(&item_name, &ctor);
-                    }
-                }
-                GiBridgeInfoKind::Object | GiBridgeInfoKind::Interface => {
-                    if let Ok(ctor) = self.build_object_class(ctx, namespace, &item_name, gtype) {
-                        let _ = ns_obj.set_property(&item_name, &ctor);
-                    }
-                }
-                GiBridgeInfoKind::Unknown => {}
-            }
+    fn resolve_namespace_member(
+        &self,
+        ctx: &EngineContext,
+        namespace: &str,
+        item_name: &str,
+    ) -> EngineResult<JsValue> {
+        let c_ns = CString::new(namespace).unwrap_or_default();
+        let c_item = CString::new(item_name).unwrap_or_default();
+        let mut meta = GiBridgeInfoMeta {
+            name: std::ptr::null_mut(),
+            kind: GiBridgeInfoKind::Unknown,
+            gtype: 0,
+            is_constructor: false,
+            is_method: false,
+        };
+        let got = unsafe { gi_bridge_find_info_meta(c_ns.as_ptr(), c_item.as_ptr(), &mut meta) };
+        if !got {
+            return ctx.undefined();
         }
+        let kind = meta.kind;
+        let gtype = meta.gtype;
+        unsafe { gi_bridge_free_info_meta(&mut meta) };
 
-        // Apply GJS compatibility overrides for GLib and GObject
-        if namespace == "GLib" {
-            self.apply_glib_overrides(ctx, &ns_obj)?;
-        } else if namespace == "GObject" {
-            self.apply_gobject_overrides(ctx, &ns_obj)?;
+        match kind {
+            GiBridgeInfoKind::Constant => {
+                let mut bval = GiBridgeVal::default();
+                if unsafe { gi_bridge_read_constant(c_ns.as_ptr(), c_item.as_ptr(), &mut bval) } {
+                    let jsv = self.bridge_val_to_js(ctx, &bval)?;
+                    unsafe { gi_bridge_val_clear(&mut bval) };
+                    Ok(jsv)
+                } else {
+                    ctx.undefined()
+                }
+            }
+            GiBridgeInfoKind::Enum | GiBridgeInfoKind::Flags => {
+                build_enum_object(ctx, namespace, item_name)
+            }
+            GiBridgeInfoKind::Function => {
+                self.make_gi_function(ctx, namespace, None, item_name, false)
+            }
+            GiBridgeInfoKind::Struct | GiBridgeInfoKind::Union => {
+                self.build_struct_class(ctx, namespace, item_name, gtype)
+            }
+            GiBridgeInfoKind::Object | GiBridgeInfoKind::Interface => {
+                self.build_object_class(ctx, namespace, item_name, gtype)
+            }
+            GiBridgeInfoKind::Unknown => ctx.undefined(),
         }
-
-        Ok(ns_obj)
     }
 
     fn ensure_gobject_base_proto(&self, ctx: &EngineContext) -> EngineResult<JsValue> {

@@ -129,6 +129,11 @@ extern "C" {
         idx: u32,
         out_meta: *mut GiBridgeInfoMeta,
     ) -> bool;
+    pub fn gi_bridge_find_info_meta(
+        ns: *const c_char,
+        name: *const c_char,
+        out_meta: *mut GiBridgeInfoMeta,
+    ) -> bool;
     pub fn gi_bridge_free_info_meta(meta: *mut GiBridgeInfoMeta);
 
     pub fn gi_bridge_read_constant(

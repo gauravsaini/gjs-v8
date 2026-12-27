@@ -1,6 +1,7 @@
 #include "gi_bridge.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <gio/gio.h>
 #include <girepository/girepository.h>
 #include <glib-object.h>
@@ -101,12 +102,7 @@ uint32_t gi_bridge_get_n_infos(const char* ns) {
     return gi_repository_get_n_infos(get_repo(), ns);
 }
 
-bool gi_bridge_get_info_meta(const char* ns, uint32_t idx, GiBridgeInfoMeta* out_meta) {
-    if (!ns || !out_meta) return false;
-    memset(out_meta, 0, sizeof(*out_meta));
-    GIBaseInfo* info = gi_repository_get_info(get_repo(), ns, idx);
-    if (!info) return false;
-
+static void fill_info_meta(GIBaseInfo* info, GiBridgeInfoMeta* out_meta) {
     const char* name = gi_base_info_get_name(info);
     out_meta->name = g_strdup(name ? name : "");
     out_meta->kind = GI_BINFO_UNKNOWN;
@@ -138,7 +134,24 @@ bool gi_bridge_get_info_meta(const char* ns, uint32_t idx, GiBridgeInfoMeta* out
         out_meta->kind = GI_BINFO_UNION;
         out_meta->gtype = gi_registered_type_info_get_g_type(GI_REGISTERED_TYPE_INFO(info));
     }
+}
 
+bool gi_bridge_get_info_meta(const char* ns, uint32_t idx, GiBridgeInfoMeta* out_meta) {
+    if (!ns || !out_meta) return false;
+    memset(out_meta, 0, sizeof(*out_meta));
+    GIBaseInfo* info = gi_repository_get_info(get_repo(), ns, idx);
+    if (!info) return false;
+    fill_info_meta(info, out_meta);
+    gi_base_info_unref(info);
+    return true;
+}
+
+bool gi_bridge_find_info_meta(const char* ns, const char* name, GiBridgeInfoMeta* out_meta) {
+    if (!ns || !name || !out_meta) return false;
+    memset(out_meta, 0, sizeof(*out_meta));
+    GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, name);
+    if (!info) return false;
+    fill_info_meta(info, out_meta);
     gi_base_info_unref(info);
     return true;
 }
@@ -351,40 +364,63 @@ bool gi_bridge_enum_values(const char* ns, const char* name, GiBridgeEnumVisitor
 
 /* ---------------- Dynamic GI Function Invocation ---------------- */
 
+static GHashTable* fn_cache(void) {
+    static GHashTable* cache = NULL;
+    if (!cache) {
+        cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)gi_base_info_unref);
+    }
+    return cache;
+}
+
 static GIFunctionInfo* lookup_function_info(const char* ns, const char* owner_name, const char* func_name) {
+    char key_buf[256];
+    int n = snprintf(key_buf, sizeof(key_buf), "%s|%s|%s",
+                     ns ? ns : "", owner_name ? owner_name : "", func_name ? func_name : "");
+    GHashTable* cache = fn_cache();
+    if (n > 0 && (size_t)n < sizeof(key_buf)) {
+        GIFunctionInfo* cached = g_hash_table_lookup(cache, key_buf);
+        if (cached) {
+            return GI_FUNCTION_INFO(gi_base_info_ref(GI_BASE_INFO(cached)));
+        }
+    }
+
     GIRepository* repo = get_repo();
+    GIFunctionInfo* fn = NULL;
     if (!owner_name || owner_name[0] == '\0') {
         GIBaseInfo* info = gi_repository_find_by_name(repo, ns, func_name);
         if (info && GI_IS_FUNCTION_INFO(info)) {
-            return GI_FUNCTION_INFO(info);
+            fn = GI_FUNCTION_INFO(info);
+        } else if (info) {
+            gi_base_info_unref(info);
         }
-        if (info) gi_base_info_unref(info);
-        return NULL;
-    }
-    GIBaseInfo* owner = gi_repository_find_by_name(repo, ns, owner_name);
-    if (!owner) return NULL;
-    GIFunctionInfo* fn = NULL;
-    if (GI_IS_OBJECT_INFO(owner)) {
-        fn = gi_object_info_find_method_using_interfaces(GI_OBJECT_INFO(owner), func_name, NULL);
-        if (!fn) {
-            /* Walk parent chain for inherited methods */
-            GIObjectInfo* cur = gi_object_info_get_parent(GI_OBJECT_INFO(owner));
-            while (cur && !fn) {
-                fn = gi_object_info_find_method_using_interfaces(cur, func_name, NULL);
-                GIObjectInfo* next = gi_object_info_get_parent(cur);
-                gi_base_info_unref(GI_BASE_INFO(cur));
-                cur = next;
+    } else {
+        GIBaseInfo* owner = gi_repository_find_by_name(repo, ns, owner_name);
+        if (owner) {
+            if (GI_IS_OBJECT_INFO(owner)) {
+                fn = gi_object_info_find_method_using_interfaces(GI_OBJECT_INFO(owner), func_name, NULL);
+                if (!fn) {
+                    GIObjectInfo* cur = gi_object_info_get_parent(GI_OBJECT_INFO(owner));
+                    while (cur && !fn) {
+                        fn = gi_object_info_find_method_using_interfaces(cur, func_name, NULL);
+                        GIObjectInfo* next = gi_object_info_get_parent(cur);
+                        gi_base_info_unref(GI_BASE_INFO(cur));
+                        cur = next;
+                    }
+                    if (cur) gi_base_info_unref(GI_BASE_INFO(cur));
+                }
+            } else if (GI_IS_STRUCT_INFO(owner)) {
+                fn = gi_struct_info_find_method(GI_STRUCT_INFO(owner), func_name);
+            } else if (GI_IS_INTERFACE_INFO(owner)) {
+                fn = gi_interface_info_find_method(GI_INTERFACE_INFO(owner), func_name);
+            } else if (GI_IS_UNION_INFO(owner)) {
+                fn = gi_union_info_find_method(GI_UNION_INFO(owner), func_name);
             }
-            if (cur) gi_base_info_unref(GI_BASE_INFO(cur));
+            gi_base_info_unref(owner);
         }
-    } else if (GI_IS_STRUCT_INFO(owner)) {
-        fn = gi_struct_info_find_method(GI_STRUCT_INFO(owner), func_name);
-    } else if (GI_IS_INTERFACE_INFO(owner)) {
-        fn = gi_interface_info_find_method(GI_INTERFACE_INFO(owner), func_name);
-    } else if (GI_IS_UNION_INFO(owner)) {
-        fn = gi_union_info_find_method(GI_UNION_INFO(owner), func_name);
     }
-    gi_base_info_unref(owner);
+    if (fn && n > 0 && (size_t)n < sizeof(key_buf)) {
+        g_hash_table_insert(cache, g_strdup(key_buf), gi_base_info_ref(GI_BASE_INFO(fn)));
+    }
     return fn;
 }
 

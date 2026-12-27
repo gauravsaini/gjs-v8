@@ -97,6 +97,7 @@ void gi_bridge_val_clear(GiBridgeVal* v);
 bool gi_bridge_require(const char* ns, const char* version, char** out_err);
 uint32_t gi_bridge_get_n_infos(const char* ns);
 bool gi_bridge_get_info_meta(const char* ns, uint32_t idx, GiBridgeInfoMeta* out_meta);
+bool gi_bridge_find_info_meta(const char* ns, const char* name, GiBridgeInfoMeta* out_meta);
 void gi_bridge_free_info_meta(GiBridgeInfoMeta* meta);
 
 /* Constants & Enums */
