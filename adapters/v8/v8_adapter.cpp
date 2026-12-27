@@ -1,18 +1,27 @@
 /*
- * GJS-V8 C++ Adapter for Google V8 (11.3 via libnode).
+ * GJS-V8 C++ Adapter for Google V8 (V8 11 / 12 / 13 multi-provider compatible).
  *
  * Implements gjs_engine_abi.h with strict symbol isolation (-fvisibility=hidden)
  * exporting only gjs_engine_adapter_vtable().
  */
 
 #include "gjs_engine_abi.h"
+#include "v8_snapshot_format.hpp"
 
+#include <dlfcn.h>
 #include <libplatform/libplatform.h>
 #include <v8.h>
+#if defined(__has_include)
+#if __has_include(<v8-debug.h>)
 #include <v8-debug.h>
+#endif
+#else
+#include <v8-debug.h>
+#endif
 #include <v8-fast-api-calls.h>
 #include <v8-inspector.h>
 #include <v8-profiler.h>
+#include <v8-snapshot.h>
 
 #include <atomic>
 #include <chrono>
@@ -20,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -36,6 +46,109 @@ constexpr uintptr_t kNativeBoxMagic = 0x474A5356384E4154ull;
 std::once_flag g_v8_init_once;
 std::unique_ptr<v8::Platform> g_v8_platform;
 std::atomic<uint32_t> g_next_ctx_seq{1};
+
+struct CachedSnapshot {
+    std::vector<uint8_t> file_bytes;
+    v8::StartupData startup_data{nullptr, 0};
+    bool valid = false;
+};
+
+std::mutex g_snapshot_cache_mutex;
+std::unordered_map<std::string, std::unique_ptr<CachedSnapshot>> g_snapshot_cache;
+
+bool env_flag_truthy(const char* name) {
+    const char* val = std::getenv(name);
+    if (!val || val[0] == '\0') return false;
+    return std::strcmp(val, "1") == 0 ||
+           std::strcmp(val, "true") == 0 ||
+           std::strcmp(val, "TRUE") == 0 ||
+           std::strcmp(val, "yes") == 0 ||
+           std::strcmp(val, "YES") == 0;
+}
+
+std::string resolve_snapshot_path(const void* adapter_sym_addr) {
+    const char* override_path = std::getenv("GJS_V8_SNAPSHOT_PATH");
+    if (override_path && override_path[0] != '\0') {
+        return std::string(override_path);
+    }
+    Dl_info dli{};
+    if (dladdr(adapter_sym_addr, &dli) != 0 && dli.dli_fname && dli.dli_fname[0] != '\0') {
+        std::string so_path(dli.dli_fname);
+        size_t slash = so_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            return so_path.substr(0, slash + 1) + "gjs_v8_snapshot.bin";
+        }
+        return "gjs_v8_snapshot.bin";
+    }
+    return {};
+}
+
+const v8::StartupData* maybe_load_startup_snapshot(const void* adapter_sym_addr) {
+    if (env_flag_truthy("GJS_V8_NO_SNAPSHOT")) {
+        return nullptr;
+    }
+    const std::string path = resolve_snapshot_path(adapter_sym_addr);
+    if (path.empty()) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(g_snapshot_cache_mutex);
+    auto it = g_snapshot_cache.find(path);
+    if (it != g_snapshot_cache.end()) {
+        return it->second->valid ? &it->second->startup_data : nullptr;
+    }
+
+    auto entry = std::make_unique<CachedSnapshot>();
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (ifs) {
+        std::streamsize sz = ifs.tellg();
+        if (sz > 0 && static_cast<size_t>(sz) >= gjs_v8_snapshot::kHeaderFixedBytes) {
+            entry->file_bytes.resize(static_cast<size_t>(sz));
+            ifs.seekg(0, std::ios::beg);
+            if (ifs.read(reinterpret_cast<char*>(entry->file_bytes.data()), sz)) {
+                gjs_v8_snapshot::SnapshotSlice slice{};
+                const char* v8_ver = v8::V8::GetVersion();
+                const uint32_t abi_flags = gjs_v8_snapshot::current_abi_flags();
+                if (gjs_v8_snapshot::decode_container(
+                        entry->file_bytes.data(),
+                        entry->file_bytes.size(),
+                        v8_ver ? v8_ver : "",
+                        abi_flags,
+                        &slice) == gjs_v8_snapshot::DecodeStatus::kOk) {
+                    v8::StartupData candidate{slice.data, static_cast<int>(slice.size)};
+                    if (candidate.IsValid()) {
+                        entry->startup_data = candidate;
+                        entry->valid = true;
+                    }
+                }
+            }
+        }
+    }
+
+    const v8::StartupData* result = entry->valid ? &entry->startup_data : nullptr;
+    g_snapshot_cache.emplace(path, std::move(entry));
+    return result;
+}
+
+inline v8::ScriptOrigin make_script_origin(v8::Isolate* iso, v8::Local<v8::Value> resource_name) {
+#if V8_MAJOR_VERSION >= 12
+    (void)iso;
+    return v8::ScriptOrigin(resource_name);
+#else
+    return v8::ScriptOrigin(iso, resource_name);
+#endif
+}
+
+inline v8::ScriptOrigin make_module_origin(v8::Isolate* iso, v8::Local<v8::Value> resource_name) {
+#if V8_MAJOR_VERSION >= 12
+    (void)iso;
+    return v8::ScriptOrigin(resource_name, 0, 0, false, -1,
+                            v8::Local<v8::Value>(), false, false, /*is_module=*/true);
+#else
+    return v8::ScriptOrigin(iso, resource_name, 0, 0, false, -1,
+                            v8::Local<v8::Value>(), false, false, /*is_module=*/true);
+#endif
+}
 
 void ensure_v8_initialized() {
     std::call_once(g_v8_init_once, []() {
@@ -621,8 +734,7 @@ v8::MaybeLocal<v8::Module> load_or_compile_module(V8Context* ctx, v8::Local<v8::
         v8::Local<v8::String> name_str = utf8_to_v8(iso, canonical.data(), canonical.size());
         cleanup_resolved();
 
-        v8::ScriptOrigin origin(iso, name_str, 0, 0, false, -1,
-                                v8::Local<v8::Value>(), false, false, /*is_module=*/true);
+        v8::ScriptOrigin origin = make_module_origin(iso, name_str);
         v8::ScriptCompiler::Source source(src_str, origin);
         v8::Local<v8::Module> mod;
         if (!v8::ScriptCompiler::CompileModule(iso, &source).ToLocal(&mod)) {
@@ -1002,6 +1114,18 @@ GjsStatus v8_runtime_create(const GjsRuntimeConfig* config, GjsEngineRuntime** o
     if (config && config->max_heap_bytes > 0) {
         params.constraints.set_max_old_generation_size_in_bytes(config->max_heap_bytes);
     }
+
+    const v8::StartupData* snapshot_blob =
+        maybe_load_startup_snapshot(reinterpret_cast<const void*>(&v8_runtime_create));
+    if (snapshot_blob) {
+        params.snapshot_blob = snapshot_blob;
+        params.external_references = gjs_v8_snapshot::kExternalReferences;
+    }
+#if V8_MAJOR_VERSION >= 12
+    else if (!params.external_references) {
+        params.external_references = gjs_v8_snapshot::kExternalReferences;
+    }
+#endif
 
     rt->isolate = v8::Isolate::New(params);
     if (!rt->isolate) {
@@ -1864,7 +1988,7 @@ GjsStatus v8_eval_script(GjsEngineContext* c, const char* source, size_t len,
     v8::TryCatch tc(iso);
     v8::Local<v8::String> src = utf8_to_v8(iso, source, len);
     v8::Local<v8::String> fname = cstr_to_v8(iso, filename ? filename : "<eval>");
-    v8::ScriptOrigin origin(iso, fname);
+    v8::ScriptOrigin origin = make_script_origin(iso, fname);
 
     v8::Local<v8::Script> script;
     if (!v8::Script::Compile(scope.local_ctx, src, &origin).ToLocal(&script)) {
@@ -1907,8 +2031,7 @@ GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
     std::string spec(specifier);
     v8::Local<v8::String> src_str = utf8_to_v8(iso, source, len);
     v8::Local<v8::String> name_str = utf8_to_v8(iso, spec.data(), spec.size());
-    v8::ScriptOrigin origin(iso, name_str, 0, 0, false, -1,
-                            v8::Local<v8::Value>(), false, false, /*is_module=*/true);
+    v8::ScriptOrigin origin = make_module_origin(iso, name_str);
     v8::ScriptCompiler::Source v8_src(src_str, origin);
 
     v8::Local<v8::Module> mod;
@@ -2294,7 +2417,7 @@ GjsStatus v8_debugger_eval_inspect(GjsEngineContext* c, const char* expr, size_t
 
     v8::Local<v8::String> src = utf8_to_v8(iso, expr, len);
     v8::Local<v8::String> fname = cstr_to_v8(iso, "<debugger-inspect>");
-    v8::ScriptOrigin origin(iso, fname);
+    v8::ScriptOrigin origin = make_script_origin(iso, fname);
     v8::Local<v8::Script> script;
     if (!v8::Script::Compile(scope.local_ctx, src, &origin).ToLocal(&script)) {
         if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
@@ -2422,8 +2545,13 @@ std::atomic<GjsFastI64Fn0> g_fast_i64_slots[kMaxFastI64Slots]{};
 std::mutex g_fast_i64_mutex;
 size_t g_fast_i64_count = 0;
 
+#if V8_MAJOR_VERSION >= 13
+template <size_t Slot>
+double v8_fast_i64_slot_trampoline(v8::Local<v8::Value> /*receiver*/) {
+#else
 template <size_t Slot>
 double v8_fast_i64_slot_trampoline(v8::Local<v8::Object> /*receiver*/) {
+#endif
     GjsFastI64Fn0 fn = g_fast_i64_slots[Slot].load(std::memory_order_relaxed);
     return fn ? static_cast<double>(fn()) : 0.0;
 }
@@ -2734,6 +2862,28 @@ GjsStatus v8_object_define_fast_f64_accessor(GjsEngineContext* c, GjsValueHandle
         setter ? v8_fast_f64_set_trampoline : nullptr);
 }
 
+#if V8_MAJOR_VERSION >= 13
+void v8_fast_void_method_fast_trampoline(v8::Local<v8::Value> receiver,
+                                         v8::FastApiCallbackOptions& options) {
+    v8::Isolate* iso = options.isolate;
+    if (!iso || options.data.IsEmpty() || !options.data->IsExternal()) {
+        return;
+    }
+    auto* box = static_cast<FastVoidMethodBox*>(options.data.As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->fn) {
+        return;
+    }
+    v8::HandleScope hs(iso);
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, iso->GetCurrentContext(),
+                                    receiver, box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast native method"));
+        return;
+    }
+    box->fn(native_ptr, box->userdata);
+}
+#else
 void v8_fast_void_method_fast_trampoline(v8::Local<v8::Object> receiver,
                                          v8::FastApiCallbackOptions& options) {
     if (options.data.IsEmpty() || !options.data->IsExternal() || receiver.IsEmpty()) {
@@ -2757,6 +2907,7 @@ void v8_fast_void_method_fast_trampoline(v8::Local<v8::Object> receiver,
     }
     box->fn(nbox->native_ptr, box->userdata);
 }
+#endif
 
 void v8_slow_void_method_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
     v8::Isolate* iso = info.GetIsolate();

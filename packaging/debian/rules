@@ -1,12 +1,22 @@
 #!/usr/bin/make -f
 
 export CARGO_HOME = $(CURDIR)/debian/.cargo
+GJS_V8_PROVIDER ?= auto
+GJS_BUILD_V8 ?= ON
+GJS_BUILD_SPIDERMONKEY ?= ON
+GJS_BUILD_GJS_LEGACY ?= ON
+GJS_V8_BUILD_SNAPSHOT ?= ON
 
 %:
 	dh $@
 
 override_dh_auto_configure:
-	cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+	cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+		-DGJS_V8_PROVIDER=$(GJS_V8_PROVIDER) \
+		-DGJS_BUILD_V8=$(GJS_BUILD_V8) \
+		-DGJS_BUILD_SPIDERMONKEY=$(GJS_BUILD_SPIDERMONKEY) \
+		-DGJS_BUILD_GJS_LEGACY=$(GJS_BUILD_GJS_LEGACY) \
+		-DGJS_V8_BUILD_SNAPSHOT=$(GJS_V8_BUILD_SNAPSHOT)
 
 override_dh_auto_build:
 	cmake --build build
@@ -14,8 +24,13 @@ override_dh_auto_build:
 	bash adapters/gjs_compat_shim/build_shim.sh
 
 override_dh_auto_test:
-	./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so
-	./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_spidermonkey.so
+	if [ -f ./build/adapters/libgjs_adapter_v8.so ]; then \
+		./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so; \
+		GJS_V8_NO_SNAPSHOT=1 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so; \
+	fi
+	if [ -f ./build/adapters/libgjs_adapter_spidermonkey.so ]; then \
+		./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_spidermonkey.so; \
+	fi
 	cargo test --workspace -- --test-threads=1
 
 override_dh_auto_install:

@@ -2,22 +2,54 @@ Source: gjs-v8
 Section: interpreters
 Priority: optional
 Maintainer: GJS-V8 Maintainers <dev@gjs-v8.local>
-Build-Depends: debhelper-compat (= 13), cmake, ninja-build, cargo, rustc, g++, pkg-config, libglib2.0-dev, libgirepository-2.0-dev, libcairo2-dev, libffi-dev, libsysprof-capture-4-dev, libnode-dev, libmozjs-140-dev, libgjs-dev
+Build-Depends: debhelper-compat (= 13), cmake, ninja-build, cargo, rustc, g++, pkg-config, libglib2.0-dev, libgirepository-2.0-dev, libcairo2-dev, libffi-dev, libsysprof-capture-4-dev, libnode-dev | libv8-dev, libmozjs-140-dev, libgjs-dev
 Standards-Version: 4.7.0
 Homepage: https://github.com/gauravsaini/gjs-v8
 
 Package: gjs-v8
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, libnode115 | libmozjs-140-0, libgirepository-2.0-0, libcairo2
-Description: Engine-neutral GNOME GJS runtime with pluggable V8 and SpiderMonkey backends
+Depends: ${shlibs:Depends}, ${misc:Depends}, libgirepository-2.0-0, libcairo2
+Recommends: gjs-v8-engine-v8 | gjs-v8-engine-spidermonkey
+Suggests: gjs-v8-engine-legacy
+Description: Engine-neutral GNOME GJS runtime (core CLI, embedder, and compat shim)
  Incremental compatibility layer enabling GNOME JavaScript applications and
- GNOME Shell 49 extensions to execute on Google V8 while retaining SpiderMonkey
- and legacy libgjs adapters as runtime fallbacks. Includes the gjs-v8 CLI
- (with V8 Fast API ABI v4, Chrome DevTools JSON & native Sysprof .syscap
- profiling, CDP --inspect/--inspect-stdio remote debugging, structured console
- logging, unhandled promise rejection tracking, and interactive REPL), pluggable
- engine adapters, live GTK 4 / libadwaita / Gio.DBus / Cairo bindings,
+ GNOME Shell 49 extensions to execute on pluggable JavaScript engines via a
+ strict C11 ABI. Includes the gjs-v8 CLI (ABI v4 V8 Fast API, Chrome DevTools
+ JSON & native Sysprof .syscap profiling, CDP --inspect/--inspect-stdio remote
+ debugging, structured console logging, unhandled promise rejection tracking,
+ and interactive REPL), live GTK 4 / libadwaita / Gio.DBus / Cairo bindings,
  libgjs_v8_embed.so, and the drop-in GjsContext shim libgjs_v8_compat.so.
+ .
+ Install at least one engine backend package (gjs-v8-engine-v8,
+ gjs-v8-engine-spidermonkey, or gjs-v8-engine-legacy).
+
+Package: gjs-v8-engine-v8
+Architecture: any
+Depends: gjs-v8 (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}, libnode115 | libv8
+Provides: gjs-v8-engine
+Description: Google V8 engine backend for gjs-v8 (with optional startup snapshot)
+ Pluggable Google V8 C++ engine adapter (libgjs_adapter_v8.so) supporting V8
+ 11/12/13 multi-provider builds (system libnode, standalone system libv8, or
+ custom V8) along with an optional version-validated V8 startup snapshot
+ (gjs_v8_snapshot.bin) for accelerated cold startup.
+
+Package: gjs-v8-engine-spidermonkey
+Architecture: any
+Depends: gjs-v8 (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}, libmozjs-140-0
+Provides: gjs-v8-engine
+Description: Mozilla SpiderMonkey 140 engine backend for gjs-v8
+ Pluggable Mozilla SpiderMonkey 140 C++ engine adapter
+ (libgjs_adapter_spidermonkey.so). Allows running gjs-v8 in a zero-V8
+ configuration with no dependency on Google V8 or libnode.
+
+Package: gjs-v8-engine-legacy
+Architecture: any
+Depends: gjs-v8 (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}, libgjs0
+Provides: gjs-v8-engine
+Description: Retained legacy libgjs engine backend for gjs-v8
+ Pluggable retained upstream libgjs 1.86 fallback adapter
+ (libgjs_adapter_gjs_legacy.so) for compatibility validation and incremental
+ migration.
 
 Package: gjs-v8-dev
 Architecture: any
