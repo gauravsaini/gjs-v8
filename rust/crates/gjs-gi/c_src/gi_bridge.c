@@ -1507,6 +1507,36 @@ void gi_bridge_struct_list_methods(const char* ns, const char* struct_name,
     gi_base_info_unref(info);
 }
 
+void* gi_bridge_struct_alloc_zero(const char* ns, const char* struct_name, uint64_t* out_gtype) {
+    if (out_gtype) *out_gtype = 0;
+    if (!ns || !struct_name) return NULL;
+    GIBaseInfo* info = gi_repository_find_by_name(get_repo(), ns, struct_name);
+    if (!info) return NULL;
+
+    size_t sz = 0;
+    GType gt = G_TYPE_INVALID;
+    if (GI_IS_STRUCT_INFO(info)) {
+        sz = gi_struct_info_get_size(GI_STRUCT_INFO(info));
+        gt = gi_registered_type_info_get_g_type(GI_REGISTERED_TYPE_INFO(info));
+    } else if (GI_IS_UNION_INFO(info)) {
+        sz = gi_union_info_get_size(GI_UNION_INFO(info));
+        gt = gi_registered_type_info_get_g_type(GI_REGISTERED_TYPE_INFO(info));
+    }
+    gi_base_info_unref(info);
+
+    if (sz == 0) return NULL;
+    void* raw = g_malloc0(sz);
+    if (!raw) return NULL;
+    if (gt != G_TYPE_INVALID && gt != G_TYPE_NONE && g_type_is_a(gt, G_TYPE_BOXED)) {
+        void* boxed = g_boxed_copy(gt, raw);
+        g_free(raw);
+        if (out_gtype) *out_gtype = (uint64_t)gt;
+        return boxed;
+    }
+    if (out_gtype) *out_gtype = 0;
+    return raw;
+}
+
 void* gi_bridge_boxed_copy(uint64_t gtype, void* ptr) {
     if (!ptr || gtype == G_TYPE_INVALID || gtype == G_TYPE_NONE) return ptr;
     GType gt = (GType)gtype;
@@ -3010,6 +3040,60 @@ uint32_t gi_bridge_idle_add(int32_t priority, GiBridgeSourceFn cb,
     sd->userdata = userdata;
     sd->destroy_cb = destroy_cb;
     return g_idle_add_full(priority, bridge_source_trampoline, sd, bridge_source_destroy);
+}
+
+typedef struct {
+    GClosure base;
+    GiBridgeSourceFn cb;
+    void* userdata;
+    GiBridgeDestroyFn destroy_cb;
+} BridgeSourceClosure;
+
+static void bridge_source_closure_marshal(GClosure* closure,
+                                          GValue* return_value,
+                                          guint n_param_values,
+                                          const GValue* param_values,
+                                          gpointer invocation_hint,
+                                          gpointer marshal_data) {
+    (void)n_param_values;
+    (void)param_values;
+    (void)invocation_hint;
+    (void)marshal_data;
+    BridgeSourceClosure* bc = (BridgeSourceClosure*)closure;
+    gboolean keep = FALSE;
+    if (bc->cb) {
+        keep = bc->cb(bc->userdata) ? TRUE : FALSE;
+    }
+    if (return_value && G_IS_VALUE(return_value) && G_VALUE_HOLDS_BOOLEAN(return_value)) {
+        g_value_set_boolean(return_value, keep);
+    }
+}
+
+static void bridge_source_closure_invalidate(gpointer data, GClosure* closure) {
+    (void)data;
+    BridgeSourceClosure* bc = (BridgeSourceClosure*)closure;
+    if (bc->destroy_cb && bc->userdata) {
+        bc->destroy_cb(bc->userdata);
+        bc->userdata = NULL;
+    }
+    bc->cb = NULL;
+}
+
+bool gi_bridge_source_set_closure(void* source, GiBridgeSourceFn cb,
+                                  void* userdata, GiBridgeDestroyFn destroy_cb) {
+    if (!source || !cb) {
+        if (destroy_cb && userdata) destroy_cb(userdata);
+        return false;
+    }
+    GClosure* closure = g_closure_new_simple(sizeof(BridgeSourceClosure), NULL);
+    BridgeSourceClosure* bc = (BridgeSourceClosure*)closure;
+    bc->cb = cb;
+    bc->userdata = userdata;
+    bc->destroy_cb = destroy_cb;
+    g_closure_set_marshal(closure, bridge_source_closure_marshal);
+    g_closure_add_invalidate_notifier(closure, NULL, bridge_source_closure_invalidate);
+    g_source_set_closure((GSource*)source, closure);
+    return true;
 }
 
 bool gi_bridge_source_remove(uint32_t source_id) {

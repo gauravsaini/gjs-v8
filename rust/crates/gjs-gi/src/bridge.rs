@@ -251,6 +251,11 @@ extern "C" {
         cb: GiBridgeMemberVisitor,
         userdata: *mut c_void,
     );
+    pub fn gi_bridge_struct_alloc_zero(
+        ns: *const c_char,
+        struct_name: *const c_char,
+        out_gtype: *mut u64,
+    ) -> *mut c_void;
     pub fn gi_bridge_boxed_copy(gtype: u64, ptr: *mut c_void) -> *mut c_void;
     pub fn gi_bridge_boxed_free(gtype: u64, ptr: *mut c_void);
 
@@ -427,6 +432,12 @@ extern "C" {
         userdata: *mut c_void,
         destroy_cb: GiBridgeDestroyFn,
     ) -> u32;
+    pub fn gi_bridge_source_set_closure(
+        source: *mut c_void,
+        cb: GiBridgeSourceFn,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    ) -> bool;
     pub fn gi_bridge_source_remove(source_id: u32) -> bool;
     pub fn gi_bridge_main_context_iteration(may_block: bool) -> bool;
 }
