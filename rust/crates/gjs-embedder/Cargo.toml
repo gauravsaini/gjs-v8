@@ -8,4 +8,7 @@ name = "gjs_v8_embed"
 crate-type = ["cdylib"]
 
 [dependencies]
+gjs-engine-abi = { path = "../gjs-engine-abi" }
+gjs-gi = { path = "../gjs-gi" }
 gjs-runtime = { path = "../gjs-runtime" }
+gjs-sysprof = { path = "../gjs-sysprof" }

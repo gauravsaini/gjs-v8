@@ -22,7 +22,10 @@ dependencies = [
 name = "gjs-embedder"
 version = "0.1.0"
 dependencies = [
+ "gjs-engine-abi",
+ "gjs-gi",
  "gjs-runtime",
+ "gjs-sysprof",
 ]
 
 [[package]]
