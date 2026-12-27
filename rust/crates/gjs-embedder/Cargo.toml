@@ -1,0 +1,11 @@
+[package]
+name = "gjs-embedder"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "gjs_v8_embed"
+crate-type = ["cdylib"]
+
+[dependencies]
+gjs-runtime = { path = "../gjs-runtime" }

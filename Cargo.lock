@@ -12,6 +12,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gjs-cairo"
+version = "0.1.0"
+dependencies = [
+ "gjs-engine-abi",
+]
+
+[[package]]
+name = "gjs-embedder"
+version = "0.1.0"
+dependencies = [
+ "gjs-runtime",
+]
+
+[[package]]
 name = "gjs-engine-abi"
 version = "0.1.0"
 
@@ -34,6 +48,7 @@ dependencies = [
 name = "gjs-runtime"
 version = "0.1.0"
 dependencies = [
+ "gjs-cairo",
  "gjs-engine-abi",
  "gjs-gi",
  "gjs-interop",
