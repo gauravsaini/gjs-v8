@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
-pub const GJS_ENGINE_ABI_VERSION: u32 = 2;
+pub const GJS_ENGINE_ABI_VERSION: u32 = 3;
 pub const GJS_VALUE_HANDLE_INVALID: GjsValueHandle = 0;
 
 pub type GjsValueHandle = u64;
@@ -27,6 +27,8 @@ pub const GJS_CAP_WEAK_FINALIZERS: u32 = 1 << 5;
 pub const GJS_CAP_PROFILER: u32 = 1 << 6;
 pub const GJS_CAP_DEBUGGER: u32 = 1 << 7;
 pub const GJS_CAP_TYPED_ARRAYS: u32 = 1 << 8;
+pub const GJS_CAP_FAST_API: u32 = 1 << 9;
+pub const GJS_CAP_CDP_INSPECTOR: u32 = 1 << 10;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +209,22 @@ pub type GjsUnhandledRejectionCallback = Option<
         userdata: *mut c_void,
     ),
 >;
+
+pub type GjsFastI64Fn0 = Option<unsafe extern "C" fn() -> i64>;
+pub type GjsFastBoolGetter =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, userdata: *mut c_void) -> bool>;
+pub type GjsFastBoolSetter =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, value: bool, userdata: *mut c_void)>;
+pub type GjsFastI32Getter =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, userdata: *mut c_void) -> i32>;
+pub type GjsFastI32Setter =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, value: i32, userdata: *mut c_void)>;
+pub type GjsFastF64Getter =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, userdata: *mut c_void) -> f64>;
+pub type GjsFastF64Setter =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, value: f64, userdata: *mut c_void)>;
+pub type GjsFastVoidMethod =
+    Option<unsafe extern "C" fn(native_ptr: *mut c_void, userdata: *mut c_void)>;
 
 #[repr(C)]
 pub struct GjsEngineVTable {
@@ -451,6 +469,58 @@ pub struct GjsEngineVTable {
     pub debugger_get_stack: unsafe extern "C" fn(
         ctx: *mut GjsEngineContext,
         out_json: *mut GjsOwnedString,
+    ) -> GjsStatus,
+
+    pub value_make_fast_i64_0: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        name: *const c_char,
+        func: GjsFastI64Fn0,
+        out: *mut GjsValueHandle,
+    ) -> GjsStatus,
+    pub object_define_fast_bool_accessor: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        obj: GjsValueHandle,
+        key: *const c_char,
+        class_tag: u64,
+        getter: GjsFastBoolGetter,
+        setter: GjsFastBoolSetter,
+        userdata: *mut c_void,
+        userdata_finalizer: GjsFinalizerCallback,
+    ) -> GjsStatus,
+    pub object_define_fast_i32_accessor: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        obj: GjsValueHandle,
+        key: *const c_char,
+        class_tag: u64,
+        getter: GjsFastI32Getter,
+        setter: GjsFastI32Setter,
+        userdata: *mut c_void,
+        userdata_finalizer: GjsFinalizerCallback,
+    ) -> GjsStatus,
+    pub object_define_fast_f64_accessor: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        obj: GjsValueHandle,
+        key: *const c_char,
+        class_tag: u64,
+        getter: GjsFastF64Getter,
+        setter: GjsFastF64Setter,
+        userdata: *mut c_void,
+        userdata_finalizer: GjsFinalizerCallback,
+    ) -> GjsStatus,
+    pub value_make_fast_void_method: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        name: *const c_char,
+        class_tag: u64,
+        func: GjsFastVoidMethod,
+        userdata: *mut c_void,
+        userdata_finalizer: GjsFinalizerCallback,
+        out: *mut GjsValueHandle,
+    ) -> GjsStatus,
+    pub inspector_cdp_dispatch: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        request_json: *const c_char,
+        len: usize,
+        out_response_json: *mut GjsOwnedString,
     ) -> GjsStatus,
 }
 

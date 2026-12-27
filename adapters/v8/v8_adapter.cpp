@@ -10,9 +10,12 @@
 #include <libplatform/libplatform.h>
 #include <v8.h>
 #include <v8-debug.h>
+#include <v8-fast-api-calls.h>
+#include <v8-inspector.h>
 #include <v8-profiler.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -152,6 +155,33 @@ struct CallbackBox {
     GjsFinalizerCallback userdata_finalizer = nullptr;
 };
 
+struct FastI64Box {
+    GjsFastI64Fn0 fn = nullptr;
+};
+
+struct FastAccessorBox {
+    V8Context* ctx = nullptr;
+    uint64_t class_tag = 0;
+    GjsFastBoolGetter bool_getter = nullptr;
+    GjsFastBoolSetter bool_setter = nullptr;
+    GjsFastI32Getter i32_getter = nullptr;
+    GjsFastI32Setter i32_setter = nullptr;
+    GjsFastF64Getter f64_getter = nullptr;
+    GjsFastF64Setter f64_setter = nullptr;
+    void* userdata = nullptr;
+    GjsFinalizerCallback userdata_finalizer = nullptr;
+};
+
+struct FastVoidMethodBox {
+    V8Context* ctx = nullptr;
+    uint64_t class_tag = 0;
+    GjsFastVoidMethod fn = nullptr;
+    void* userdata = nullptr;
+    GjsFinalizerCallback userdata_finalizer = nullptr;
+};
+
+struct V8InspectorState;
+
 struct SyntheticModData {
     std::string canonical;
     GjsSyntheticEvalCallback eval_cb = nullptr;
@@ -197,6 +227,10 @@ struct V8Context {
 
     std::unordered_set<NativeBox*> live_natives;
     std::vector<std::unique_ptr<CallbackBox>> live_callbacks;
+    std::vector<std::unique_ptr<FastI64Box>> live_fast_i64;
+    std::vector<std::unique_ptr<FastAccessorBox>> live_fast_accessors;
+    std::vector<std::unique_ptr<FastVoidMethodBox>> live_fast_void_methods;
+    std::unique_ptr<V8InspectorState> inspector_state;
 
     GjsModuleResolveCallback module_resolver = nullptr;
     void* module_resolver_userdata = nullptr;
@@ -716,7 +750,8 @@ void v8_get_engine_info(GjsEngineInfo* out_info) {
     out_info->kind = GJS_ENGINE_V8;
     out_info->caps = GJS_CAP_VALUE_API | GJS_CAP_ESM | GJS_CAP_SYNTHETIC_MODULES |
                      GJS_CAP_PROMISES | GJS_CAP_WEAK_FINALIZERS |
-                     GJS_CAP_PROFILER | GJS_CAP_DEBUGGER | GJS_CAP_TYPED_ARRAYS;
+                     GJS_CAP_PROFILER | GJS_CAP_DEBUGGER | GJS_CAP_TYPED_ARRAYS |
+                     GJS_CAP_FAST_API | GJS_CAP_CDP_INSPECTOR;
     out_info->engine_name = "Google V8";
     out_info->engine_version = v8::V8::GetVersion();
 }
@@ -762,6 +797,7 @@ GjsStatus v8_runtime_create(const GjsRuntimeConfig* config, GjsEngineRuntime** o
 }
 
 void v8_context_destroy(GjsEngineContext* c);
+void destroy_v8_inspector_state(V8Context* ctx);
 
 void v8_runtime_destroy(GjsEngineRuntime* r) {
     auto* rt = v8rt(r);
@@ -909,6 +945,26 @@ void v8_context_destroy(GjsEngineContext* c) {
             }
         }
         ctx->live_callbacks.clear();
+
+        for (auto& acc_box : ctx->live_fast_accessors) {
+            if (acc_box && acc_box->userdata_finalizer) {
+                acc_box->userdata_finalizer(acc_box->userdata, nullptr);
+            }
+        }
+        ctx->live_fast_accessors.clear();
+
+        for (auto& vm_box : ctx->live_fast_void_methods) {
+            if (vm_box && vm_box->userdata_finalizer) {
+                vm_box->userdata_finalizer(vm_box->userdata, nullptr);
+            }
+        }
+        ctx->live_fast_void_methods.clear();
+        ctx->live_fast_i64.clear();
+
+        if (ctx->inspector_state) {
+            v8::HandleScope hs(ctx->rt->isolate);
+            destroy_v8_inspector_state(ctx);
+        }
 
         ctx->native_private_key.Reset();
         ctx->native_obj_template.Reset();
@@ -2073,6 +2129,640 @@ GjsStatus v8_debugger_get_stack(GjsEngineContext* c, GjsOwnedString* out_json) {
     return GJS_OK;
 }
 
+/* ---------------- ABI v3: V8 Fast API, Zero-Handle Accessors & CDP Inspector ---------------- */
+
+constexpr size_t kMaxFastI64Slots = 64;
+std::atomic<GjsFastI64Fn0> g_fast_i64_slots[kMaxFastI64Slots]{};
+std::mutex g_fast_i64_mutex;
+size_t g_fast_i64_count = 0;
+
+template <size_t Slot>
+double v8_fast_i64_slot_trampoline(v8::Local<v8::Object> /*receiver*/) {
+    GjsFastI64Fn0 fn = g_fast_i64_slots[Slot].load(std::memory_order_relaxed);
+    return fn ? static_cast<double>(fn()) : 0.0;
+}
+
+template <size_t... Is>
+const v8::CFunction* get_fast_i64_cfunc_table(std::index_sequence<Is...>) {
+    static const v8::CFunction table[kMaxFastI64Slots] = {
+        v8::CFunction::Make(&v8_fast_i64_slot_trampoline<Is>)...
+    };
+    return table;
+}
+
+const v8::CFunction* alloc_fast_i64_cfunc(GjsFastI64Fn0 fn) {
+    std::lock_guard<std::mutex> lock(g_fast_i64_mutex);
+    for (size_t i = 0; i < g_fast_i64_count; ++i) {
+        if (g_fast_i64_slots[i].load(std::memory_order_relaxed) == fn) {
+            static const v8::CFunction* table =
+                get_fast_i64_cfunc_table(std::make_index_sequence<kMaxFastI64Slots>{});
+            return &table[i];
+        }
+    }
+    if (g_fast_i64_count >= kMaxFastI64Slots) {
+        return nullptr;
+    }
+    size_t slot = g_fast_i64_count++;
+    g_fast_i64_slots[slot].store(fn, std::memory_order_release);
+    static const v8::CFunction* table =
+        get_fast_i64_cfunc_table(std::make_index_sequence<kMaxFastI64Slots>{});
+    return &table[slot];
+}
+
+void v8_slow_i64_0_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastI64Box*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->fn) return;
+    info.GetReturnValue().Set(static_cast<double>(box->fn()));
+}
+
+GjsStatus v8_value_make_fast_i64_0(GjsEngineContext* c, const char* name,
+                                   GjsFastI64Fn0 fn, GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !fn || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    auto box = std::make_unique<FastI64Box>();
+    box->fn = fn;
+    FastI64Box* raw_box = box.get();
+    ctx->live_fast_i64.push_back(std::move(box));
+
+    const v8::CFunction* c_fn = alloc_fast_i64_cfunc(fn);
+    v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+        iso,
+        v8_slow_i64_0_trampoline,
+        v8::External::New(iso, raw_box),
+        v8::Local<v8::Signature>(),
+        0,
+        v8::ConstructorBehavior::kThrow,
+        v8::SideEffectType::kHasSideEffect,
+        c_fn);
+    if (name && name[0] != '\0') {
+        ft->SetClassName(cstr_to_v8(iso, name));
+    }
+    v8::Local<v8::Function> js_fn;
+    if (!ft->GetFunction(scope.local_ctx).ToLocal(&js_fn)) {
+        return GJS_ERR_INTERNAL;
+    }
+    if (name && name[0] != '\0') {
+        js_fn->SetName(cstr_to_v8(iso, name));
+    }
+    *out = alloc_handle(ctx, js_fn);
+    return *out != GJS_VALUE_HANDLE_INVALID ? GJS_OK : GJS_ERR_INTERNAL;
+}
+
+inline bool extract_v8_native_ptr_fast(V8Context* ctx, v8::Isolate* iso,
+                                       v8::Local<v8::Context> lctx,
+                                       v8::Local<v8::Value> recv,
+                                       uint64_t expected_class_tag,
+                                       void** out_ptr) {
+    if (recv.IsEmpty() || !recv->IsObject()) return false;
+    v8::Local<v8::Object> obj = recv.As<v8::Object>();
+    NativeBox* box = nullptr;
+    if (obj->InternalFieldCount() >= 2 &&
+        obj->GetAlignedPointerFromInternalField(1) == reinterpret_cast<void*>(kNativeBoxMagic)) {
+        box = static_cast<NativeBox*>(obj->GetAlignedPointerFromInternalField(0));
+    } else {
+        v8::Local<v8::Private> key = ctx->native_private_key.Get(iso);
+        v8::Local<v8::Value> existing;
+        if (obj->GetPrivate(lctx, key).ToLocal(&existing) && existing->IsExternal()) {
+            box = static_cast<NativeBox*>(existing.As<v8::External>()->Value());
+        }
+    }
+    if (!box || box->finalized || box->class_tag != expected_class_tag) {
+        return false;
+    }
+    *out_ptr = box->native_ptr;
+    return true;
+}
+
+void v8_fast_bool_get_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastAccessorBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->bool_getter) return;
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, iso->GetCurrentContext(),
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast bool getter"));
+        return;
+    }
+    info.GetReturnValue().Set(box->bool_getter(native_ptr, box->userdata));
+}
+
+void v8_fast_bool_set_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastAccessorBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->bool_setter) return;
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, iso->GetCurrentContext(),
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast bool setter"));
+        return;
+    }
+    bool v = info.Length() > 0 ? info[0]->BooleanValue(iso) : false;
+    box->bool_setter(native_ptr, v, box->userdata);
+}
+
+void v8_fast_i32_get_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastAccessorBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->i32_getter) return;
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, iso->GetCurrentContext(),
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast i32 getter"));
+        return;
+    }
+    info.GetReturnValue().Set(box->i32_getter(native_ptr, box->userdata));
+}
+
+void v8_fast_i32_set_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastAccessorBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->i32_setter) return;
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, lctx,
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast i32 setter"));
+        return;
+    }
+    int32_t v = 0;
+    if (info.Length() > 0 && !info[0]->Int32Value(lctx).To(&v)) {
+        return;
+    }
+    box->i32_setter(native_ptr, v, box->userdata);
+}
+
+void v8_fast_f64_get_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastAccessorBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->f64_getter) return;
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, iso->GetCurrentContext(),
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast f64 getter"));
+        return;
+    }
+    info.GetReturnValue().Set(box->f64_getter(native_ptr, box->userdata));
+}
+
+void v8_fast_f64_set_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastAccessorBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->f64_setter) return;
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, lctx,
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast f64 setter"));
+        return;
+    }
+    double v = 0.0;
+    if (info.Length() > 0 && !info[0]->NumberValue(lctx).To(&v)) {
+        return;
+    }
+    box->f64_setter(native_ptr, v, box->userdata);
+}
+
+GjsStatus define_v8_fast_accessor_common(V8Context* ctx, GjsValueHandle obj_h,
+                                         const char* key,
+                                         std::unique_ptr<FastAccessorBox> box,
+                                         v8::FunctionCallback get_cb,
+                                         v8::FunctionCallback set_cb) {
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+    v8::Local<v8::Value> ov;
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov->IsObject()) return GJS_ERR_TYPE;
+
+    FastAccessorBox* raw = box.get();
+
+    v8::Local<v8::External> data = v8::External::New(iso, raw);
+    v8::Local<v8::Value> getter_val = v8::Undefined(iso);
+    v8::Local<v8::Value> setter_val = v8::Undefined(iso);
+
+    if (get_cb) {
+        v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+            iso, get_cb, data, v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow);
+        v8::Local<v8::Function> fn;
+        if (!ft->GetFunction(scope.local_ctx).ToLocal(&fn)) return GJS_ERR_INTERNAL;
+        getter_val = fn;
+    }
+    if (set_cb) {
+        v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+            iso, set_cb, data, v8::Local<v8::Signature>(), 1, v8::ConstructorBehavior::kThrow);
+        v8::Local<v8::Function> fn;
+        if (!ft->GetFunction(scope.local_ctx).ToLocal(&fn)) return GJS_ERR_INTERNAL;
+        setter_val = fn;
+    }
+
+    v8::PropertyDescriptor desc(getter_val, setter_val);
+    desc.set_enumerable(true);
+    desc.set_configurable(true);
+    v8::TryCatch tc(iso);
+    v8::Maybe<bool> ok = ov.As<v8::Object>()->DefineProperty(
+        scope.local_ctx, cstr_to_v8(iso, key), desc);
+    if (ok.IsNothing() || !ok.FromJust()) {
+        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+        return GJS_ERR_EXCEPTION;
+    }
+    ctx->live_fast_accessors.push_back(std::move(box));
+    return GJS_OK;
+}
+
+GjsStatus v8_object_define_fast_bool_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                              const char* key, uint64_t class_tag,
+                                              GjsFastBoolGetter getter,
+                                              GjsFastBoolSetter setter,
+                                              void* userdata,
+                                              GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    auto box = std::make_unique<FastAccessorBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->bool_getter = getter;
+    box->bool_setter = setter;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    return define_v8_fast_accessor_common(
+        ctx, obj_h, key, std::move(box),
+        getter ? v8_fast_bool_get_trampoline : nullptr,
+        setter ? v8_fast_bool_set_trampoline : nullptr);
+}
+
+GjsStatus v8_object_define_fast_i32_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                             const char* key, uint64_t class_tag,
+                                             GjsFastI32Getter getter,
+                                             GjsFastI32Setter setter,
+                                             void* userdata,
+                                             GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    auto box = std::make_unique<FastAccessorBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->i32_getter = getter;
+    box->i32_setter = setter;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    return define_v8_fast_accessor_common(
+        ctx, obj_h, key, std::move(box),
+        getter ? v8_fast_i32_get_trampoline : nullptr,
+        setter ? v8_fast_i32_set_trampoline : nullptr);
+}
+
+GjsStatus v8_object_define_fast_f64_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                             const char* key, uint64_t class_tag,
+                                             GjsFastF64Getter getter,
+                                             GjsFastF64Setter setter,
+                                             void* userdata,
+                                             GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    auto box = std::make_unique<FastAccessorBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->f64_getter = getter;
+    box->f64_setter = setter;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    return define_v8_fast_accessor_common(
+        ctx, obj_h, key, std::move(box),
+        getter ? v8_fast_f64_get_trampoline : nullptr,
+        setter ? v8_fast_f64_set_trampoline : nullptr);
+}
+
+void v8_fast_void_method_fast_trampoline(v8::Local<v8::Object> receiver,
+                                         v8::FastApiCallbackOptions& options) {
+    if (options.data.IsEmpty() || !options.data->IsExternal() || receiver.IsEmpty()) {
+        options.fallback = true;
+        return;
+    }
+    auto* box = static_cast<FastVoidMethodBox*>(options.data.As<v8::External>()->Value());
+    if (!box || !box->fn) {
+        options.fallback = true;
+        return;
+    }
+    if (receiver->InternalFieldCount() < 2 ||
+        receiver->GetAlignedPointerFromInternalField(1) != reinterpret_cast<void*>(kNativeBoxMagic)) {
+        options.fallback = true;
+        return;
+    }
+    auto* nbox = static_cast<NativeBox*>(receiver->GetAlignedPointerFromInternalField(0));
+    if (!nbox || nbox->finalized || nbox->class_tag != box->class_tag) {
+        options.fallback = true;
+        return;
+    }
+    box->fn(nbox->native_ptr, box->userdata);
+}
+
+void v8_slow_void_method_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* iso = info.GetIsolate();
+    if (!info.Data()->IsExternal()) return;
+    auto* box = static_cast<FastVoidMethodBox*>(info.Data().As<v8::External>()->Value());
+    if (!box || !box->ctx || !box->fn) return;
+    void* native_ptr = nullptr;
+    if (!extract_v8_native_ptr_fast(box->ctx, iso, iso->GetCurrentContext(),
+                                    info.This(), box->class_tag, &native_ptr)) {
+        iso->ThrowException(make_v8_error(iso, GJS_ERROR_TYPE,
+                                          "Incompatible receiver for fast native method"));
+        return;
+    }
+    box->fn(native_ptr, box->userdata);
+}
+
+GjsStatus v8_value_make_fast_void_method(GjsEngineContext* c, const char* name,
+                                         uint64_t class_tag, GjsFastVoidMethod fn,
+                                         void* userdata,
+                                         GjsFinalizerCallback userdata_finalizer,
+                                         GjsValueHandle* out) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !fn || !out) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    auto box = std::make_unique<FastVoidMethodBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->fn = fn;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    FastVoidMethodBox* raw = box.get();
+
+    static const v8::CFunction kFastVoidMethodCFunc =
+        v8::CFunction::Make(&v8_fast_void_method_fast_trampoline);
+
+    v8::Local<v8::FunctionTemplate> ft = v8::FunctionTemplate::New(
+        iso,
+        v8_slow_void_method_trampoline,
+        v8::External::New(iso, raw),
+        v8::Local<v8::Signature>(),
+        0,
+        v8::ConstructorBehavior::kThrow,
+        v8::SideEffectType::kHasSideEffect,
+        &kFastVoidMethodCFunc);
+    if (name && name[0] != '\0') {
+        ft->SetClassName(cstr_to_v8(iso, name));
+    }
+    v8::Local<v8::Function> js_fn;
+    if (!ft->GetFunction(scope.local_ctx).ToLocal(&js_fn)) {
+        return GJS_ERR_INTERNAL;
+    }
+    if (name && name[0] != '\0') {
+        js_fn->SetName(cstr_to_v8(iso, name));
+    }
+    GjsValueHandle h = alloc_handle(ctx, js_fn);
+    if (h == GJS_VALUE_HANDLE_INVALID) {
+        return GJS_ERR_INTERNAL;
+    }
+    ctx->live_fast_void_methods.push_back(std::move(box));
+    *out = h;
+    return GJS_OK;
+}
+
+/* Real V8 Inspector (Chrome DevTools Protocol) */
+
+std::string inspector_string_view_to_utf8(const v8_inspector::StringView& sv) {
+    if (sv.length() == 0) return {};
+    if (sv.is8Bit()) {
+        const uint8_t* src = sv.characters8();
+        std::string out;
+        out.reserve(sv.length());
+        for (size_t i = 0; i < sv.length(); ++i) {
+            uint8_t ch = src[i];
+            if (ch < 0x80) {
+                out.push_back(static_cast<char>(ch));
+            } else {
+                out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+                out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+            }
+        }
+        return out;
+    }
+    const uint16_t* src = sv.characters16();
+    std::string out;
+    out.reserve(sv.length());
+    for (size_t i = 0; i < sv.length(); ++i) {
+        uint32_t cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && (i + 1) < sv.length()) {
+            uint32_t lo = src[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                ++i;
+            }
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+std::vector<uint16_t> utf8_to_utf16(const char* src, size_t len) {
+    std::vector<uint16_t> out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(src[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            cp = ((c & 0x0Fu) << 12) |
+                 ((static_cast<unsigned char>(src[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(src[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            cp = ((c & 0x07u) << 18) |
+                 ((static_cast<unsigned char>(src[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(src[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(src[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = 0xFFFD;
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            out.push_back(static_cast<uint16_t>(cp));
+        } else {
+            cp -= 0x10000;
+            out.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+class GjsV8InspectorClient final : public v8_inspector::V8InspectorClient {
+  public:
+    explicit GjsV8InspectorClient(V8Context* ctx) : ctx_(ctx) {}
+
+    v8::Local<v8::Context> ensureDefaultContextInGroup(int /*contextGroupId*/) override {
+        return ctx_->context.Get(ctx_->rt->isolate);
+    }
+
+    double currentTimeMS() override {
+        using namespace std::chrono;
+        return static_cast<double>(
+            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    }
+
+  private:
+    V8Context* ctx_;
+};
+
+class GjsV8InspectorChannel final : public v8_inspector::V8Inspector::Channel {
+  public:
+    void sendResponse(int /*callId*/,
+                      std::unique_ptr<v8_inspector::StringBuffer> message) override {
+        if (message) {
+            last_response = inspector_string_view_to_utf8(message->string());
+            has_response = true;
+        }
+    }
+
+    void sendNotification(std::unique_ptr<v8_inspector::StringBuffer> message) override {
+        if (message) {
+            notifications.push_back(inspector_string_view_to_utf8(message->string()));
+        }
+    }
+
+    void flushProtocolNotifications() override {}
+
+    std::string last_response;
+    bool has_response = false;
+    std::vector<std::string> notifications;
+};
+
+struct V8InspectorState {
+    std::unique_ptr<GjsV8InspectorClient> client;
+    std::unique_ptr<GjsV8InspectorChannel> channel;
+    std::unique_ptr<v8_inspector::V8Inspector> inspector;
+    std::unique_ptr<v8_inspector::V8InspectorSession> session;
+};
+
+void destroy_v8_inspector_state(V8Context* ctx) {
+    if (!ctx || !ctx->inspector_state) return;
+    auto& st = ctx->inspector_state;
+    if (st->inspector && !ctx->context.IsEmpty()) {
+        st->inspector->contextDestroyed(ctx->context.Get(ctx->rt->isolate));
+    }
+    if (st->session) {
+        st->session->stop();
+        st->session.reset();
+    }
+    st->inspector.reset();
+    st->channel.reset();
+    st->client.reset();
+    ctx->inspector_state.reset();
+}
+
+GjsStatus ensure_v8_inspector(V8Context* ctx, v8::Local<v8::Context> lctx) {
+    if (ctx->inspector_state) return GJS_OK;
+    auto st = std::make_unique<V8InspectorState>();
+    st->client = std::make_unique<GjsV8InspectorClient>(ctx);
+    st->channel = std::make_unique<GjsV8InspectorChannel>();
+    st->inspector = v8_inspector::V8Inspector::create(ctx->rt->isolate, st->client.get());
+    if (!st->inspector) return GJS_ERR_INTERNAL;
+
+    st->session = st->inspector->connect(
+        1, st->channel.get(), v8_inspector::StringView(),
+        v8_inspector::V8Inspector::kFullyTrusted);
+    if (!st->session) return GJS_ERR_INTERNAL;
+
+    const char* name = "gjs-v8";
+    v8_inspector::V8ContextInfo info(
+        lctx, 1,
+        v8_inspector::StringView(reinterpret_cast<const uint8_t*>(name), std::strlen(name)));
+    st->inspector->contextCreated(info);
+    ctx->inspector_state = std::move(st);
+    return GJS_OK;
+}
+
+GjsStatus v8_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_json,
+                                    size_t len, GjsOwnedString* out_response_json) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !request_json || !out_response_json) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+
+    GjsStatus st = ensure_v8_inspector(ctx, scope.local_ctx);
+    if (st != GJS_OK) return st;
+
+    auto* ch = ctx->inspector_state->channel.get();
+    ch->last_response.clear();
+    ch->has_response = false;
+    ch->notifications.clear();
+
+    bool is_ascii = true;
+    for (size_t i = 0; i < len; ++i) {
+        if (static_cast<unsigned char>(request_json[i]) >= 0x80) {
+            is_ascii = false;
+            break;
+        }
+    }
+
+    if (is_ascii) {
+        v8_inspector::StringView msg(reinterpret_cast<const uint8_t*>(request_json), len);
+        ctx->inspector_state->session->dispatchProtocolMessage(msg);
+    } else {
+        std::vector<uint16_t> u16 = utf8_to_utf16(request_json, len);
+        v8_inspector::StringView msg(u16.data(), u16.size());
+        ctx->inspector_state->session->dispatchProtocolMessage(msg);
+    }
+
+    iso->PerformMicrotaskCheckpoint();
+    if (!ch->has_response && g_v8_platform) {
+        for (int iter = 0; iter < 64 && !ch->has_response; ++iter) {
+            if (!v8::platform::PumpMessageLoop(
+                    g_v8_platform.get(), iso,
+                    v8::platform::MessageLoopBehavior::kDoNotWait)) {
+                break;
+            }
+        }
+        iso->PerformMicrotaskCheckpoint();
+    }
+
+    if (ch->has_response) {
+        *out_response_json = make_owned_string(ch->last_response);
+    } else {
+        *out_response_json = make_owned_string("{}");
+    }
+    return GJS_OK;
+}
+
 const GjsEngineVTable kV8VTable = {
     GJS_ENGINE_ABI_VERSION,
     v8_get_engine_info,
@@ -2133,6 +2823,12 @@ const GjsEngineVTable kV8VTable = {
     v8_profiler_stop,
     v8_debugger_eval_inspect,
     v8_debugger_get_stack,
+    v8_value_make_fast_i64_0,
+    v8_object_define_fast_bool_accessor,
+    v8_object_define_fast_i32_accessor,
+    v8_object_define_fast_f64_accessor,
+    v8_value_make_fast_void_method,
+    v8_inspector_cdp_dispatch,
 };
 
 }  // namespace

@@ -172,6 +172,31 @@ struct CallbackBox {
     GjsFinalizerCallback userdata_finalizer = nullptr;
 };
 
+struct FastI64Box {
+    GjsFastI64Fn0 fn = nullptr;
+};
+
+struct FastAccessorBox {
+    SmContext* ctx = nullptr;
+    uint64_t class_tag = 0;
+    GjsFastBoolGetter bool_getter = nullptr;
+    GjsFastBoolSetter bool_setter = nullptr;
+    GjsFastI32Getter i32_getter = nullptr;
+    GjsFastI32Setter i32_setter = nullptr;
+    GjsFastF64Getter f64_getter = nullptr;
+    GjsFastF64Setter f64_setter = nullptr;
+    void* userdata = nullptr;
+    GjsFinalizerCallback userdata_finalizer = nullptr;
+};
+
+struct FastVoidMethodBox {
+    SmContext* ctx = nullptr;
+    uint64_t class_tag = 0;
+    GjsFastVoidMethod fn = nullptr;
+    void* userdata = nullptr;
+    GjsFinalizerCallback userdata_finalizer = nullptr;
+};
+
 struct StoredException {
     bool present = false;
     std::string message;
@@ -212,6 +237,9 @@ struct SmContext {
 
     std::unordered_set<NativeBox*> live_natives;
     std::vector<std::unique_ptr<CallbackBox>> live_callbacks;
+    std::vector<std::unique_ptr<FastI64Box>> live_fast_i64;
+    std::vector<std::unique_ptr<FastAccessorBox>> live_fast_accessors;
+    std::vector<std::unique_ptr<FastVoidMethodBox>> live_fast_void_methods;
 
     GjsModuleResolveCallback module_resolver = nullptr;
     void* module_resolver_userdata = nullptr;
@@ -799,7 +827,8 @@ void sm_get_engine_info(GjsEngineInfo* out_info) {
     out_info->kind = GJS_ENGINE_SPIDERMONKEY;
     out_info->caps = GJS_CAP_VALUE_API | GJS_CAP_ESM | GJS_CAP_SYNTHETIC_MODULES |
                      GJS_CAP_PROMISES | GJS_CAP_WEAK_FINALIZERS |
-                     GJS_CAP_PROFILER | GJS_CAP_DEBUGGER | GJS_CAP_TYPED_ARRAYS;
+                     GJS_CAP_PROFILER | GJS_CAP_DEBUGGER | GJS_CAP_TYPED_ARRAYS |
+                     GJS_CAP_FAST_API | GJS_CAP_CDP_INSPECTOR;
     out_info->engine_name = "Mozilla SpiderMonkey";
     out_info->engine_version = JS_GetImplementationVersion();
 }
@@ -983,6 +1012,21 @@ void sm_context_destroy(GjsEngineContext* c) {
         }
     }
     ctx->live_callbacks.clear();
+
+    for (auto& acc_box : ctx->live_fast_accessors) {
+        if (acc_box && acc_box->userdata_finalizer) {
+            acc_box->userdata_finalizer(acc_box->userdata, nullptr);
+        }
+    }
+    ctx->live_fast_accessors.clear();
+
+    for (auto& vm_box : ctx->live_fast_void_methods) {
+        if (vm_box && vm_box->userdata_finalizer) {
+            vm_box->userdata_finalizer(vm_box->userdata, nullptr);
+        }
+    }
+    ctx->live_fast_void_methods.clear();
+    ctx->live_fast_i64.clear();
 
     if (ctx->rt) {
         ctx->rt->contexts.erase(ctx);
@@ -2263,6 +2307,557 @@ GjsStatus sm_debugger_get_stack(GjsEngineContext* c, GjsOwnedString* out_json) {
     return GJS_OK;
 }
 
+/* ---------------- ABI v3: Zero-Handle Fast Paths & CDP Inspector ---------------- */
+
+bool sm_fast_i64_0_trampoline(JSContext* /*cx*/, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    JS::Value slot = js::GetFunctionNativeReserved(&args.callee(), 0);
+    if (slot.isUndefined()) {
+        args.rval().setUndefined();
+        return true;
+    }
+    auto* box = static_cast<FastI64Box*>(slot.toPrivate());
+    if (!box || !box->fn) {
+        args.rval().setUndefined();
+        return true;
+    }
+    args.rval().setNumber(static_cast<double>(box->fn()));
+    return true;
+}
+
+GjsStatus sm_value_make_fast_i64_0(GjsEngineContext* c, const char* name,
+                                   GjsFastI64Fn0 fn, GjsValueHandle* out) {
+    auto* ctx = smctx(c);
+    if (!ctx || !fn || !out) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+
+    auto box = std::make_unique<FastI64Box>();
+    box->fn = fn;
+    FastI64Box* raw = box.get();
+    ctx->live_fast_i64.push_back(std::move(box));
+
+    JSFunction* jfn = js::NewFunctionWithReserved(cx, sm_fast_i64_0_trampoline, 0, 0,
+                                                  name ? name : "");
+    if (!jfn) return GJS_ERR_INTERNAL;
+    JSObject* fn_obj = JS_GetFunctionObject(jfn);
+    js::SetFunctionNativeReserved(fn_obj, 0, JS::PrivateValue(raw));
+    *out = alloc_handle(ctx, JS::ObjectValue(*fn_obj));
+    return *out != GJS_VALUE_HANDLE_INVALID ? GJS_OK : GJS_ERR_INTERNAL;
+}
+
+inline bool extract_sm_native_ptr_fast(SmContext* ctx, JSContext* cx,
+                                       JS::HandleValue recv,
+                                       uint64_t expected_class_tag,
+                                       void** out_ptr) {
+    if (!recv.isObject()) return false;
+    JS::RootedObject obj(cx, &recv.toObject());
+    JSObject* holder = nullptr;
+    if (JS::GetClass(obj) == &kNativeObjClass) {
+        holder = obj;
+    } else {
+        JS::RootedId id(cx, JS::PropertyKey::Symbol(*ctx->native_sym));
+        JS::RootedValue hv(cx);
+        if (JS_GetPropertyById(cx, obj, id, &hv) && hv.isObject() &&
+            JS::GetClass(&hv.toObject()) == &kNativeObjClass) {
+            holder = &hv.toObject();
+        }
+    }
+    if (!holder) return false;
+    JS::Value slot = JS::GetReservedSlot(holder, kNativeSlotBox);
+    if (slot.isUndefined()) return false;
+    auto* box = static_cast<NativeBox*>(slot.toPrivate());
+    if (!box || box->finalized || box->class_tag != expected_class_tag) {
+        return false;
+    }
+    *out_ptr = box->native_ptr;
+    return true;
+}
+
+bool sm_fast_bool_get_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastAccessorBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->bool_getter) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast bool getter");
+        return false;
+    }
+    args.rval().setBoolean(box->bool_getter(native_ptr, box->userdata));
+    return true;
+}
+
+bool sm_fast_bool_set_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastAccessorBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->bool_setter) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast bool setter");
+        return false;
+    }
+    bool v = argc > 0 ? JS::ToBoolean(args[0]) : false;
+    box->bool_setter(native_ptr, v, box->userdata);
+    args.rval().setUndefined();
+    return true;
+}
+
+bool sm_fast_i32_get_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastAccessorBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->i32_getter) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast i32 getter");
+        return false;
+    }
+    args.rval().setInt32(box->i32_getter(native_ptr, box->userdata));
+    return true;
+}
+
+bool sm_fast_i32_set_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastAccessorBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->i32_setter) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast i32 setter");
+        return false;
+    }
+    int32_t v = 0;
+    if (argc > 0 && !JS::ToInt32(cx, args[0], &v)) {
+        return false;
+    }
+    box->i32_setter(native_ptr, v, box->userdata);
+    args.rval().setUndefined();
+    return true;
+}
+
+bool sm_fast_f64_get_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastAccessorBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->f64_getter) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast f64 getter");
+        return false;
+    }
+    args.rval().setNumber(box->f64_getter(native_ptr, box->userdata));
+    return true;
+}
+
+bool sm_fast_f64_set_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastAccessorBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->f64_setter) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast f64 setter");
+        return false;
+    }
+    double v = 0.0;
+    if (argc > 0 && !JS::ToNumber(cx, args[0], &v)) {
+        return false;
+    }
+    box->f64_setter(native_ptr, v, box->userdata);
+    args.rval().setUndefined();
+    return true;
+}
+
+GjsStatus define_sm_fast_accessor_common(SmContext* ctx, GjsValueHandle obj_h,
+                                         const char* key,
+                                         std::unique_ptr<FastAccessorBox> box,
+                                         JSNative get_cb, JSNative set_cb) {
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+    JS::RootedValue ov(cx);
+    GjsStatus st = lookup_handle(ctx, obj_h, &ov);
+    if (st != GJS_OK) return st;
+    if (!ov.isObject()) return GJS_ERR_TYPE;
+    JS::RootedObject obj(cx, &ov.toObject());
+
+    FastAccessorBox* raw = box.get();
+
+    JS::RootedObject getter_obj(cx);
+    JS::RootedObject setter_obj(cx);
+    if (get_cb) {
+        JSFunction* gfn = js::NewFunctionWithReserved(cx, get_cb, 0, 0, key);
+        if (!gfn) return GJS_ERR_INTERNAL;
+        getter_obj = JS_GetFunctionObject(gfn);
+        js::SetFunctionNativeReserved(getter_obj, 0, JS::PrivateValue(raw));
+    }
+    if (set_cb) {
+        JSFunction* sfn = js::NewFunctionWithReserved(cx, set_cb, 1, 0, key);
+        if (!sfn) return GJS_ERR_INTERNAL;
+        setter_obj = JS_GetFunctionObject(sfn);
+        js::SetFunctionNativeReserved(setter_obj, 0, JS::PrivateValue(raw));
+    }
+
+    if (!JS_DefineProperty(cx, obj, key, getter_obj, setter_obj, JSPROP_ENUMERATE)) {
+        capture_pending_exception(ctx);
+        return GJS_ERR_EXCEPTION;
+    }
+    ctx->live_fast_accessors.push_back(std::move(box));
+    return GJS_OK;
+}
+
+GjsStatus sm_object_define_fast_bool_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                              const char* key, uint64_t class_tag,
+                                              GjsFastBoolGetter getter,
+                                              GjsFastBoolSetter setter,
+                                              void* userdata,
+                                              GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = smctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    auto box = std::make_unique<FastAccessorBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->bool_getter = getter;
+    box->bool_setter = setter;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    return define_sm_fast_accessor_common(
+        ctx, obj_h, key, std::move(box),
+        getter ? sm_fast_bool_get_trampoline : nullptr,
+        setter ? sm_fast_bool_set_trampoline : nullptr);
+}
+
+GjsStatus sm_object_define_fast_i32_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                             const char* key, uint64_t class_tag,
+                                             GjsFastI32Getter getter,
+                                             GjsFastI32Setter setter,
+                                             void* userdata,
+                                             GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = smctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    auto box = std::make_unique<FastAccessorBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->i32_getter = getter;
+    box->i32_setter = setter;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    return define_sm_fast_accessor_common(
+        ctx, obj_h, key, std::move(box),
+        getter ? sm_fast_i32_get_trampoline : nullptr,
+        setter ? sm_fast_i32_set_trampoline : nullptr);
+}
+
+GjsStatus sm_object_define_fast_f64_accessor(GjsEngineContext* c, GjsValueHandle obj_h,
+                                             const char* key, uint64_t class_tag,
+                                             GjsFastF64Getter getter,
+                                             GjsFastF64Setter setter,
+                                             void* userdata,
+                                             GjsFinalizerCallback userdata_finalizer) {
+    auto* ctx = smctx(c);
+    if (!ctx || !key || (!getter && !setter)) return GJS_ERR_INVALID_ARG;
+    auto box = std::make_unique<FastAccessorBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->f64_getter = getter;
+    box->f64_setter = setter;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    return define_sm_fast_accessor_common(
+        ctx, obj_h, key, std::move(box),
+        getter ? sm_fast_f64_get_trampoline : nullptr,
+        setter ? sm_fast_f64_set_trampoline : nullptr);
+}
+
+bool sm_fast_void_method_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
+    JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+    auto* box = static_cast<FastVoidMethodBox*>(
+        js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
+    if (!box || !box->ctx || !box->fn) return true;
+    void* native_ptr = nullptr;
+    if (!extract_sm_native_ptr_fast(box->ctx, cx, args.thisv(), box->class_tag, &native_ptr)) {
+        throw_sm_error(cx, GJS_ERROR_TYPE, "Incompatible receiver for fast native method");
+        return false;
+    }
+    box->fn(native_ptr, box->userdata);
+    args.rval().setUndefined();
+    return true;
+}
+
+GjsStatus sm_value_make_fast_void_method(GjsEngineContext* c, const char* name,
+                                         uint64_t class_tag, GjsFastVoidMethod fn,
+                                         void* userdata,
+                                         GjsFinalizerCallback userdata_finalizer,
+                                         GjsValueHandle* out) {
+    auto* ctx = smctx(c);
+    if (!ctx || !fn || !out) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+
+    auto box = std::make_unique<FastVoidMethodBox>();
+    box->ctx = ctx;
+    box->class_tag = class_tag;
+    box->fn = fn;
+    box->userdata = userdata;
+    box->userdata_finalizer = userdata_finalizer;
+    FastVoidMethodBox* raw = box.get();
+
+    JSFunction* jfn = js::NewFunctionWithReserved(cx, sm_fast_void_method_trampoline, 0, 0,
+                                                  name ? name : "");
+    if (!jfn) return GJS_ERR_INTERNAL;
+    JSObject* fn_obj = JS_GetFunctionObject(jfn);
+    js::SetFunctionNativeReserved(fn_obj, 0, JS::PrivateValue(raw));
+    GjsValueHandle h = alloc_handle(ctx, JS::ObjectValue(*fn_obj));
+    if (h == GJS_VALUE_HANDLE_INVALID) {
+        return GJS_ERR_INTERNAL;
+    }
+    ctx->live_fast_void_methods.push_back(std::move(box));
+    *out = h;
+    return GJS_OK;
+}
+
+/* SpiderMonkey Chrome DevTools Protocol (CDP) JSON-RPC Dispatcher */
+
+std::vector<char16_t> sm_utf8_to_utf16(const char* src, size_t len) {
+    std::vector<char16_t> out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(src[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            cp = ((c & 0x0Fu) << 12) |
+                 ((static_cast<unsigned char>(src[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(src[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            cp = ((c & 0x07u) << 18) |
+                 ((static_cast<unsigned char>(src[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(src[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(src[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = 0xFFFD;
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char16_t>(cp));
+        } else {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+std::string sm_format_cdp_remote_object(JSContext* cx, JS::HandleValue val, bool return_by_value) {
+    std::ostringstream os;
+    if (val.isUndefined()) {
+        os << "{\"type\":\"undefined\"}";
+        return os.str();
+    }
+    if (val.isNull()) {
+        os << "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}";
+        return os.str();
+    }
+    if (val.isBoolean()) {
+        os << "{\"type\":\"boolean\",\"value\":" << (val.toBoolean() ? "true" : "false") << '}';
+        return os.str();
+    }
+    if (val.isNumber()) {
+        double d = val.toNumber();
+        os << "{\"type\":\"number\"";
+        if (std::isnan(d)) {
+            os << ",\"unserializableValue\":\"NaN\",\"description\":\"NaN\"";
+        } else if (std::isinf(d)) {
+            const char* s = d < 0 ? "-Infinity" : "Infinity";
+            os << ",\"unserializableValue\":" << json_escape_str(s)
+               << ",\"description\":" << json_escape_str(s);
+        } else if (val.isInt32()) {
+            int32_t iv = val.toInt32();
+            os << ",\"value\":" << iv << ",\"description\":\"" << iv << "\"";
+        } else {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", d);
+            os << ",\"value\":" << buf << ",\"description\":" << json_escape_str(buf);
+        }
+        os << '}';
+        return os.str();
+    }
+    if (val.isString()) {
+        std::string s = js_str_to_utf8(cx, val.toString());
+        os << "{\"type\":\"string\",\"value\":" << json_escape_str(s) << '}';
+        return os.str();
+    }
+    if (val.isObject()) {
+        JS::RootedObject obj(cx, &val.toObject());
+        if (JS_ObjectIsFunction(obj)) {
+            std::string desc = "function () { [native code] }";
+            JS::RootedString ds(cx, JS::ToString(cx, val));
+            if (ds) desc = js_str_to_utf8(cx, ds);
+            else JS_ClearPendingException(cx);
+            os << "{\"type\":\"function\",\"className\":\"Function\",\"description\":"
+               << json_escape_str(desc) << '}';
+            return os.str();
+        }
+        const JSClass* clasp = JS::GetClass(obj);
+        std::string class_name = (clasp && clasp->name) ? clasp->name : "Object";
+        bool is_arr = false;
+        (void)JS::IsArrayObject(cx, obj, &is_arr);
+        os << "{\"type\":\"object\"";
+        if (is_arr) {
+            os << ",\"subtype\":\"array\"";
+        } else if (JS_ErrorFromException(cx, obj)) {
+            os << ",\"subtype\":\"error\"";
+        }
+        os << ",\"className\":" << json_escape_str(class_name);
+        std::string desc = class_name;
+        JS::RootedString ds(cx, JS::ToString(cx, val));
+        if (ds) desc = js_str_to_utf8(cx, ds);
+        else JS_ClearPendingException(cx);
+        os << ",\"description\":" << json_escape_str(desc);
+        if (return_by_value) {
+            std::string jval;
+            JS::RootedValue copy_v(cx, val);
+            JS::RootedObject replacer(cx, nullptr);
+            JS::RootedValue space(cx, JS::UndefinedValue());
+            if (JS::ToJSON(cx, copy_v, replacer, space, sm_json_write_cb, &jval) && !jval.empty()) {
+                os << ",\"value\":" << jval;
+            } else {
+                JS_ClearPendingException(cx);
+            }
+        }
+        os << '}';
+        return os.str();
+    }
+    os << "{\"type\":\"undefined\"}";
+    return os.str();
+}
+
+GjsStatus sm_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_json,
+                                    size_t len, GjsOwnedString* out_response_json) {
+    auto* ctx = smctx(c);
+    if (!ctx || !request_json || !out_response_json) return GJS_ERR_INVALID_ARG;
+    JSContext* cx = ctx->rt->cx;
+    JSAutoRealm ar(cx, *ctx->global);
+
+    std::vector<char16_t> u16 = sm_utf8_to_utf16(request_json, len);
+    JS::RootedValue req_val(cx);
+    if (!JS_ParseJSON(cx, u16.data(), static_cast<uint32_t>(u16.size()), &req_val) ||
+        !req_val.isObject()) {
+        JS_ClearPendingException(cx);
+        *out_response_json = make_owned_string(
+            "{\"error\":{\"code\":-32700,\"message\":\"Message must be a valid JSON object\"}}");
+        return GJS_OK;
+    }
+
+    JS::RootedObject req_obj(cx, &req_val.toObject());
+    int64_t call_id = 0;
+    bool has_id = false;
+    JS::RootedValue id_v(cx);
+    if (JS_GetProperty(cx, req_obj, "id", &id_v) && id_v.isNumber()) {
+        call_id = static_cast<int64_t>(id_v.toNumber());
+        has_id = true;
+    } else if (JS_IsExceptionPending(cx)) {
+        JS_ClearPendingException(cx);
+    }
+
+    std::string method;
+    JS::RootedValue method_v(cx);
+    if (JS_GetProperty(cx, req_obj, "method", &method_v) && method_v.isString()) {
+        method = js_str_to_utf8(cx, method_v.toString());
+    } else if (JS_IsExceptionPending(cx)) {
+        JS_ClearPendingException(cx);
+    }
+
+    JS::RootedObject params_obj(cx);
+    JS::RootedValue params_v(cx);
+    if (JS_GetProperty(cx, req_obj, "params", &params_v) && params_v.isObject()) {
+        params_obj = &params_v.toObject();
+    } else if (JS_IsExceptionPending(cx)) {
+        JS_ClearPendingException(cx);
+    }
+
+    std::ostringstream os;
+    if (method == "Runtime.enable" || method == "Runtime.disable" ||
+        method == "Debugger.disable" || method == "HeapProfiler.enable" ||
+        method == "HeapProfiler.disable" || method == "Profiler.enable" ||
+        method == "Profiler.disable") {
+        os << "{\"id\":" << (has_id ? call_id : 0) << ",\"result\":{}}";
+    } else if (method == "Debugger.enable") {
+        os << "{\"id\":" << (has_id ? call_id : 0)
+           << ",\"result\":{\"debuggerId\":\"sm-debugger-1\"}}";
+    } else if (method == "HeapProfiler.collectGarbage") {
+        JS_GC(cx);
+        ctx->rt->gc_count++;
+        os << "{\"id\":" << (has_id ? call_id : 0) << ",\"result\":{}}";
+    } else if (method == "Runtime.evaluate") {
+        std::string expr;
+        bool return_by_value = false;
+        if (params_obj) {
+            JS::RootedValue ev(cx);
+            if (JS_GetProperty(cx, params_obj, "expression", &ev) && ev.isString()) {
+                expr = js_str_to_utf8(cx, ev.toString());
+            } else if (JS_IsExceptionPending(cx)) {
+                JS_ClearPendingException(cx);
+            }
+            JS::RootedValue rbv(cx);
+            if (JS_GetProperty(cx, params_obj, "returnByValue", &rbv) && rbv.isBoolean()) {
+                return_by_value = rbv.toBoolean();
+            } else if (JS_IsExceptionPending(cx)) {
+                JS_ClearPendingException(cx);
+            }
+        }
+
+        JS::CompileOptions opts(cx);
+        opts.setFileAndLine("<cdp-evaluate>", 1);
+        JS::SourceText<mozilla::Utf8Unit> src_buf;
+        JS::RootedValue rval(cx);
+        bool ok = src_buf.init(cx, expr.data(), expr.size(), JS::SourceOwnership::Borrowed) &&
+                  JS::Evaluate(cx, opts, src_buf, &rval);
+        if (ok) {
+            js::RunJobs(cx);
+            if (JS_IsExceptionPending(cx)) {
+                ok = false;
+            }
+        }
+
+        if (!ok) {
+            StoredException saved = ctx->last_exception;
+            capture_pending_exception(ctx);
+            StoredException err = ctx->last_exception;
+            ctx->last_exception = std::move(saved);
+            os << "{\"id\":" << (has_id ? call_id : 0)
+               << ",\"result\":{\"result\":{\"type\":\"object\",\"subtype\":\"error\",\"description\":"
+               << json_escape_str(err.message)
+               << "},\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\""
+               << ",\"lineNumber\":" << (err.line > 0 ? err.line - 1 : 0)
+               << ",\"columnNumber\":" << (err.column > 0 ? err.column - 1 : 0)
+               << ",\"exception\":{\"type\":\"object\",\"subtype\":\"error\",\"description\":"
+               << json_escape_str(err.message) << "}}}}";
+        } else {
+            os << "{\"id\":" << (has_id ? call_id : 0)
+               << ",\"result\":{\"result\":"
+               << sm_format_cdp_remote_object(cx, rval, return_by_value) << "}}";
+        }
+    } else {
+        os << "{\"id\":" << (has_id ? call_id : 0)
+           << ",\"error\":{\"code\":-32601,\"message\":"
+           << json_escape_str("'" + method + "' wasn't found") << "}}";
+    }
+
+    *out_response_json = make_owned_string(os.str());
+    return GJS_OK;
+}
+
 const GjsEngineVTable kSmVTable = {
     GJS_ENGINE_ABI_VERSION,
     sm_get_engine_info,
@@ -2323,6 +2918,12 @@ const GjsEngineVTable kSmVTable = {
     sm_profiler_stop,
     sm_debugger_eval_inspect,
     sm_debugger_get_stack,
+    sm_value_make_fast_i64_0,
+    sm_object_define_fast_bool_accessor,
+    sm_object_define_fast_i32_accessor,
+    sm_object_define_fast_f64_accessor,
+    sm_value_make_fast_void_method,
+    sm_inspector_cdp_dispatch,
 };
 
 }  // namespace

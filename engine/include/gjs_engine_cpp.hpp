@@ -131,6 +131,21 @@ inline Exception take_exception(const GjsEngineVTable* vt, GjsEngineContext* ctx
     return ex;
 }
 
+inline GjsStatus cdp_dispatch(const GjsEngineVTable* vt,
+                              GjsEngineContext* ctx,
+                              const std::string& request_json,
+                              std::string* out_response_json) {
+    GjsOwnedString raw{};
+    GjsStatus st = vt->inspector_cdp_dispatch(
+        ctx, request_json.data(), request_json.size(), &raw);
+    if (st == GJS_OK && out_response_json) {
+        *out_response_json = take_owned_string(vt, raw);
+    } else if (raw.data) {
+        vt->free_string(raw);
+    }
+    return st;
+}
+
 class Runtime {
   public:
     Runtime(const GjsEngineVTable* vt, const GjsRuntimeConfig& cfg) : vt_(vt) {

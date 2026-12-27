@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define GJS_ENGINE_ABI_VERSION 2u
+#define GJS_ENGINE_ABI_VERSION 3u
 
 typedef enum GjsEngineKind {
     GJS_ENGINE_UNKNOWN = 0,
@@ -37,7 +37,9 @@ typedef enum GjsEngineCaps {
     GJS_CAP_WEAK_FINALIZERS = 1u << 5,
     GJS_CAP_PROFILER = 1u << 6,
     GJS_CAP_DEBUGGER = 1u << 7,
-    GJS_CAP_TYPED_ARRAYS = 1u << 8
+    GJS_CAP_TYPED_ARRAYS = 1u << 8,
+    GJS_CAP_FAST_API = 1u << 9,
+    GJS_CAP_CDP_INSPECTOR = 1u << 10
 } GjsEngineCaps;
 
 typedef enum GjsStatus {
@@ -202,6 +204,16 @@ typedef void (*GjsUnhandledRejectionCallback)(GjsEngineContext* ctx,
                                               GjsValueHandle reason,
                                               bool is_handled,
                                               void* userdata);
+
+/* ABI v3: Zero-handle fast native call & primitive property accessor signatures. */
+typedef int64_t (*GjsFastI64Fn0)(void);
+typedef bool (*GjsFastBoolGetter)(void* native_ptr, void* userdata);
+typedef void (*GjsFastBoolSetter)(void* native_ptr, bool value, void* userdata);
+typedef int32_t (*GjsFastI32Getter)(void* native_ptr, void* userdata);
+typedef void (*GjsFastI32Setter)(void* native_ptr, int32_t value, void* userdata);
+typedef double (*GjsFastF64Getter)(void* native_ptr, void* userdata);
+typedef void (*GjsFastF64Setter)(void* native_ptr, double value, void* userdata);
+typedef void (*GjsFastVoidMethod)(void* native_ptr, void* userdata);
 
 typedef struct GjsEngineVTable {
     uint32_t abi_version;
@@ -372,6 +384,53 @@ typedef struct GjsEngineVTable {
                                        GjsOwnedString* out_json);
     GjsStatus (*debugger_get_stack)(GjsEngineContext* ctx,
                                     GjsOwnedString* out_json);
+
+    /* ABI v3: V8 Fast API & zero-handle primitive fast paths */
+    GjsStatus (*value_make_fast_i64_0)(GjsEngineContext* ctx,
+                                       const char* name,
+                                       GjsFastI64Fn0 fn,
+                                       GjsValueHandle* out);
+    GjsStatus (*object_define_fast_bool_accessor)(
+        GjsEngineContext* ctx,
+        GjsValueHandle obj,
+        const char* key,
+        uint64_t class_tag,
+        GjsFastBoolGetter getter,
+        GjsFastBoolSetter setter,
+        void* userdata,
+        GjsFinalizerCallback userdata_finalizer);
+    GjsStatus (*object_define_fast_i32_accessor)(
+        GjsEngineContext* ctx,
+        GjsValueHandle obj,
+        const char* key,
+        uint64_t class_tag,
+        GjsFastI32Getter getter,
+        GjsFastI32Setter setter,
+        void* userdata,
+        GjsFinalizerCallback userdata_finalizer);
+    GjsStatus (*object_define_fast_f64_accessor)(
+        GjsEngineContext* ctx,
+        GjsValueHandle obj,
+        const char* key,
+        uint64_t class_tag,
+        GjsFastF64Getter getter,
+        GjsFastF64Setter setter,
+        void* userdata,
+        GjsFinalizerCallback userdata_finalizer);
+    GjsStatus (*value_make_fast_void_method)(
+        GjsEngineContext* ctx,
+        const char* name,
+        uint64_t class_tag,
+        GjsFastVoidMethod fn,
+        void* userdata,
+        GjsFinalizerCallback userdata_finalizer,
+        GjsValueHandle* out);
+
+    /* ABI v3: Chrome DevTools Protocol (CDP) Inspector */
+    GjsStatus (*inspector_cdp_dispatch)(GjsEngineContext* ctx,
+                                        const char* request_json,
+                                        size_t len,
+                                        GjsOwnedString* out_response_json);
 } GjsEngineVTable;
 
 /* Symbol exported by every dynamically loadable C++ engine adapter (.so). */
