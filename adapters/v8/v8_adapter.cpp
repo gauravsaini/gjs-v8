@@ -107,6 +107,33 @@ v8::Local<v8::String> cstr_to_v8(v8::Isolate* isolate, const char* s) {
 struct V8Runtime;
 struct V8Context;
 
+struct DepthGuard {
+    uint32_t& depth;
+    explicit DepthGuard(uint32_t& d) : depth(d) { ++depth; }
+    ~DepthGuard() { --depth; }
+    DepthGuard(const DepthGuard&) = delete;
+    DepthGuard& operator=(const DepthGuard&) = delete;
+};
+
+struct BoolGuard {
+    bool& flag;
+    explicit BoolGuard(bool& f) : flag(f) { flag = true; }
+    ~BoolGuard() { flag = false; }
+    BoolGuard(const BoolGuard&) = delete;
+    BoolGuard& operator=(const BoolGuard&) = delete;
+};
+
+struct DynamicImportState {
+    V8Context* ctx = nullptr;
+    v8::Global<v8::Promise::Resolver> resolver;
+    v8::Global<v8::Module> module;
+};
+
+struct PendingV8Rejection {
+    v8::Global<v8::Promise> promise;
+    v8::Global<v8::Value> reason;
+};
+
 struct HandleSlot {
     v8::Global<v8::Value> value;
     uint32_t refcount = 0;
@@ -237,9 +264,15 @@ struct V8Context {
     std::unordered_map<std::string, v8::Global<v8::Module>> modules_by_spec;
     std::unordered_map<int, std::string> spec_by_mod_hash;
     std::unordered_map<int, SyntheticModData> synthetic_by_mod_hash;
+    std::unordered_map<int, v8::Global<v8::Promise>> module_eval_promises;
+    std::unordered_set<DynamicImportState*> live_dynamic_imports;
 
-    GjsUnhandledRejectionCallback rejection_hook = nullptr;
-    void* rejection_hook_userdata = nullptr;
+    uint32_t js_call_depth = 0;
+    bool draining_microtasks = false;
+
+    GjsUnhandledRejectionCallback unhandled_rejection_cb = nullptr;
+    void* unhandled_rejection_userdata = nullptr;
+    std::vector<PendingV8Rejection> pending_unhandled_rejections;
 
     StoredException last_exception;
     PendingThrow pending_throw;
@@ -406,6 +439,7 @@ void native_fn_trampoline(const v8::FunctionCallbackInfo<v8::Value>& info) {
     auto* box = static_cast<CallbackBox*>(info.Data().As<v8::External>()->Value());
     if (!box || !box->ctx || !box->cb) return;
     V8Context* ctx = box->ctx;
+    DepthGuard jg(ctx->js_call_depth);
 
     GjsValueHandle this_h = alloc_handle(ctx, info.This());
     std::vector<GjsValueHandle> argv_h;
@@ -499,6 +533,7 @@ v8::MaybeLocal<v8::Value> v8_synthetic_eval_cb(v8::Local<v8::Context> lctx,
     v8::Isolate* iso = lctx->GetIsolate();
     auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
     if (!ctx) return v8::MaybeLocal<v8::Value>();
+    DepthGuard jg(ctx->js_call_depth);
 
     auto it = ctx->synthetic_by_mod_hash.find(mod->GetIdentityHash());
     if (it == ctx->synthetic_by_mod_hash.end() || !it->second.eval_cb) {
@@ -639,6 +674,175 @@ v8::MaybeLocal<v8::Module> v8_resolve_module_cb(v8::Local<v8::Context> lctx,
     return load_or_compile_module(ctx, lctx, ref, spec);
 }
 
+void v8_remove_pending_rejection(V8Context* ctx, v8::Local<v8::Promise> promise) {
+    if (!ctx || promise.IsEmpty()) return;
+    for (auto it = ctx->pending_unhandled_rejections.begin();
+         it != ctx->pending_unhandled_rejections.end(); ++it) {
+        if (it->promise == promise) {
+            it->promise.Reset();
+            it->reason.Reset();
+            ctx->pending_unhandled_rejections.erase(it);
+            return;
+        }
+    }
+}
+
+void v8_extract_rejection_strings(v8::Isolate* iso, v8::Local<v8::Context> lctx,
+                                  v8::Local<v8::Value> reason,
+                                  std::string& out_reason,
+                                  std::string& out_stack) {
+    out_reason.clear();
+    out_stack.clear();
+    if (reason.IsEmpty() || reason->IsUndefined()) {
+        out_reason = "undefined";
+        return;
+    }
+    if (reason->IsNull()) {
+        out_reason = "null";
+        return;
+    }
+    {
+        v8::TryCatch tc(iso);
+        v8::Local<v8::String> s;
+        if (reason->ToString(lctx).ToLocal(&s)) {
+            out_reason = v8_str_to_utf8(iso, s);
+        } else {
+            out_reason = "<unprintable rejection reason>";
+        }
+    }
+    if (reason->IsObject()) {
+        v8::TryCatch tc(iso);
+        v8::Local<v8::Object> obj = reason.As<v8::Object>();
+        v8::Local<v8::Value> stack_val;
+        if (obj->Get(lctx, cstr_to_v8(iso, "stack")).ToLocal(&stack_val) &&
+            stack_val->IsString()) {
+            out_stack = v8_str_to_utf8(iso, stack_val);
+        }
+    }
+}
+
+void v8_flush_unhandled_rejections(V8Context* ctx, v8::Local<v8::Context> lctx) {
+    if (!ctx || ctx->pending_unhandled_rejections.empty()) return;
+    v8::Isolate* iso = ctx->rt->isolate;
+    std::vector<PendingV8Rejection> batch;
+    batch.swap(ctx->pending_unhandled_rejections);
+
+    for (auto& entry : batch) {
+        v8::Local<v8::Promise> promise = entry.promise.Get(iso);
+        v8::Local<v8::Value> reason = entry.reason.Get(iso);
+        entry.promise.Reset();
+        entry.reason.Reset();
+        if (!promise.IsEmpty() && promise->HasHandler()) {
+            continue;
+        }
+        if (!ctx->unhandled_rejection_cb) {
+            continue;
+        }
+        std::string reason_utf8;
+        std::string stack_utf8;
+        v8_extract_rejection_strings(iso, lctx, reason, reason_utf8, stack_utf8);
+        ctx->unhandled_rejection_cb(
+            reinterpret_cast<GjsEngineContext*>(ctx),
+            reason_utf8.c_str(),
+            stack_utf8.c_str(),
+            ctx->unhandled_rejection_userdata);
+    }
+}
+
+void v8_drain_microtasks_internal(V8Context* ctx, v8::Local<v8::Context> lctx,
+                                  bool flush_rejections) {
+    if (!ctx || !ctx->rt || !ctx->rt->isolate) return;
+    if (ctx->draining_microtasks) return;
+    {
+        BoolGuard dg(ctx->draining_microtasks);
+        ctx->rt->isolate->PerformMicrotaskCheckpoint();
+    }
+    if (flush_rejections) {
+        v8_flush_unhandled_rejections(ctx, lctx);
+    }
+}
+
+void v8_dynamic_import_on_fulfilled(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    if (!info.Data()->IsExternal()) return;
+    auto* state = static_cast<DynamicImportState*>(info.Data().As<v8::External>()->Value());
+    if (!state || !state->ctx) return;
+    v8::Isolate* iso = info.GetIsolate();
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    v8::Local<v8::Promise::Resolver> resolver = state->resolver.Get(iso);
+    v8::Local<v8::Module> mod = state->module.Get(iso);
+    V8Context* ctx = state->ctx;
+    ctx->live_dynamic_imports.erase(state);
+    state->resolver.Reset();
+    state->module.Reset();
+    delete state;
+    if (!resolver.IsEmpty() && !mod.IsEmpty()) {
+        bool ok = resolver->Resolve(lctx, mod->GetModuleNamespace()).FromMaybe(false);
+        (void)ok;
+    }
+}
+
+void v8_dynamic_import_on_rejected(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    if (!info.Data()->IsExternal()) return;
+    auto* state = static_cast<DynamicImportState*>(info.Data().As<v8::External>()->Value());
+    if (!state || !state->ctx) return;
+    v8::Isolate* iso = info.GetIsolate();
+    v8::Local<v8::Context> lctx = iso->GetCurrentContext();
+    v8::Local<v8::Promise::Resolver> resolver = state->resolver.Get(iso);
+    v8::Local<v8::Value> reason = info.Length() > 0 ? info[0] : v8::Undefined(iso).As<v8::Value>();
+    V8Context* ctx = state->ctx;
+    ctx->live_dynamic_imports.erase(state);
+    state->resolver.Reset();
+    state->module.Reset();
+    delete state;
+    if (!resolver.IsEmpty()) {
+        bool ok = resolver->Reject(lctx, reason).FromMaybe(false);
+        (void)ok;
+    }
+}
+
+void v8_attach_dynamic_import_reactions(V8Context* ctx,
+                                        v8::Local<v8::Context> lctx,
+                                        v8::Local<v8::Promise> eval_promise,
+                                        v8::Local<v8::Promise::Resolver> resolver,
+                                        v8::Local<v8::Module> mod) {
+    v8::Isolate* iso = lctx->GetIsolate();
+    v8::Promise::PromiseState pstate = eval_promise->State();
+    if (pstate == v8::Promise::kFulfilled) {
+        bool ok = resolver->Resolve(lctx, mod->GetModuleNamespace()).FromMaybe(false);
+        (void)ok;
+        return;
+    }
+    if (pstate == v8::Promise::kRejected) {
+        eval_promise->MarkAsHandled();
+        v8_remove_pending_rejection(ctx, eval_promise);
+        bool ok = resolver->Reject(lctx, eval_promise->Result()).FromMaybe(false);
+        (void)ok;
+        return;
+    }
+
+    auto* state = new DynamicImportState();
+    state->ctx = ctx;
+    state->resolver.Reset(iso, resolver);
+    state->module.Reset(iso, mod);
+    ctx->live_dynamic_imports.insert(state);
+
+    v8::Local<v8::External> ext = v8::External::New(iso, state);
+    v8::Local<v8::Function> on_fulfilled;
+    v8::Local<v8::Function> on_rejected;
+    if (!v8::Function::New(lctx, v8_dynamic_import_on_fulfilled, ext).ToLocal(&on_fulfilled) ||
+        !v8::Function::New(lctx, v8_dynamic_import_on_rejected, ext).ToLocal(&on_rejected) ||
+        eval_promise->Then(lctx, on_fulfilled, on_rejected).IsEmpty()) {
+        ctx->live_dynamic_imports.erase(state);
+        state->resolver.Reset();
+        state->module.Reset();
+        delete state;
+        bool ok = resolver->Reject(
+            lctx, make_v8_error(iso, GJS_ERROR_GENERIC, "Failed to attach dynamic import reactions"))
+            .FromMaybe(false);
+        (void)ok;
+    }
+}
+
 v8::MaybeLocal<v8::Promise> v8_dynamic_import_cb(
     v8::Local<v8::Context> lctx,
     v8::Local<v8::Data> /*host_defined_options*/,
@@ -679,24 +883,46 @@ v8::MaybeLocal<v8::Promise> v8_dynamic_import_cb(
             return resolver->GetPromise();
         }
     }
-    if (mod->GetStatus() == v8::Module::kInstantiated) {
-        v8::Local<v8::Value> eval_res;
-        if (!mod->Evaluate(lctx).ToLocal(&eval_res)) {
-            v8::Local<v8::Value> err = tc.HasCaught()
-                ? tc.Exception()
-                : make_v8_error(iso, GJS_ERROR_GENERIC, "Failed to evaluate module: " + spec);
-            bool ignored = resolver->Reject(lctx, err).FromMaybe(false);
-            (void)ignored;
+
+    v8::Module::Status mstatus = mod->GetStatus();
+    if (mstatus == v8::Module::kErrored) {
+        bool ignored = resolver->Reject(lctx, mod->GetException()).FromMaybe(false);
+        (void)ignored;
+        return resolver->GetPromise();
+    }
+    if (mstatus == v8::Module::kEvaluated) {
+        bool resolved_ok = resolver->Resolve(lctx, mod->GetModuleNamespace()).FromMaybe(false);
+        (void)resolved_ok;
+        return resolver->GetPromise();
+    }
+    if (mstatus == v8::Module::kEvaluating) {
+        auto it = ctx->module_eval_promises.find(mod->GetIdentityHash());
+        if (it != ctx->module_eval_promises.end() && !it->second.IsEmpty()) {
+            v8_attach_dynamic_import_reactions(ctx, lctx, it->second.Get(iso), resolver, mod);
             return resolver->GetPromise();
         }
-        if (eval_res->IsPromise()) {
-            iso->PerformMicrotaskCheckpoint();
-            v8::Local<v8::Promise> p = eval_res.As<v8::Promise>();
-            if (p->State() == v8::Promise::kRejected) {
-                bool ignored = resolver->Reject(lctx, p->Result()).FromMaybe(false);
+        bool resolved_ok = resolver->Resolve(lctx, mod->GetModuleNamespace()).FromMaybe(false);
+        (void)resolved_ok;
+        return resolver->GetPromise();
+    }
+    if (mstatus == v8::Module::kInstantiated) {
+        v8::Local<v8::Value> eval_res;
+        {
+            DepthGuard jg(ctx->js_call_depth);
+            if (!mod->Evaluate(lctx).ToLocal(&eval_res)) {
+                v8::Local<v8::Value> err = tc.HasCaught()
+                    ? tc.Exception()
+                    : make_v8_error(iso, GJS_ERROR_GENERIC, "Failed to evaluate module: " + spec);
+                bool ignored = resolver->Reject(lctx, err).FromMaybe(false);
                 (void)ignored;
                 return resolver->GetPromise();
             }
+        }
+        if (eval_res->IsPromise()) {
+            v8::Local<v8::Promise> eval_promise = eval_res.As<v8::Promise>();
+            ctx->module_eval_promises[mod->GetIdentityHash()].Reset(iso, eval_promise);
+            v8_attach_dynamic_import_reactions(ctx, lctx, eval_promise, resolver, mod);
+            return resolver->GetPromise();
         }
     }
     bool resolved_ok = resolver->Resolve(lctx, mod->GetModuleNamespace()).FromMaybe(false);
@@ -721,25 +947,26 @@ void v8_init_import_meta_cb(v8::Local<v8::Context> lctx,
 
 void v8_promise_reject_cb(v8::PromiseRejectMessage msg) {
     v8::Local<v8::Promise> promise = msg.GetPromise();
+    if (promise.IsEmpty()) return;
     v8::Isolate* iso = promise->GetIsolate();
     v8::Local<v8::Context> lctx = iso->GetCurrentContext();
     if (lctx.IsEmpty()) return;
     auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
-    if (!ctx || !ctx->rejection_hook) return;
+    if (!ctx) return;
 
     v8::PromiseRejectEvent ev = msg.GetEvent();
-    if (ev != v8::kPromiseRejectWithNoHandler && ev != v8::kPromiseHandlerAddedAfterReject) {
-        return;
+    if (ev == v8::kPromiseRejectWithNoHandler) {
+        v8_remove_pending_rejection(ctx, promise);
+        PendingV8Rejection entry;
+        entry.promise.Reset(iso, promise);
+        v8::Local<v8::Value> reason = msg.GetValue().IsEmpty()
+            ? v8::Undefined(iso).As<v8::Value>()
+            : msg.GetValue();
+        entry.reason.Reset(iso, reason);
+        ctx->pending_unhandled_rejections.push_back(std::move(entry));
+    } else if (ev == v8::kPromiseHandlerAddedAfterReject) {
+        v8_remove_pending_rejection(ctx, promise);
     }
-    GjsValueHandle ph = alloc_handle(ctx, promise);
-    GjsValueHandle rh = alloc_handle(ctx, msg.GetValue().IsEmpty() ? v8::Undefined(iso).As<v8::Value>() : msg.GetValue());
-    ctx->rejection_hook(
-        reinterpret_cast<GjsEngineContext*>(ctx),
-        ph, rh,
-        ev == v8::kPromiseHandlerAddedAfterReject,
-        ctx->rejection_hook_userdata);
-    release_handle_internal(ctx, rh);
-    release_handle_internal(ctx, ph);
 }
 
 /* ---------------- VTable Implementations ---------------- */
@@ -938,6 +1165,26 @@ void v8_context_destroy(GjsEngineContext* c) {
         ctx->modules_by_spec.clear();
         ctx->spec_by_mod_hash.clear();
         ctx->synthetic_by_mod_hash.clear();
+
+        for (auto& kv : ctx->module_eval_promises) {
+            kv.second.Reset();
+        }
+        ctx->module_eval_promises.clear();
+
+        for (DynamicImportState* dis : ctx->live_dynamic_imports) {
+            if (dis) {
+                dis->resolver.Reset();
+                dis->module.Reset();
+                delete dis;
+            }
+        }
+        ctx->live_dynamic_imports.clear();
+
+        for (auto& rej : ctx->pending_unhandled_rejections) {
+            rej.promise.Reset();
+            rej.reason.Reset();
+        }
+        ctx->pending_unhandled_rejections.clear();
 
         for (auto& cb_box : ctx->live_callbacks) {
             if (cb_box && cb_box->userdata_finalizer && cb_box->userdata) {
@@ -1559,9 +1806,12 @@ GjsStatus v8_value_call(GjsEngineContext* c, GjsValueHandle func_h, GjsValueHand
 
     v8::TryCatch tc(iso);
     v8::Local<v8::Value> res;
-    if (!fv.As<v8::Function>()->Call(scope.local_ctx, rv, static_cast<int>(args.size()), args.data()).ToLocal(&res)) {
-        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!fv.As<v8::Function>()->Call(scope.local_ctx, rv, static_cast<int>(args.size()), args.data()).ToLocal(&res)) {
+            if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+            return GJS_ERR_EXCEPTION;
+        }
     }
     if (out_result) {
         *out_result = alloc_handle(ctx, res);
@@ -1593,9 +1843,12 @@ GjsStatus v8_value_construct(GjsEngineContext* c, GjsValueHandle ctor_h,
 
     v8::TryCatch tc(iso);
     v8::Local<v8::Object> res;
-    if (!fv.As<v8::Function>()->NewInstance(scope.local_ctx, static_cast<int>(args.size()), args.data()).ToLocal(&res)) {
-        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!fv.As<v8::Function>()->NewInstance(scope.local_ctx, static_cast<int>(args.size()), args.data()).ToLocal(&res)) {
+            if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+            return GJS_ERR_EXCEPTION;
+        }
     }
     *out_result = alloc_handle(ctx, res);
     return GJS_OK;
@@ -1619,11 +1872,16 @@ GjsStatus v8_eval_script(GjsEngineContext* c, const char* source, size_t len,
         return GJS_ERR_EXCEPTION;
     }
     v8::Local<v8::Value> res;
-    if (!script->Run(scope.local_ctx).ToLocal(&res)) {
-        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!script->Run(scope.local_ctx).ToLocal(&res)) {
+            if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+            return GJS_ERR_EXCEPTION;
+        }
     }
-    iso->PerformMicrotaskCheckpoint();
+    if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+        v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
+    }
     if (out_result) {
         *out_result = alloc_handle(ctx, res);
     }
@@ -1667,24 +1925,46 @@ GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
     }
 
     v8::Local<v8::Value> eval_res;
-    if (!mod->Evaluate(scope.local_ctx).ToLocal(&eval_res)) {
-        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!mod->Evaluate(scope.local_ctx).ToLocal(&eval_res)) {
+            if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+            return GJS_ERR_EXCEPTION;
+        }
+    }
+    if (eval_res->IsPromise()) {
+        ctx->module_eval_promises[mod->GetIdentityHash()].Reset(iso, eval_res.As<v8::Promise>());
     }
 
-    iso->PerformMicrotaskCheckpoint();
+    bool should_drain = (ctx->js_call_depth == 0 && !ctx->draining_microtasks);
+    if (should_drain) {
+        v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/false);
+    }
 
     if (eval_res->IsPromise()) {
         v8::Local<v8::Promise> p = eval_res.As<v8::Promise>();
         if (p->State() == v8::Promise::kRejected) {
+            p->MarkAsHandled();
+            v8_remove_pending_rejection(ctx, p);
             record_exception_from_value(ctx, scope.local_ctx, p->Result(), v8::Local<v8::Message>());
+            if (should_drain) {
+                v8_flush_unhandled_rejections(ctx, scope.local_ctx);
+            }
             return GJS_ERR_EXCEPTION;
+        }
+        if (should_drain) {
+            v8_flush_unhandled_rejections(ctx, scope.local_ctx);
         }
         if (out_result) {
             *out_result = alloc_handle(ctx, p->State() == v8::Promise::kFulfilled ? p->Result() : eval_res);
         }
-    } else if (out_result) {
-        *out_result = alloc_handle(ctx, eval_res);
+    } else {
+        if (should_drain) {
+            v8_flush_unhandled_rejections(ctx, scope.local_ctx);
+        }
+        if (out_result) {
+            *out_result = alloc_handle(ctx, eval_res);
+        }
     }
     return GJS_OK;
 }
@@ -1793,17 +2073,18 @@ GjsStatus v8_drain_microtasks(GjsEngineContext* c) {
     auto* ctx = v8ctx(c);
     if (!ctx || !ctx->rt || !ctx->rt->isolate) return GJS_ERR_INVALID_ARG;
     V8Scope scope(ctx);
-    ctx->rt->isolate->PerformMicrotaskCheckpoint();
+    v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
     return GJS_OK;
 }
 
-GjsStatus v8_set_unhandled_rejection_hook(GjsEngineContext* c,
-                                          GjsUnhandledRejectionCallback cb,
-                                          void* userdata) {
+GjsStatus v8_context_set_unhandled_rejection_callback(
+    GjsEngineContext* c,
+    GjsUnhandledRejectionCallback cb,
+    void* userdata) {
     auto* ctx = v8ctx(c);
     if (!ctx) return GJS_ERR_INVALID_ARG;
-    ctx->rejection_hook = cb;
-    ctx->rejection_hook_userdata = userdata;
+    ctx->unhandled_rejection_cb = cb;
+    ctx->unhandled_rejection_userdata = userdata;
     return GJS_OK;
 }
 
@@ -2020,11 +2301,16 @@ GjsStatus v8_debugger_eval_inspect(GjsEngineContext* c, const char* expr, size_t
         return GJS_ERR_EXCEPTION;
     }
     v8::Local<v8::Value> val;
-    if (!script->Run(scope.local_ctx).ToLocal(&val)) {
-        if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!script->Run(scope.local_ctx).ToLocal(&val)) {
+            if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
+            return GJS_ERR_EXCEPTION;
+        }
     }
-    iso->PerformMicrotaskCheckpoint();
+    if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+        v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
+    }
 
     std::string type_str = v8_value_type_name(val);
     std::string class_name;
@@ -2734,16 +3020,21 @@ GjsStatus v8_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_jso
         }
     }
 
-    if (is_ascii) {
-        v8_inspector::StringView msg(reinterpret_cast<const uint8_t*>(request_json), len);
-        ctx->inspector_state->session->dispatchProtocolMessage(msg);
-    } else {
-        std::vector<uint16_t> u16 = utf8_to_utf16(request_json, len);
-        v8_inspector::StringView msg(u16.data(), u16.size());
-        ctx->inspector_state->session->dispatchProtocolMessage(msg);
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (is_ascii) {
+            v8_inspector::StringView msg(reinterpret_cast<const uint8_t*>(request_json), len);
+            ctx->inspector_state->session->dispatchProtocolMessage(msg);
+        } else {
+            std::vector<uint16_t> u16 = utf8_to_utf16(request_json, len);
+            v8_inspector::StringView msg(u16.data(), u16.size());
+            ctx->inspector_state->session->dispatchProtocolMessage(msg);
+        }
     }
 
-    iso->PerformMicrotaskCheckpoint();
+    if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+        v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
+    }
     if (!ch->has_response && g_v8_platform) {
         for (int iter = 0; iter < 64 && !ch->has_response; ++iter) {
             if (!v8::platform::PumpMessageLoop(
@@ -2752,7 +3043,9 @@ GjsStatus v8_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_jso
                 break;
             }
         }
-        iso->PerformMicrotaskCheckpoint();
+        if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+            v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
+        }
     }
 
     if (ch->has_response) {
@@ -2814,7 +3107,6 @@ const GjsEngineVTable kV8VTable = {
     v8_throw_error,
     v8_promise_new,
     v8_drain_microtasks,
-    v8_set_unhandled_rejection_hook,
     v8_free_bytes,
     v8_value_make_uint8_array,
     v8_value_get_uint8_array,
@@ -2829,6 +3121,7 @@ const GjsEngineVTable kV8VTable = {
     v8_object_define_fast_f64_accessor,
     v8_value_make_fast_void_method,
     v8_inspector_cdp_dispatch,
+    v8_context_set_unhandled_rejection_callback,
 };
 
 }  // namespace

@@ -347,7 +347,7 @@ pub enum ResolvedModuleSpec {
 }
 
 type ModuleResolverFn = Box<dyn Fn(&EngineContext, Option<&str>, &str) -> ResolvedModuleSpec>;
-type RejectionHookFn = Box<dyn Fn(&EngineContext, JsValue, JsValue, bool)>;
+type UnhandledRejectionFn = Box<dyn Fn(&str, &str)>;
 
 struct ModuleResolverState {
     ctx_weak: Weak<ContextInner>,
@@ -360,9 +360,8 @@ struct SyntheticEvalState {
     evaluator: Box<dyn Fn(&EngineContext, &str) -> EngineResult<Vec<(String, JsValue)>>>,
 }
 
-struct RejectionHookState {
-    ctx_weak: Weak<ContextInner>,
-    hook: RejectionHookFn,
+struct RejectionHandlerState {
+    handler: UnhandledRejectionFn,
 }
 
 struct ContextInner {
@@ -370,7 +369,7 @@ struct ContextInner {
     raw: *mut GjsEngineContext,
     alive: Cell<bool>,
     resolver_box: RefCell<Option<Box<ModuleResolverState>>>,
-    rejection_box: RefCell<Option<Box<RejectionHookState>>>,
+    rejection_box: RefCell<Option<Box<RejectionHandlerState>>>,
 }
 
 impl Drop for ContextInner {
@@ -665,32 +664,27 @@ unsafe extern "C" fn module_resolve_trampoline(
     }
 }
 
-unsafe extern "C" fn rejection_hook_trampoline(
+unsafe extern "C" fn rejection_handler_trampoline(
     _ctx: *mut GjsEngineContext,
-    promise: GjsValueHandle,
-    reason: GjsValueHandle,
-    is_handled: bool,
+    reason_utf8: *const c_char,
+    stack_utf8: *const c_char,
     userdata: *mut c_void,
 ) {
     if userdata.is_null() {
         return;
     }
-    let state = &*(userdata as *const RejectionHookState);
-    let Some(inner) = state.ctx_weak.upgrade() else {
-        return;
+    let state = &*(userdata as *const RejectionHandlerState);
+    let reason = if reason_utf8.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        CStr::from_ptr(reason_utf8).to_string_lossy()
     };
-    let ctx = EngineContext { inner };
-    let _ = (ctx.vt().value_retain)(ctx.raw(), promise);
-    let _ = (ctx.vt().value_retain)(ctx.raw(), reason);
-    let pv = JsValue {
-        ctx: ctx.inner.clone(),
-        handle: promise,
+    let stack = if stack_utf8.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        CStr::from_ptr(stack_utf8).to_string_lossy()
     };
-    let rv = JsValue {
-        ctx: ctx.inner.clone(),
-        handle: reason,
-    };
-    (state.hook)(&ctx, pv, rv, is_handled);
+    (state.handler)(reason.as_ref(), stack.as_ref());
 }
 
 impl EngineContext {
@@ -1417,24 +1411,27 @@ impl EngineContext {
         self.check_status(st, "drain_microtasks")
     }
 
-    pub fn set_unhandled_rejection_hook<F>(&self, hook: F) -> EngineResult<()>
-    where
-        F: Fn(&EngineContext, JsValue, JsValue, bool) + 'static,
-    {
-        let boxed = Box::new(RejectionHookState {
-            ctx_weak: Rc::downgrade(&self.inner),
-            hook: Box::new(hook),
+    pub fn set_unhandled_rejection_handler<F: Fn(&str, &str) + 'static>(
+        &self,
+        handler: F,
+    ) -> EngineResult<()> {
+        let boxed = Box::new(RejectionHandlerState {
+            handler: Box::new(handler),
         });
-        let raw_ptr = (&*boxed as *const RejectionHookState) as *mut c_void;
-        *self.inner.rejection_box.borrow_mut() = Some(boxed);
+        let raw_ptr = (&*boxed as *const RejectionHandlerState) as *mut c_void;
         let st = unsafe {
-            (self.vt().set_unhandled_rejection_hook)(
+            (self.vt().context_set_unhandled_rejection_callback)(
                 self.raw(),
-                Some(rejection_hook_trampoline),
+                Some(rejection_handler_trampoline),
                 raw_ptr,
             )
         };
-        self.check_status(st, "set_unhandled_rejection_hook")
+        if st != GjsStatus::Ok {
+            drop(boxed);
+            return self.check_status(st, "context_set_unhandled_rejection_callback");
+        }
+        *self.inner.rejection_box.borrow_mut() = Some(boxed);
+        Ok(())
     }
 
     pub fn has_exception(&self) -> bool {
@@ -2008,6 +2005,84 @@ mod tests {
     #[test]
     fn rust_abi_spidermonkey_smoke() {
         run_smoke_on("libgjs_adapter_spidermonkey.so");
+    }
+
+    #[test]
+    fn rust_abi_unhandled_rejection_v8() {
+        run_unhandled_rejection_on("libgjs_adapter_v8.so");
+    }
+
+    #[test]
+    fn rust_abi_unhandled_rejection_spidermonkey() {
+        run_unhandled_rejection_on("libgjs_adapter_spidermonkey.so");
+    }
+
+    fn run_unhandled_rejection_on(so_name: &str) {
+        let lib = AdapterLibrary::load(adapter_path(so_name)).expect("load adapter");
+        let rt = EngineRuntime::new(lib, 0, true).expect("create runtime");
+        let ctx = rt.create_context().expect("create context");
+
+        let seen: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = seen.clone();
+        ctx.set_unhandled_rejection_handler(move |reason, stack| {
+            seen_cb.borrow_mut().push((reason.to_string(), stack.to_string()));
+        })
+        .expect("set_unhandled_rejection_handler");
+
+        // 1. Handled rejection (both immediate .catch and async try/catch) must NOT fire
+        ctx.eval_script(
+            "const p = Promise.reject(new Error('handled-rust'));\n\
+             p.catch(() => {});\n\
+             (async () => {\n\
+               await Promise.resolve('ok');\n\
+               const r = new Promise((_, rej) => rej('caught-in-async'));\n\
+               try { await r; } catch (_) {}\n\
+             })();",
+            "handled_rust.js",
+        )
+        .expect("eval handled");
+        ctx.drain_microtasks().expect("drain handled");
+        assert!(
+            seen.borrow().is_empty(),
+            "handled rejection must not fire callback, got: {:?}",
+            seen.borrow()
+        );
+
+        // 2. Unhandled rejection must fire exactly once with reason & stack
+        ctx.eval_script(
+            "(async () => {\n\
+               await Promise.resolve('step1');\n\
+               await Promise.reject(new Error('boom-unhandled-rust'));\n\
+             })().then(() => {}).catch();",
+            "unhandled_rust.js",
+        )
+        .expect("eval unhandled");
+        ctx.drain_microtasks().expect("drain unhandled");
+        {
+            let records = seen.borrow();
+            assert_eq!(
+                records.len(),
+                1,
+                "unhandled rejection must fire exactly once, got: {:?}",
+                *records
+            );
+            assert!(
+                records[0].0.contains("boom-unhandled-rust"),
+                "unexpected reason: {}",
+                records[0].0
+            );
+            assert!(
+                !records[0].1.is_empty(),
+                "expected non-empty stack trace for Error rejection"
+            );
+        }
+
+        // 3. Subsequent drain_microtasks must NOT fire again
+        ctx.drain_microtasks().expect("second drain");
+        assert_eq!(seen.borrow().len(), 1);
+
+        let stats = rt.memory_stats().expect("memory_stats");
+        assert_eq!(stats.live_handles, 0);
     }
 
     #[test]

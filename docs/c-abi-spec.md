@@ -1,4 +1,4 @@
-# GJS-V8 Engine Abstraction C ABI Specification (v3)
+# GJS-V8 Engine Abstraction C ABI Specification (v4)
 
 **Header**: [`engine/include/gjs_engine_abi.h`](../engine/include/gjs_engine_abi.h)
 **C++ RAII Wrapper**: [`engine/include/gjs_engine_cpp.hpp`](../engine/include/gjs_engine_cpp.hpp)
@@ -93,3 +93,27 @@ When `eval_module` (or dynamic `import()`) encounters an import specifier:
   - Dispatches a synchronous JSON-RPC Chrome DevTools Protocol message (`Runtime.enable`, `Runtime.evaluate`, `Debugger.enable`, `HeapProfiler.collectGarbage`, etc.) and returns the JSON response string in `out_response_json` (freed via `free_string`).
   - On V8, backed by real `v8_inspector::V8Inspector` + `V8InspectorSession` from `<v8-inspector.h>`.
   - On SpiderMonkey, backed by a compatible JSON-RPC CDP dispatcher over SpiderMonkey's `JS_ParseJSON` / `JS::Evaluate` / `JS_GC`.
+
+## 8. ABI v4 Extensions (Unhandled Promise Rejections & Async ESM Re-entrancy Safety)
+
+### Unhandled Promise Rejection Callback
+```c
+typedef void (*GjsUnhandledRejectionCallback)(GjsEngineContext* ctx,
+                                              const char* reason_utf8,
+                                              const char* stack_utf8,
+                                              void* userdata);
+
+GjsStatus (*context_set_unhandled_rejection_callback)(
+    GjsEngineContext* ctx,
+    GjsUnhandledRejectionCallback cb,
+    void* userdata);
+```
+- **Contract**:
+  - Registers a per-context callback invoked with UTF-8 `reason_utf8` and `stack_utf8` (never `NULL`; `""` when no stack is present) for every Promise that remains unhandled after microtasks finish draining. Passing `cb = NULL` unregisters the callback cleanly (`GJS_OK`).
+  - **V8**: Wired to `v8::Isolate::SetPromiseRejectCallback` tracking `kPromiseRejectWithNoHandler` and removing entries on `kPromiseHandlerAddedAfterReject`. Still-unhandled rejections are flushed once at the end of `drain_microtasks` (after `PerformMicrotaskCheckpoint()`).
+  - **SpiderMonkey**: Wired to `JS::SetPromiseRejectionTrackerCallback` tracking `JS::PromiseRejectionHandlingState::Unhandled` and removing entries on `JS::PromiseRejectionHandlingState::Handled`. Still-unhandled rejections are flushed once at the end of `drain_microtasks` (after `js::RunJobs(cx)`).
+  - **GJS Legacy**: Returns `GJS_ERR_UNSUPPORTED`.
+
+### Re-entrant Microtask & Async ESM Evaluation Safety
+- Nested `eval_script`, `debugger_eval_inspect`, and `inspector_cdp_dispatch` calls invoked re-entrantly from within a native callback during JS or ESM evaluation do **not** drain the microtask/job queue mid-frame; draining occurs only at the outermost exit or via explicit `drain_microtasks`.
+- Dynamic `import()` on V8 chains `.Then(on_fulfilled, on_rejected)` onto the module evaluation promise instead of synchronously draining microtasks inside `HostImportModuleDynamicallyCallback`, preventing re-entrant `AsyncModuleExecutionFulfilled` assertions on top-level-`await` module graphs.

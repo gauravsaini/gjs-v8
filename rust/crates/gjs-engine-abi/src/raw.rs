@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
-pub const GJS_ENGINE_ABI_VERSION: u32 = 3;
+pub const GJS_ENGINE_ABI_VERSION: u32 = 4;
 pub const GJS_VALUE_HANDLE_INVALID: GjsValueHandle = 0;
 
 pub type GjsValueHandle = u64;
@@ -203,9 +203,8 @@ pub type GjsModuleResolveCallback = Option<
 pub type GjsUnhandledRejectionCallback = Option<
     unsafe extern "C" fn(
         ctx: *mut GjsEngineContext,
-        promise: GjsValueHandle,
-        reason: GjsValueHandle,
-        is_handled: bool,
+        reason_utf8: *const c_char,
+        stack_utf8: *const c_char,
         userdata: *mut c_void,
     ),
 >;
@@ -428,11 +427,6 @@ pub struct GjsEngineVTable {
         out_reject: *mut GjsValueHandle,
     ) -> GjsStatus,
     pub drain_microtasks: unsafe extern "C" fn(ctx: *mut GjsEngineContext) -> GjsStatus,
-    pub set_unhandled_rejection_hook: unsafe extern "C" fn(
-        ctx: *mut GjsEngineContext,
-        cb: GjsUnhandledRejectionCallback,
-        userdata: *mut c_void,
-    ) -> GjsStatus,
 
     pub free_bytes: unsafe extern "C" fn(bytes: GjsOwnedBytes),
     pub value_make_uint8_array: unsafe extern "C" fn(
@@ -521,6 +515,11 @@ pub struct GjsEngineVTable {
         request_json: *const c_char,
         len: usize,
         out_response_json: *mut GjsOwnedString,
+    ) -> GjsStatus,
+    pub context_set_unhandled_rejection_callback: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        cb: GjsUnhandledRejectionCallback,
+        userdata: *mut c_void,
     ) -> GjsStatus,
 }
 
