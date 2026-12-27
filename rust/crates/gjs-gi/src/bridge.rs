@@ -257,6 +257,8 @@ extern "C" {
     pub fn gi_bridge_compiled_has_out_args(cfn: *const GiCompiledFunc) -> bool;
     pub fn gi_bridge_compiled_has_async_cb(cfn: *const GiCompiledFunc) -> bool;
     pub fn gi_bridge_compiled_has_callbacks(cfn: *const GiCompiledFunc) -> bool;
+    pub fn gi_bridge_compiled_symbol(cfn: *const GiCompiledFunc) -> *const c_char;
+    pub fn gi_bridge_compiled_js_length(cfn: *const GiCompiledFunc) -> u8;
     pub fn gi_bridge_compiled_arg_is_callback(
         cfn: *const GiCompiledFunc,
         js_arg_idx: usize,
@@ -459,6 +461,14 @@ extern "C" {
         out_ns: *mut *mut c_char,
         out_name: *mut *mut c_char,
     ) -> bool;
+    pub fn gi_bridge_find_exact_gtype_info(
+        gtype: u64,
+        out_ns: *mut *mut c_char,
+        out_name: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_gobject_mark_disposed(gobj: *mut c_void);
+    pub fn gi_bridge_gobject_is_disposed(gobj: *mut c_void) -> bool;
+    pub fn gi_bridge_gdk_atom_name(atom_ptr: *mut c_void) -> *mut c_char;
 
     pub fn gi_bridge_gobject_new(
         gtype: u64,
@@ -512,6 +522,12 @@ extern "C" {
     pub fn gi_bridge_gtype_strv() -> u64;
 
     pub fn gi_bridge_gobject_find_raw_pspec(gtype: u64, prop_name: *const c_char) -> *mut c_void;
+    pub fn gi_bridge_gobject_prop_accessors(
+        gtype: u64,
+        prop_name: *const c_char,
+        out_getter: *mut *mut c_char,
+        out_setter: *mut *mut c_char,
+    ) -> bool;
     pub fn gi_bridge_gobject_list_raw_pspecs(gtype: u64, out_pspecs: *mut *mut *mut c_void) -> usize;
     pub fn gi_bridge_free_ptr_array(ptr: *mut c_void);
     pub fn gi_bridge_pspec_ref(pspec: *mut c_void);

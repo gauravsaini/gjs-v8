@@ -226,6 +226,7 @@ impl GjsRuntimeManager {
                                 "gc".into(),
                                 "exit".into(),
                                 "addressOf".into(),
+                                "addressOfGObject".into(),
                                 "engineInfo".into(),
                             ],
                             evaluator: Box::new(move |ctx, _| {
@@ -238,6 +239,7 @@ impl GjsRuntimeManager {
                                     ("gc".into(), sys.get_property("gc")?),
                                     ("exit".into(), sys.get_property("exit")?),
                                     ("addressOf".into(), sys.get_property("addressOf")?),
+                                    ("addressOfGObject".into(), sys.get_property("addressOfGObject")?),
                                     ("engineInfo".into(), sys.get_property("engineInfo")?),
                                 ])
                             }),

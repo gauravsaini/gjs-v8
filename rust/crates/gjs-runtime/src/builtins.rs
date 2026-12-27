@@ -1035,11 +1035,37 @@ pub fn build_system_module(
     })?;
     sys.set_property("exit", &exit_fn)?;
 
-    let addr_fn = ctx.make_function("addressOf", |inv| {
-        let h = inv.args.first().map(|v| v.raw()).unwrap_or(0);
-        inv.ctx.make_string(&format!("0x{h:016x}"))
-    })?;
+    let addr_fn = ctx.eval_script(
+        r#"(function() {
+            const ids = new WeakMap();
+            let nextId = 0x10000001;
+            return function addressOf(obj) {
+                if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) {
+                    return '0x0';
+                }
+                let id = ids.get(obj);
+                if (id === undefined) {
+                    id = nextId++;
+                    ids.set(obj, id);
+                }
+                return '0x' + id.toString(16);
+            };
+        })()"#,
+        "<gjs-system-address-of>",
+    )?;
     sys.set_property("addressOf", &addr_fn)?;
+
+    let addr_gobj_fn = ctx.make_function("addressOfGObject", |inv| {
+        let Some(val) = inv.args.first() else {
+            return Err(gjs_engine_abi::EngineError::Status(
+                gjs_engine_abi::raw::GjsStatus::ErrType,
+                "System.addressOfGObject requires a GObject argument".into(),
+            ));
+        };
+        let addr = gjs_gi::gobject_address_of(inv.ctx, val)?;
+        inv.ctx.make_string(&addr)
+    })?;
+    sys.set_property("addressOfGObject", &addr_gobj_fn)?;
 
     let gi_diag = gi.clone();
     let diag_fn = ctx.make_function("engineInfo", move |inv| {

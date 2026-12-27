@@ -168,6 +168,8 @@ const GiCompiledFunc* gi_bridge_compile_function(const char* ns,
 bool gi_bridge_compiled_has_out_args(const GiCompiledFunc* cfn);
 bool gi_bridge_compiled_has_async_cb(const GiCompiledFunc* cfn);
 bool gi_bridge_compiled_has_callbacks(const GiCompiledFunc* cfn);
+const char* gi_bridge_compiled_symbol(const GiCompiledFunc* cfn);
+uint8_t gi_bridge_compiled_js_length(const GiCompiledFunc* cfn);
 bool gi_bridge_compiled_arg_is_callback(const GiCompiledFunc* cfn, size_t js_arg_idx);
 int32_t gi_bridge_compiled_arg_container_kind(const GiCompiledFunc* cfn, size_t js_arg_idx);
 bool gi_bridge_compiled_throws(const GiCompiledFunc* cfn);
@@ -296,6 +298,10 @@ bool gi_bridge_invoke_vfunc(const char* ns,
                             GiBridgeGError* out_gerr);
 void gi_bridge_object_list_properties(uint64_t gtype, GiBridgePropVisitor cb, void* userdata);
 bool gi_bridge_find_gtype_info(uint64_t gtype, char** out_ns, char** out_name);
+bool gi_bridge_find_exact_gtype_info(uint64_t gtype, char** out_ns, char** out_name);
+void gi_bridge_gobject_mark_disposed(void* gobj);
+bool gi_bridge_gobject_is_disposed(void* gobj);
+char* gi_bridge_gdk_atom_name(void* atom_ptr);
 
 void* gi_bridge_gobject_new(uint64_t gtype,
                             const char* const* prop_names,
@@ -347,6 +353,10 @@ uint64_t gi_bridge_gtype_strv(void);
 
 /* GParamSpec inspection helpers */
 void* gi_bridge_gobject_find_raw_pspec(uint64_t gtype, const char* prop_name);
+bool gi_bridge_gobject_prop_accessors(uint64_t gtype,
+                                      const char* prop_name,
+                                      char** out_getter,
+                                      char** out_setter);
 size_t gi_bridge_gobject_list_raw_pspecs(uint64_t gtype, void*** out_pspecs);
 void gi_bridge_free_ptr_array(void* ptr);
 void gi_bridge_pspec_ref(void* pspec);
