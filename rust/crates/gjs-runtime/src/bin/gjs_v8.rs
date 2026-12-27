@@ -82,11 +82,12 @@ fn run_repl(mgr: &GjsRuntimeManager, debugger_mode: bool) -> ExitCode {
             ".help" => {
                 println!(
                     "REPL / Debugger commands:\n\
-                       .help      Show this help message\n\
-                       .info      Print runtime and engine diagnostics\n\
-                       .gc        Trigger full garbage collection and print heap stats\n\
-                       .bt        Print current JS call stack trace\n\
-                       .quit      Exit the REPL"
+                       .help             Show this help message\n\
+                       .info             Print runtime and engine diagnostics\n\
+                       .gc               Trigger full garbage collection and print heap stats\n\
+                       .bt               Print current JS call stack (ABI v2 debugger_get_stack)\n\
+                       .inspect <expr>   Evaluate and inspect expression JSON (ABI v2 debugger)\n\
+                       .quit             Exit the REPL"
                 );
                 continue;
             }
@@ -119,14 +120,29 @@ fn run_repl(mgr: &GjsRuntimeManager, debugger_mode: bool) -> ExitCode {
                 }
                 continue;
             }
-            _ => {}
+            _ => {
+                if let Some(expr) = trimmed.strip_prefix(".inspect ") {
+                    match mgr.debugger_eval_inspect(expr.trim()) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => eprintln!("Inspect error: {err}"),
+                    }
+                    continue;
+                }
+            }
         }
 
-        match mgr.eval_repl_line(trimmed, line_no) {
-            Ok(Some(formatted)) => println!("{formatted}"),
-            Ok(None) => {}
-            Err(err) => {
-                eprintln!("Uncaught exception: {err}");
+        if debugger_mode && mgr.info().has_debugger() {
+            match mgr.debugger_eval_inspect(trimmed) {
+                Ok(json) => println!("{json}"),
+                Err(err) => eprintln!("Uncaught exception: {err}"),
+            }
+        } else {
+            match mgr.eval_repl_line(trimmed, line_no) {
+                Ok(Some(formatted)) => println!("{formatted}"),
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Uncaught exception: {err}");
+                }
             }
         }
     }
@@ -275,10 +291,26 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Profiling hook will be wired directly to ABI v2 profiler_start/profiler_stop after rebase.
-    let _profile_path = profile_output;
+    let profiling_active = if let Some(ref prof_path) = profile_output {
+        let title = script_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "gjs-v8".into());
+        match mgr.profiler_start(&title) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!(
+                    "gjs-v8: failed to start profiler (target '{}'): {e}",
+                    prof_path.display()
+                );
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        false
+    };
 
-    let exit_code = if let Some(code) = command_code {
+    let mut exit_code = if let Some(code) = command_code {
         let res = if as_module {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             mgr.eval_module_code(&code, &cwd)
@@ -315,6 +347,26 @@ fn main() -> ExitCode {
     } else {
         run_repl(&mgr, debugger_mode)
     };
+
+    if profiling_active {
+        if let Some(ref prof_path) = profile_output {
+            match mgr.profiler_stop() {
+                Ok(json) => {
+                    if let Err(e) = std::fs::write(prof_path, json.as_bytes()) {
+                        eprintln!(
+                            "gjs-v8: failed to write profile to '{}': {e}",
+                            prof_path.display()
+                        );
+                        exit_code = ExitCode::from(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("gjs-v8: failed to stop profiler: {e}");
+                    exit_code = ExitCode::from(1);
+                }
+            }
+        }
+    }
 
     if show_diagnostics {
         eprintln!("{}", mgr.diagnostics_report());

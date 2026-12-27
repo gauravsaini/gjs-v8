@@ -325,9 +325,31 @@ impl GjsRuntimeManager {
         Ok(Some(format_repl_value(&self.context, &val)))
     }
 
-    /// Return current JS stack trace (uses ABI v2 `debugger_get_stack` once merged,
-    /// with JS `new Error().stack` fallback).
+    /// Start the engine CPU profiler via ABI v2 (`profiler_start`).
+    pub fn profiler_start(&self, title: &str) -> EngineResult<()> {
+        self.runtime.profiler_start(title)
+    }
+
+    /// Stop the engine CPU profiler via ABI v2 (`profiler_stop`) and return profile JSON.
+    pub fn profiler_stop(&self) -> EngineResult<String> {
+        self.runtime.profiler_stop()
+    }
+
+    /// Inspect a JS expression via ABI v2 `debugger_eval_inspect`, returning structured JSON.
+    pub fn debugger_eval_inspect(&self, expr: &str) -> EngineResult<String> {
+        let out = self.context.debugger_eval_inspect(expr)?;
+        let _ = self.context.drain_microtasks();
+        Ok(out)
+    }
+
+    /// Return current JS stack trace JSON via ABI v2 `debugger_get_stack`
+    /// (falls back to JS `new Error().stack` only if unsupported by the backend).
     pub fn get_stack_trace(&self) -> String {
+        if self.info().has_debugger() {
+            if let Ok(json) = self.context.debugger_get_stack() {
+                return json;
+            }
+        }
         match self.context.eval_script("(new Error()).stack || ''", "<debugger-bt>") {
             Ok(v) => v.to_js_string().unwrap_or_default(),
             Err(_) => String::new(),
@@ -416,6 +438,15 @@ pub fn format_repl_value(ctx: &EngineContext, val: &gjs_engine_abi::JsValue) -> 
             val.to_js_string().unwrap_or_else(|_| "undefined".into())
         }
         GjsValueKind::Function => "[Function]".into(),
+        GjsValueKind::Uint8Array => {
+            if let Ok(bytes) = val.as_uint8_array() {
+                let preview: Vec<String> = bytes.iter().take(16).map(|b| b.to_string()).collect();
+                let suffix = if bytes.len() > 16 { ", ..." } else { "" };
+                format!("Uint8Array({}) [ {}{} ]", bytes.len(), preview.join(", "), suffix)
+            } else {
+                "Uint8Array".into()
+            }
+        }
         GjsValueKind::Object | GjsValueKind::Array | GjsValueKind::Promise | GjsValueKind::Error => {
             if let Ok(global) = ctx.global() {
                 if let Ok(json) = global.get_property("JSON") {
@@ -519,6 +550,28 @@ mod tests {
             Some("\"hello\"".into())
         );
         assert_eq!(mgr.eval_repl_line("let _x = 1;", 3).unwrap(), None);
+
+        // Test ABI v2 CPU profiler & debugger inspection
+        assert!(mgr.info().has_profiler(), "expected profiler capability");
+        assert!(mgr.info().has_debugger(), "expected debugger capability");
+        mgr.profiler_start("unit-test").expect("profiler_start");
+        mgr.eval_script(
+            "let sum = 0; for (let i = 0; i < 5000; i++) sum += i; sum;",
+            "prof_work.js",
+        )
+        .expect("eval profiled work");
+        let prof_json = mgr.profiler_stop().expect("profiler_stop");
+        assert!(
+            prof_json.contains("\"nodes\""),
+            "expected 'nodes' in profile JSON: {prof_json}"
+        );
+
+        let inspect_json = mgr
+            .debugger_eval_inspect("({ a: 1, b: 'ok' })")
+            .expect("debugger_eval_inspect");
+        assert!(!inspect_json.is_empty(), "expected non-empty debugger inspect JSON");
+        let stack_json = mgr.get_stack_trace();
+        assert!(!stack_json.is_empty(), "expected non-empty stack trace");
     }
 
     #[test]

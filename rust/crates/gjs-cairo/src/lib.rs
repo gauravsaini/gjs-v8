@@ -251,12 +251,16 @@ fn build_image_surface_ctor(ctx: &EngineContext) -> EngineResult<JsValue> {
             ));
         }
         let bytes = unsafe { std::slice::from_raw_parts(data_ptr, len) };
-        let arr = inv.ctx.make_array(len)?;
-        for (i, &byte) in bytes.iter().enumerate() {
-            arr.array_set(i, &inv.ctx.make_i32(byte as i32)?)?;
+        if inv.ctx.info().has_typed_arrays() {
+            inv.ctx.make_uint8_array(bytes)
+        } else {
+            let arr = inv.ctx.make_array(len)?;
+            for (i, &byte) in bytes.iter().enumerate() {
+                arr.array_set(i, &inv.ctx.make_i32(byte as i32)?)?;
+            }
+            let u8_ctor = inv.ctx.global()?.get_property("Uint8Array")?;
+            inv.ctx.construct(&u8_ctor, &[&arr])
         }
-        let u8_ctor = inv.ctx.global()?.get_property("Uint8Array")?;
-        inv.ctx.construct(&u8_ctor, &[&arr])
     })?;
     proto.set_property("getData", &get_data)?;
 
