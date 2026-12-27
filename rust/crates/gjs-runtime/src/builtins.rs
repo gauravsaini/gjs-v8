@@ -196,11 +196,238 @@ pub fn install_gjs_globals(
     })?;
     global.set_property("queueMicrotask", &f_qmt)?;
 
-    // Build `system` and `gettext` objects and legacy `imports` global
+    // Build `system`, `gettext`, and `cairo` objects and legacy `imports` global
     let sys_obj = build_system_module(ctx, gi, program_name, argv)?;
     let gettext_obj = build_gettext_module(ctx)?;
-    install_legacy_imports(ctx, gi, &sys_obj, &gettext_obj, search_paths)?;
+    let cairo_obj = gjs_cairo::build_cairo_module(ctx)?;
+    install_text_encoding_globals(ctx)?;
+    install_legacy_imports(ctx, gi, &sys_obj, &gettext_obj, &cairo_obj, search_paths)?;
 
+    Ok(())
+}
+
+/// Install standard GJS `TextEncoder` and `TextDecoder` on `globalThis`.
+fn install_text_encoding_globals(ctx: &EngineContext) -> EngineResult<()> {
+    ctx.eval_script(
+        r#"
+        (function() {
+            const UTF8_LABELS = new Set([
+                'utf-8', 'utf8', 'unicode-1-1-utf-8', 'unicode11utf8',
+                'unicode20utf8', 'x-unicode20utf8'
+            ]);
+            const LATIN1_LABELS = new Set([
+                'latin1', 'iso-8859-1', 'iso8859-1', 'iso88591',
+                'ascii', 'us-ascii', 'windows-1252', 'cp1252'
+            ]);
+
+            function encodeUtf8Bytes(input) {
+                if (input === undefined) return new Uint8Array(0);
+                const str = String(input);
+                const out = [];
+                for (let i = 0; i < str.length; i++) {
+                    let cp = str.charCodeAt(i);
+                    if (cp < 0x80) {
+                        out.push(cp);
+                    } else if (cp < 0x800) {
+                        out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+                    } else if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (i + 1 < str.length) {
+                            const lo = str.charCodeAt(i + 1);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                i++;
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(
+                                    0xF0 | (cp >> 18),
+                                    0x80 | ((cp >> 12) & 0x3F),
+                                    0x80 | ((cp >> 6) & 0x3F),
+                                    0x80 | (cp & 0x3F)
+                                );
+                                continue;
+                            }
+                        }
+                        out.push(0xEF, 0xBF, 0xBD);
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        out.push(0xEF, 0xBF, 0xBD);
+                    } else {
+                        out.push(
+                            0xE0 | (cp >> 12),
+                            0x80 | ((cp >> 6) & 0x3F),
+                            0x80 | (cp & 0x3F)
+                        );
+                    }
+                }
+                return new Uint8Array(out);
+            }
+
+            function toUint8View(input) {
+                if (input === undefined || input === null) {
+                    return new Uint8Array(0);
+                }
+                if (input instanceof Uint8Array) {
+                    return input;
+                }
+                if (typeof ArrayBuffer !== 'undefined') {
+                    if (ArrayBuffer.isView(input)) {
+                        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+                    }
+                    if (input instanceof ArrayBuffer) {
+                        return new Uint8Array(input);
+                    }
+                }
+                if (Array.isArray(input) || (typeof input === 'object' && typeof input.length === 'number')) {
+                    return Uint8Array.from(input);
+                }
+                throw new TypeError('TextDecoder.decode argument must be a Uint8Array, ArrayBufferView, ArrayBuffer, or numeric array');
+            }
+
+            function decodeUtf8Bytes(bytes, fatal, ignoreBOM) {
+                let i = 0;
+                const len = bytes.length;
+                if (!ignoreBOM && len >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+                    i = 3;
+                }
+                const chunks = [];
+                let buf = '';
+                const flush = () => {
+                    if (buf.length > 0) {
+                        chunks.push(buf);
+                        buf = '';
+                    }
+                };
+                const fail = () => {
+                    if (fatal) {
+                        throw new TypeError('The encoded data was not valid for encoding utf-8');
+                    }
+                    buf += '\uFFFD';
+                };
+                while (i < len) {
+                    const b0 = bytes[i++];
+                    if (b0 < 0x80) {
+                        buf += String.fromCharCode(b0);
+                    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+                        if (i >= len) { fail(); break; }
+                        const b1 = bytes[i];
+                        if ((b1 & 0xC0) !== 0x80) { fail(); continue; }
+                        i++;
+                        buf += String.fromCharCode(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+                    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+                        if (i + 1 >= len) { fail(); break; }
+                        const b1 = bytes[i];
+                        const b2 = bytes[i + 1];
+                        const validB1 = (b0 === 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
+                                      : (b0 === 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
+                                      : ((b1 & 0xC0) === 0x80);
+                        if (!validB1 || (b2 & 0xC0) !== 0x80) { fail(); continue; }
+                        i += 2;
+                        const cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                        buf += String.fromCharCode(cp);
+                    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+                        if (i + 2 >= len) { fail(); break; }
+                        const b1 = bytes[i];
+                        const b2 = bytes[i + 1];
+                        const b3 = bytes[i + 2];
+                        const validB1 = (b0 === 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
+                                      : (b0 === 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
+                                      : ((b1 & 0xC0) === 0x80);
+                        if (!validB1 || (b2 & 0xC0) !== 0x80 || (b3 & 0xC0) !== 0x80) { fail(); continue; }
+                        i += 3;
+                        const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)) - 0x10000;
+                        buf += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+                    } else {
+                        fail();
+                    }
+                    if (buf.length >= 4096) flush();
+                }
+                flush();
+                return chunks.join('');
+            }
+
+            class TextEncoder {
+                get encoding() {
+                    return 'utf-8';
+                }
+                encode(input = '') {
+                    return encodeUtf8Bytes(input);
+                }
+                encodeInto(source, destination) {
+                    if (!(destination instanceof Uint8Array)) {
+                        throw new TypeError('destination must be a Uint8Array');
+                    }
+                    const str = String(source);
+                    let read = 0;
+                    let written = 0;
+                    while (read < str.length) {
+                        let cp = str.charCodeAt(read);
+                        let units = 1;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && read + 1 < str.length) {
+                            const lo = str.charCodeAt(read + 1);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                units = 2;
+                            } else {
+                                cp = 0xFFFD;
+                            }
+                        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            cp = 0xFFFD;
+                        }
+                        const need = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+                        if (written + need > destination.length) break;
+                        if (need === 1) {
+                            destination[written++] = cp;
+                        } else if (need === 2) {
+                            destination[written++] = 0xC0 | (cp >> 6);
+                            destination[written++] = 0x80 | (cp & 0x3F);
+                        } else if (need === 3) {
+                            destination[written++] = 0xE0 | (cp >> 12);
+                            destination[written++] = 0x80 | ((cp >> 6) & 0x3F);
+                            destination[written++] = 0x80 | (cp & 0x3F);
+                        } else {
+                            destination[written++] = 0xF0 | (cp >> 18);
+                            destination[written++] = 0x80 | ((cp >> 12) & 0x3F);
+                            destination[written++] = 0x80 | ((cp >> 6) & 0x3F);
+                            destination[written++] = 0x80 | (cp & 0x3F);
+                        }
+                        read += units;
+                    }
+                    return { read, written };
+                }
+            }
+
+            class TextDecoder {
+                constructor(label = 'utf-8', options = {}) {
+                    const norm = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();
+                    if (UTF8_LABELS.has(norm)) {
+                        this._encoding = 'utf-8';
+                    } else if (LATIN1_LABELS.has(norm)) {
+                        this._encoding = 'windows-1252';
+                    } else {
+                        throw new RangeError(`The encoding label provided ('${label}') is invalid.`);
+                    }
+                    this._fatal = Boolean(options && options.fatal);
+                    this._ignoreBOM = Boolean(options && options.ignoreBOM);
+                }
+                get encoding() { return this._encoding; }
+                get fatal() { return this._fatal; }
+                get ignoreBOM() { return this._ignoreBOM; }
+                decode(input, _options) {
+                    const bytes = toUint8View(input);
+                    if (this._encoding === 'windows-1252') {
+                        let s = '';
+                        for (let i = 0; i < bytes.length; i++) {
+                            s += String.fromCharCode(bytes[i]);
+                        }
+                        return s;
+                    }
+                    return decodeUtf8Bytes(bytes, this._fatal, this._ignoreBOM);
+                }
+            }
+
+            globalThis.TextEncoder = TextEncoder;
+            globalThis.TextDecoder = TextDecoder;
+        })();
+        "#,
+        "<gjs-bootstrap-text-encoding>",
+    )?;
     Ok(())
 }
 
@@ -302,12 +529,14 @@ fn install_legacy_imports(
     gi: &GiContextState,
     sys_obj: &JsValue,
     gettext_obj: &JsValue,
+    cairo_obj: &JsValue,
     search_paths: &[PathBuf],
 ) -> EngineResult<()> {
     let global = ctx.global()?;
     let imports = ctx.make_object()?;
     imports.set_property("system", sys_obj)?;
     imports.set_property("gettext", gettext_obj)?;
+    imports.set_property("cairo", cairo_obj)?;
 
     let sp = ctx.make_array(search_paths.len())?;
     for (i, p) in search_paths.iter().enumerate() {
@@ -353,6 +582,28 @@ fn install_legacy_imports(
                     return fmt.replace(/%[sdif%]/g, m => (m === '%%' ? '%' : String(args[i++])));
                 },
                 format(...args) { return imports.format.vprintf(this, args); }
+            };
+            imports.byteArray = {
+                fromString(str, encoding = 'utf-8') {
+                    const s = String(str);
+                    const enc = String(encoding || 'utf-8').trim().toLowerCase();
+                    if (enc === 'utf-8' || enc === 'utf8') {
+                        return new globalThis.TextEncoder().encode(s);
+                    }
+                    const out = new Uint8Array(s.length);
+                    for (let i = 0; i < s.length; i++) {
+                        out[i] = s.charCodeAt(i) & 0xFF;
+                    }
+                    return out;
+                },
+                toString(bytes, encoding = 'utf-8') {
+                    if (bytes === undefined || bytes === null) return '';
+                    const decoder = new globalThis.TextDecoder(encoding || 'utf-8');
+                    return decoder.decode(bytes);
+                },
+                fromArray(arr) {
+                    return Uint8Array.from(arr);
+                }
             };
         })();
         "#,

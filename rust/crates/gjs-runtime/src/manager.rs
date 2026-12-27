@@ -239,6 +239,29 @@ impl GjsRuntimeManager {
                             ])
                         }),
                     },
+                    Ok(ResolvedTarget::BuiltinCairo) => ResolvedModuleSpec::Synthetic {
+                        canonical_specifier: "cairo".into(),
+                        export_names: vec![
+                            "default".into(),
+                            "Format".into(),
+                            "ImageSurface".into(),
+                            "Context".into(),
+                        ],
+                        evaluator: Box::new(move |ctx, _| {
+                            // Reuse `imports.cairo` if already installed so `Cairo === imports.cairo`
+                            let cairo = ctx
+                                .global()
+                                .and_then(|g| g.get_property("imports"))
+                                .and_then(|imp| imp.get_property("cairo"))
+                                .or_else(|_| gjs_cairo::build_cairo_module(ctx))?;
+                            Ok(vec![
+                                ("default".into(), cairo.clone()),
+                                ("Format".into(), cairo.get_property("Format")?),
+                                ("ImageSurface".into(), cairo.get_property("ImageSurface")?),
+                                ("Context".into(), cairo.get_property("Context")?),
+                            ])
+                        }),
+                    },
                     Ok(ResolvedTarget::FileModule {
                         canonical_uri,
                         path,
@@ -288,6 +311,49 @@ impl GjsRuntimeManager {
         let _ = self.context.eval_script(source, filename)?;
         let _ = self.context.drain_microtasks();
         Ok(())
+    }
+
+    /// Evaluate a line in interactive REPL mode and return a formatted printable result
+    /// (returns `Ok(None)` when the expression evaluates to `undefined`).
+    pub fn eval_repl_line(&self, line: &str, line_no: usize) -> EngineResult<Option<String>> {
+        let filename = format!("<repl:{line_no}>");
+        let val = self.context.eval_script(line, &filename)?;
+        let _ = self.context.drain_microtasks();
+        if val.is_undefined() {
+            return Ok(None);
+        }
+        Ok(Some(format_repl_value(&self.context, &val)))
+    }
+
+    /// Start the engine CPU profiler via ABI v2 (`profiler_start`).
+    pub fn profiler_start(&self, title: &str) -> EngineResult<()> {
+        self.runtime.profiler_start(title)
+    }
+
+    /// Stop the engine CPU profiler via ABI v2 (`profiler_stop`) and return profile JSON.
+    pub fn profiler_stop(&self) -> EngineResult<String> {
+        self.runtime.profiler_stop()
+    }
+
+    /// Inspect a JS expression via ABI v2 `debugger_eval_inspect`, returning structured JSON.
+    pub fn debugger_eval_inspect(&self, expr: &str) -> EngineResult<String> {
+        let out = self.context.debugger_eval_inspect(expr)?;
+        let _ = self.context.drain_microtasks();
+        Ok(out)
+    }
+
+    /// Return current JS stack trace JSON via ABI v2 `debugger_get_stack`
+    /// (falls back to JS `new Error().stack` only if unsupported by the backend).
+    pub fn get_stack_trace(&self) -> String {
+        if self.info().has_debugger() {
+            if let Ok(json) = self.context.debugger_get_stack() {
+                return json;
+            }
+        }
+        match self.context.eval_script("(new Error()).stack || ''", "<debugger-bt>") {
+            Ok(v) => v.to_js_string().unwrap_or_default(),
+            Err(_) => String::new(),
+        }
     }
 
     pub fn eval_file(&self, path: &Path, as_module: bool) -> EngineResult<()> {
@@ -359,6 +425,46 @@ impl GjsRuntimeManager {
     }
 }
 
+pub fn format_repl_value(ctx: &EngineContext, val: &gjs_engine_abi::JsValue) -> String {
+    use gjs_engine_abi::raw::GjsValueKind;
+    match val.kind() {
+        GjsValueKind::Undefined => "undefined".into(),
+        GjsValueKind::Null => "null".into(),
+        GjsValueKind::String => {
+            let s = val.as_string().unwrap_or_default();
+            format!("{s:?}")
+        }
+        GjsValueKind::Bool | GjsValueKind::Int32 | GjsValueKind::Double => {
+            val.to_js_string().unwrap_or_else(|_| "undefined".into())
+        }
+        GjsValueKind::Function => "[Function]".into(),
+        GjsValueKind::Uint8Array => {
+            if let Ok(bytes) = val.as_uint8_array() {
+                let preview: Vec<String> = bytes.iter().take(16).map(|b| b.to_string()).collect();
+                let suffix = if bytes.len() > 16 { ", ..." } else { "" };
+                format!("Uint8Array({}) [ {}{} ]", bytes.len(), preview.join(", "), suffix)
+            } else {
+                "Uint8Array".into()
+            }
+        }
+        GjsValueKind::Object | GjsValueKind::Array | GjsValueKind::Promise | GjsValueKind::Error => {
+            if let Ok(global) = ctx.global() {
+                if let Ok(json) = global.get_property("JSON") {
+                    if let Ok(stringify) = json.get_property("stringify") {
+                        if let Ok(out) = ctx.call(&stringify, Some(&json), &[val]) {
+                            if let Ok(s) = out.as_string() {
+                                return s;
+                            }
+                        }
+                    }
+                }
+            }
+            val.to_js_string().unwrap_or_else(|_| "[Object]".into())
+        }
+        GjsValueKind::Invalid => "undefined".into(),
+    }
+}
+
 pub fn read_proc_rss_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
@@ -368,4 +474,113 @@ pub fn read_proc_rss_kb() -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_m2_builtins_and_cairo(engine: SelectedEngine) {
+        let mgr = GjsRuntimeManager::new(RuntimeOptions {
+            engine,
+            program_name: "test-m2".into(),
+            ..RuntimeOptions::default()
+        })
+        .expect("init runtime manager");
+
+        // Test TextEncoder, TextDecoder, imports.byteArray, and imports.cairo
+        mgr.eval_script(
+            r#"
+            const te = new TextEncoder();
+            if (te.encoding !== 'utf-8') throw new Error('encoding');
+            const sample = 'Hello café π 🚀';
+            const bytes = te.encode(sample);
+            if (!(bytes instanceof Uint8Array)) throw new Error('not Uint8Array');
+
+            const td = new TextDecoder('utf-8');
+            if (td.decode(bytes) !== sample) throw new Error('TextDecoder Uint8Array mismatch');
+            if (td.decode(Array.from(bytes)) !== sample) throw new Error('TextDecoder Array mismatch');
+
+            const ba = imports.byteArray;
+            const b2 = ba.fromString(sample);
+            if (!(b2 instanceof Uint8Array)) throw new Error('byteArray.fromString type');
+            if (ba.toString(b2) !== sample) throw new Error('byteArray.toString mismatch');
+            if (ba.toString(Array.from(b2)) !== sample) throw new Error('byteArray.toString array mismatch');
+
+            const surf = new imports.cairo.ImageSurface(imports.cairo.Format.ARGB32, 10, 10);
+            const cr = new imports.cairo.Context(surf);
+            cr.setSourceRGB(1, 0, 0);
+            cr.paint();
+            surf.flush();
+            const px = surf.getPixelRGBA(5, 5);
+            if (px[0] !== 255 || px[1] !== 0 || px[2] !== 0 || px[3] !== 255) {
+                throw new Error('bad legacy cairo pixel: ' + JSON.stringify(px));
+            }
+            "#,
+            "m2_builtins.js",
+        )
+        .expect("eval m2_builtins");
+
+        // Test ESM `import Cairo from 'cairo'` and named imports
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        mgr.eval_module_code(
+            r#"
+            import Cairo, { Format, ImageSurface, Context } from 'cairo';
+            if (Cairo !== imports.cairo) throw new Error('Cairo !== imports.cairo');
+            if (Format.ARGB32 !== 0) throw new Error('Format.ARGB32');
+            const s = new ImageSurface(Format.ARGB32, 12, 12);
+            const c = new Context(s);
+            c.setSourceRGBA(0, 0, 1, 1);
+            c.rectangle(0, 0, 12, 12);
+            c.fill();
+            s.flush();
+            const px = s.getPixelRGBA(6, 6);
+            if (px[0] !== 0 || px[1] !== 0 || px[2] !== 255 || px[3] !== 255) {
+                throw new Error('bad esm cairo pixel: ' + JSON.stringify(px));
+            }
+            "#,
+            &cwd,
+        )
+        .expect("eval cairo esm");
+
+        // Test REPL evaluation helper
+        assert_eq!(mgr.eval_repl_line("20 + 22", 1).unwrap(), Some("42".into()));
+        assert_eq!(
+            mgr.eval_repl_line("'hello'", 2).unwrap(),
+            Some("\"hello\"".into())
+        );
+        assert_eq!(mgr.eval_repl_line("let _x = 1;", 3).unwrap(), None);
+
+        // Test ABI v2 CPU profiler & debugger inspection
+        assert!(mgr.info().has_profiler(), "expected profiler capability");
+        assert!(mgr.info().has_debugger(), "expected debugger capability");
+        mgr.profiler_start("unit-test").expect("profiler_start");
+        mgr.eval_script(
+            "let sum = 0; for (let i = 0; i < 5000; i++) sum += i; sum;",
+            "prof_work.js",
+        )
+        .expect("eval profiled work");
+        let prof_json = mgr.profiler_stop().expect("profiler_stop");
+        assert!(
+            prof_json.contains("\"nodes\""),
+            "expected 'nodes' in profile JSON: {prof_json}"
+        );
+
+        let inspect_json = mgr
+            .debugger_eval_inspect("({ a: 1, b: 'ok' })")
+            .expect("debugger_eval_inspect");
+        assert!(!inspect_json.is_empty(), "expected non-empty debugger inspect JSON");
+        let stack_json = mgr.get_stack_trace();
+        assert!(!stack_json.is_empty(), "expected non-empty stack trace");
+    }
+
+    #[test]
+    fn m2_builtins_and_cairo_v8() {
+        run_m2_builtins_and_cairo(SelectedEngine::V8);
+    }
+
+    #[test]
+    fn m2_builtins_and_cairo_spidermonkey() {
+        run_m2_builtins_and_cairo(SelectedEngine::SpiderMonkey);
+    }
 }
