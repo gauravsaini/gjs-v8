@@ -1,0 +1,6 @@
+[package]
+name = "gjs-sysprof"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

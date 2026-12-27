@@ -24,7 +24,7 @@ fn print_usage() {
            -c, --command=CODE           Execute JavaScript code passed as a string\n\
            -I, --include-path=DIR       Add DIR to module search paths\n\
            -d, --debugger               Start interactive debugger / REPL inspection mode\n\
-           --profile[=FILE]             Record engine CPU profile JSON (default: gjs-v8-profile.json)\n\
+           --profile[=FILE]             Record engine CPU profile (.syscap Sysprof capture or Chrome JSON; default: gjs-v8-profile.json)\n\
            --engine=BACKEND             Select engine backend: v8 | spidermonkey | gjs-legacy\n\
            --diagnostics                Print runtime backend diagnostics to stderr\n\
            --version                    Print gjs-v8 version and exit\n\
@@ -352,7 +352,20 @@ fn main() -> ExitCode {
         if let Some(ref prof_path) = profile_output {
             match mgr.profiler_stop() {
                 Ok(json) => {
-                    if let Err(e) = std::fs::write(prof_path, json.as_bytes()) {
+                    let is_syscap = prof_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("syscap"))
+                        .unwrap_or(false);
+                    if is_syscap {
+                        if let Err(e) = gjs_sysprof::write_profile_json_to_syscap(&json, prof_path) {
+                            eprintln!(
+                                "gjs-v8: failed to write Sysprof .syscap capture to '{}': {e}",
+                                prof_path.display()
+                            );
+                            exit_code = ExitCode::from(1);
+                        }
+                    } else if let Err(e) = std::fs::write(prof_path, json.as_bytes()) {
                         eprintln!(
                             "gjs-v8: failed to write profile to '{}': {e}",
                             prof_path.display()
