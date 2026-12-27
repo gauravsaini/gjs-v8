@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path("/mnt/sdc2/gjs-v8")
+ROOT = Path(__file__).resolve().parent.parent
 GJS_V8 = ROOT / "target/release/gjs-v8"
 GJS_BENCH = ROOT / "target/release/gjs-bench"
 
