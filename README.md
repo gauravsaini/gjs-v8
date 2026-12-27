@@ -1,4 +1,4 @@
-# GJS-V8: Incremental JavaScript Engine Migration Layer for GNOME GJS (v0.2.0)
+# GJS-V8: Incremental JavaScript Engine Migration Layer for GNOME GJS (v0.3.0)
 
 **Philosophy**: *Replace the JavaScript engine, not the GNOME JavaScript ecosystem.*
 
@@ -11,21 +11,23 @@
 ```
 +-----------------------------------------------------------------------+
 |  Unmodified GNOME JS Applications, ES Modules & GNOME Shell Extensions |
-|  (CLI `gjs-v8` or C/C++ Host via `libgjs_v8_embed.so` / gjs_v8_embed) |
+|  (CLI `gjs-v8`, `libgjs_v8_embed.so`, or drop-in `libgjs_v8_compat.so` |
+|   implementing upstream `<gjs/gjs.h>` `GjsContext` GObject ABI)        |
 +-----------------------------------------------------------------------+
                                    |
 +-----------------------------------------------------------------------+
-|  Rust Runtime Manager (`gjs-runtime`, `gjs-embedder`, CLI `gjs-v8`)   |
-|  - Pure ES module resolver (`gi://`, `cairo`, `system`, `file://`)    |
-|  - Standard globals (`print`, `imports`, `TextEncoder`/`TextDecoder`, |
-|    `setTimeout`, `console`, `imports.byteArray`, `imports.cairo`)     |
-|  - CLI `--profile`, `-d`/`--debugger`, interactive REPL               |
-|  - Engine-neutral GI / GObject / GLib / GVariant / GIO async (`gjs-gi`)|
-|  - Engine-neutral native Cairo 2D module (`gjs-cairo`)                |
-|  - Deterministic cross-engine GObject interop (`gjs-interop`)         |
+|  Rust Runtime Manager (`gjs-runtime`, `gjs-embedder`, `gjs-sysprof`)   |
+|  - Pure ES module resolver (`gi://`, `cairo`, `system`, `file://`)     |
+|  - Standard globals & legacy modules (`imports.{signals,mainloop,lang, |
+|    format,gettext,byteArray,package}`, `TextEncoder/Decoder`, `window`)|
+|  - CLI `--profile=*.{json,syscap}` (real Sysprof `sysprof-capture-4`), |
+|    CDP `--inspect` (WebSocket) / `--inspect-stdio`, interactive REPL   |
+|  - Engine-neutral GI / GObject / Live GTK 4 / Gio.DBus (`gjs-gi`)      |
+|  - Engine-neutral native Cairo 2D module (`gjs-cairo`)                 |
+|  - Deterministic cross-engine GObject interop (`gjs-interop`)          |
 +-----------------------------------------------------------------------+
                                    |
-        Small Engine-Neutral C11 ABI v2 (`engine/include/gjs_engine_abi.h`)
+        Small Engine-Neutral C11 ABI v3 (`engine/include/gjs_engine_abi.h`)
         Dynamically loaded via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`
                                    |
         +--------------------------+--------------------------+
@@ -33,57 +35,74 @@
 +-------------------+   +----------------------+   +----------------------+
 | C++ V8 Adapter    |   | C++ SpiderMonkey 140 |   | Retained GJS Legacy  |
 | libgjs_adapter_v8 |   | libgjs_adapter_      |   | libgjs_adapter_      |
-| (V8 11.3 + Slab + |   | spidermonkey         |   | gjs_legacy (libgjs)  |
-|  v8::CpuProfiler) |   | (SM 140 + Slab)      |   |                      |
+| (V8 11.3 + Fast   |   | spidermonkey         |   | gjs_legacy (libgjs)  |
+|  API v8::CFunction|   | (SM 140 + Fast Paths |   |                      |
+|  + v8_inspector)  |   |  + CDP Dispatcher)   |   |                      |
 +-------------------+   +----------------------+   +----------------------+
 ```
 
-## Capabilities & Verification Status (v0.2.0)
+## Capabilities & Verification Status (v0.3.0)
 
-- **Cross-Engine Compatibility Suite (`docs/compatibility-report.md`)**: **63/63 backend parity checks + 2/2 CLI smoke checks passing (0 failures)** comparing `gjs-v8 --engine=v8`, `gjs-v8 --engine=spidermonkey`, and `gjs-v8 --engine=gjs-legacy` byte-for-byte against system `/usr/bin/gjs` 1.86.0 across **21 unmodified GJS tests**:
+- **Cross-Engine Compatibility Suite (`docs/compatibility-report.md`)**: **75/75 backend parity checks + 4/4 CLI smoke checks passing (0 failures)** comparing `gjs-v8 --engine=v8`, `gjs-v8 --engine=spidermonkey`, and `gjs-v8 --engine=gjs-legacy` byte-for-byte against system `/usr/bin/gjs` 1.86.0 across **25 unmodified GJS tests**:
   - Core ECMAScript, ES modules (`import.meta.url`, dynamic `import()`), legacy `imports.gi.*`
-  - `GLib`, `GObject`, `Gio`, and headless `Gtk 4.0` GI bindings (constants, enums, functions, boxed structs, interfaces)
-  - Full `GLib.Variant` construction (`new GLib.Variant`, static constructors, `unpack`/`deepUnpack`/`recursiveUnpack`), stateful `Gio.SimpleAction.new_stateful` & `change-state`
-  - Real GIO async I/O (`GAsyncReadyCallback`) + `Gio._promisify` + `GLib.Bytes` + `Uint8Array`
-  - GObject prototype hierarchy inheritance (`instanceof`), `GObject.registerClass` (`ParamSpec` + `CONSTRUCT` flags, `Implements`, `signal_handler_is_connected`), `Gio.Application`
-  - Native `cairo` built-in (`Cairo.ImageSurface`, `Cairo.Context`, `writeToPNG`) and `TextEncoder`/`TextDecoder`/`imports.byteArray`
-  - GNOME Shell 45+ single-extension and 3-concurrent-extension x 3-cycle `enable()`/`disable()` + `system.gc()` stress tests
-  - CLI `--profile=<file>` (real V8 `CpuProfiler` JSON output) and interactive stdin REPL (`.quit`, `.gc`, `.bt`, `.inspect`)
-- **M3 Performance & Stability (`docs/benchmarks/baseline-vs-v8.md`)**:
-  - O(1) indexed flat handle slabs in V8 and SpiderMonkey adapters + precompiled `GiCompiledFunc` (`GIFunctionInvoker`), cached `GParamSpec*` property dispatch, and cached `GSignalQuery` emission cut GI/GObject/signal hot-path latency by **2.6x–4.3x** (`gi_fn_10k`: 28.3ms -> 7.8ms on V8; `gobject_prop_10k`: 62.4ms -> 23.9ms; `gobject_signal_5k`: 66.8ms -> 26.0ms).
-  - 50-cycle GI+Signal+MainLoop+GC stability stress passes with **0 errors** and flat RSS (`41,976 -> 42,140 KB` V8, `24,720 -> 24,872 KB` SpiderMonkey).
-- **C/C++ Embedder Shared Library**: `libgjs_v8_embed.so` + pure C11 header `engine/include/gjs_v8_embed.h`, verified by `tests/embedder/test_c_embedder.c` on both V8 and SpiderMonkey.
-- **Cross-Engine Interoperability (`gjs-interop`)**: Live Google V8 and Mozilla SpiderMonkey 140 contexts sharing native `GObject*` instances safely in the same process with explicit `TransferValue` conversion and `GJS_ERR_CROSS_ENGINE` raw handle rejection.
-- **Reproducible Debian Packaging**: `scripts/build_deb.sh` builds and smoke-tests `dist-stage/gjs-v8_0.2.0_amd64.deb` and `dist-stage/gjs-v8-dev_0.2.0_amd64.deb` with zero root privileges required.
+  - **Live GTK 4 GUI Widgets (`xvfb-run`)**: `GInitiallyUnowned` floating ref sinking, `Gtk.init()`, `Gtk.Box`, `Gtk.Label`, `Gtk.Button`, `GObject.registerClass` custom `Gtk.Box` subclassing, child widget tree traversal, and `clicked` signal mutation
+  - **Live D-Bus Session RPC (`dbus-run-session`)**: `Gio.DBus.session`/`system`, `get_unique_name()`, `call_sync` (`GetId`, `ListNames`, `NameHasOwner`) with `GLib.VariantType` and `GLib.Variant.deepUnpack()`
+  - **GObject Bindings & Legacy Modules**: `GObject.bind_property` (`SYNC_CREATE | BIDIRECTIONAL` + `unbind()`), `connectObject`/`disconnectObject`, `imports.signals.addSignalMethods`, `imports.mainloop`, `imports.lang`, `imports.format`, `imports.gettext`
+  - Full `GLib.Variant`, real GIO async I/O + `Gio._promisify`, `GLib.Bytes`, `Uint8Array`, `TextEncoder`/`TextDecoder`, native `cairo` 2D drawing, `Gio.Application`, 3-concurrent-extension x 3-cycle stress, and full-stack GNOME Shell/App integration (`23_gnome_shell_full_stack.mjs`)
+  - **CLI Tooling**: `--profile=*.json` (Chrome DevTools CPU profile), `--profile=*.syscap` (real binary GNOME Sysprof capture with `0xFDCA975E` magic), `--inspect-stdio` & `--inspect[=127.0.0.1:9229]` (real `v8_inspector` CDP), and interactive stdin REPL
+- **Real Upstream GNOME GJS 1.86.0 Jasmine Suite (`docs/upstream-gjs-tests-report.md`)**:
+  - Executes unmodified upstream `jasmine.js` (3.6.0) + 14 self-contained upstream GNOME GJS 1.86.0 test suites (200/200 specs on system `/usr/bin/gjs` oracle).
+  - **7/14 full suites 100% PASS** (`testself`, `testGlobal`, `testMainloop`, `testSignals`, `testLang`, `testFormat`, `testGettext`) + `testTimers` (11/16) & `testCairoModule` (1/3) = **100/119 executed specs (84.0%)** with **100% identical V8 <-> SpiderMonkey parity**.
+- **M7 ABI v3 V8 Fast API Performance & Stability (`docs/benchmarks/baseline-vs-v8.md`)**:
+  - Wiring ABI v3 V8 Fast API (`v8::CFunction::Make`) + zero-handle direct C `bool`/`i32`/`f64` GObject property accessors + fused `WeakRef` signal dispatch slashed GI/GObject/signal latency by **2.5x–5.7x** over v0.2.0 (**6.3x–14.3x** over M1):
+    - `gi_fn_10k`: **`2.08 ms`** on V8 (down from `7.50 ms`), **`1.74 ms`** on SpiderMonkey (faster than system `/usr/bin/gjs` `1.83 ms`)
+    - `gobject_prop_10k`: **`4.37 ms`** on V8 (5.7x faster than v0.2.0's `25.01 ms`, approaching system GJS `3.56 ms`)
+    - `gobject_signal_5k`: **`10.57 ms`** on V8 (down from `26.16 ms`), **`8.62 ms`** on SpiderMonkey (faster than system GJS `9.17 ms`)
+    - `js_compute_5m`: **`5.51 ms`** on V8 (faster than system GJS `6.45 ms`)
+  - 50-cycle GI+Signal+MainLoop+GC stability stress passes with **0 errors** and flat RSS (`42,068 -> 42,164 KB` V8, `24,948 -> 25,096 KB` SpiderMonkey).
+- **Drop-In `GjsContext` Shim & C11 Embedder**:
+  - `libgjs_v8_compat.so` implements upstream `<gjs/gjs.h>` `GjsContext` GObject ABI backed by `libgjs_v8_embed.so` (verified by `tests/embedder/test_gjs_dropin_host.c` with zero `libgjs.so.0` linkage on V8 & SpiderMonkey).
+- **Reproducible Debian Packaging**: `scripts/build_deb.sh` builds and smoke-tests `dist-stage/gjs-v8_0.3.0_amd64.deb` (including `libgjs_v8_compat.so`) and `dist-stage/gjs-v8-dev_0.3.0_amd64.deb` with zero root privileges required.
 
 ## Quick Start
 
-### 1. Build C++ Engine Adapters & ABI v2 Tests
+### 1. Build C++ Engine Adapters & ABI v3 Tests
 
 ```bash
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# Verify ABI v2 conformance across all 3 adapters
+# Verify ABI v3 conformance across all 3 adapters
 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so
 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_spidermonkey.so
 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_gjs_legacy.so
 ```
 
-### 2. Build & Test Rust Workspace + C11 Embedder
+### 2. Build & Test Rust Workspace, C11 Embedder & Drop-In `GjsContext` Shim
 
 ```bash
 cargo build --release --workspace
 cargo test --workspace -- --test-threads=1
 
-# Compile and run standalone C11 embedder test against libgjs_v8_embed.so
+# Build drop-in GjsContext compatibility library (build/adapters/libgjs_v8_compat.so)
+bash adapters/gjs_compat_shim/build_shim.sh
+
+# Compile and run C11 embedder test against libgjs_v8_embed.so
 gcc -std=c11 -Wall -Wextra -Werror tests/embedder/test_c_embedder.c \
   -Iengine/include -Ltarget/release -lgjs_v8_embed \
   -Wl,-rpath,$(pwd)/target/release -o /tmp/test_c_embedder
 /tmp/test_c_embedder
+
+# Compile and run drop-in <gjs/gjs.h> host linked ONLY to libgjs_v8_compat.so (no libgjs.so.0)
+gcc -Wall -Wextra -Werror tests/embedder/test_gjs_dropin_host.c \
+  -Ithird_party/sysroot/usr/include/gjs-1.0 $(pkg-config --cflags --libs glib-2.0 gobject-2.0) \
+  -Lbuild/adapters -Ltarget/release -lgjs_v8_compat -lgjs_v8_embed \
+  -Wl,-rpath,$(pwd)/build/adapters:$(pwd)/target/release -o /tmp/test_gjs_dropin_host
+GJS_ENGINE=v8 /tmp/test_gjs_dropin_host tests/m1/m1_smoke.mjs
+GJS_ENGINE=spidermonkey /tmp/test_gjs_dropin_host tests/m1/m1_smoke.mjs
 ```
 
-### 3. Run Unmodified GJS Scripts, CPU Profiler & REPL
+### 3. Run Unmodified GJS Scripts, Sysprof `.syscap` Profiler, CDP Inspector & REPL
 
 ```bash
 # Run unmodified GJS ES module on Google V8 (default), SpiderMonkey 140, or retained libgjs
@@ -91,8 +110,13 @@ gcc -std=c11 -Wall -Wextra -Werror tests/embedder/test_c_embedder.c \
 ./target/release/gjs-v8 --engine=spidermonkey -m tests/m1/m1_smoke.mjs
 ./target/release/gjs-v8 --engine=gjs-legacy -m tests/m1/m1_smoke.mjs
 
-# Capture a V8 CPU profile (Chrome DevTools / Sysprof-compatible JSON)
+# Capture a Chrome DevTools JSON profile OR a real binary GNOME Sysprof .syscap capture
 ./target/release/gjs-v8 --engine=v8 --profile=/tmp/gjs-v8-prof.json -m tests/compat/19_gnome_shell_multi_extension_stress.mjs
+./target/release/gjs-v8 --engine=v8 --profile=/tmp/gjs-v8-prof.syscap -m tests/compat/19_gnome_shell_multi_extension_stress.mjs
+
+# Remote Chrome DevTools Protocol (CDP) inspector (WebSocket or stdio)
+./target/release/gjs-v8 --engine=v8 --inspect=127.0.0.1:9229 -m tests/m1/m1_smoke.mjs
+printf '{"id":1,"method":"Runtime.evaluate","params":{"expression":"21 * 2"}}\n' | ./target/release/gjs-v8 --engine=v8 --inspect-stdio
 
 # Interactive REPL / debugger
 ./target/release/gjs-v8 --engine=v8 -d
@@ -101,10 +125,11 @@ gcc -std=c11 -Wall -Wextra -Werror tests/embedder/test_c_embedder.c \
 cargo build --release -p gjs-runtime --no-default-features --features default-spidermonkey
 ```
 
-### 4. Run Compatibility, Benchmark & Packaging Suites
+### 4. Run Compatibility, Upstream Jasmine, Benchmark & Packaging Suites
 
 ```bash
 python3 scripts/run_compat_suite.py
+python3 scripts/run_upstream_gjs_tests.py
 python3 benchmarks/run_benchmarks.py
 bash scripts/install_stage.sh
 bash scripts/build_deb.sh
@@ -113,10 +138,11 @@ bash scripts/build_deb.sh
 ## Documentation Index
 
 - **Phase 1 Audit**: [docs/phase1-gjs-audit.md](docs/phase1-gjs-audit.md) (quantitative SpiderMonkey dependency map of upstream GJS 1.86.0)
-- **C ABI v2 Contract**: [docs/c-abi-spec.md](docs/c-abi-spec.md)
+- **C ABI v3 Contract**: [docs/c-abi-spec.md](docs/c-abi-spec.md)
 - **System & LLD Architecture**: [docs/architecture.md](docs/architecture.md)
 - **Cross-Engine Interoperability**: [docs/cross-engine-interop.md](docs/cross-engine-interop.md)
-- **Compatibility Report (63/63 Parity + 2/2 CLI PASS)**: [docs/compatibility-report.md](docs/compatibility-report.md)
-- **Performance & Stability Benchmarks (M3 Refresh)**: [docs/benchmarks/baseline-vs-v8.md](docs/benchmarks/baseline-vs-v8.md)
+- **Compatibility Report (75/75 Parity + 4/4 CLI PASS)**: [docs/compatibility-report.md](docs/compatibility-report.md)
+- **Upstream GNOME GJS 1.86.0 Jasmine Report**: [docs/upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md)
+- **Performance & Stability Benchmarks (M7 ABI v3 Fast API)**: [docs/benchmarks/baseline-vs-v8.md](docs/benchmarks/baseline-vs-v8.md)
 - **Gradual Migration & Embedding Guide**: [docs/migration-guide.md](docs/migration-guide.md)
 - **Production Readiness & Security Maintenance**: [docs/production-readiness.md](docs/production-readiness.md)

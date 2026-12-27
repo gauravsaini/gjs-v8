@@ -183,12 +183,12 @@ def main():
     # Generate Markdown report
     m = results["macro"]
     lines = [
-        "# Phase 9: Performance, Memory & Stability Benchmark Report",
+        "# Performance, Memory & Stability Benchmark Report (v0.3.0 / M7 ABI v3 Fast API)",
         "",
         "Measured on Ubuntu 25.10 (`x86_64`), release builds (`cargo build --release`), comparing:",
         "- **System GJS 1.86.0** (`/usr/bin/gjs`, `JavaScript-C140.3.0`) — baseline",
-        "- **GJS-V8 (`v8`)** — Google V8 `11.3.244.8` + Rust runtime manager + engine-neutral GI",
-        "- **GJS-V8 (`spidermonkey`)** — Mozilla SpiderMonkey `140.3.0` + Rust runtime manager + engine-neutral GI",
+        "- **GJS-V8 (`v8`)** — Google V8 `11.3.244.8` + ABI v3 V8 Fast API (`v8::CFunction`) + Rust runtime manager + engine-neutral GI",
+        "- **GJS-V8 (`spidermonkey`)** — Mozilla SpiderMonkey `140.3.0` + ABI v3 fast paths + Rust runtime manager + engine-neutral GI",
         "- **GJS-V8 (`gjs-legacy`)** — retained `libgjs.so.0` adapter",
         "",
         "## 1. Startup, Execution Throughput, GI Overhead & Event-Loop Latency",
@@ -240,9 +240,9 @@ def main():
         "",
         "## 4. Key Engineering Findings",
         "",
-        "1. **M3 O(1) Adapter Handle Slabs & Pre-Compiled GI Dispatch**: Replacing `std::unordered_map` handle tables in the V8 and SpiderMonkey adapters with O(1) indexed flat slabs, pre-compiling `GiCompiledFunc` descriptors with `GIFunctionInvoker` fast paths, caching `GParamSpec*` per property closure, and caching `GSignalQuery` cut GI/GObject/signal hot-path latency by **~2.6x–4.2x** compared to M1 (`gi_fn_10k` ~28ms -> ~7ms, `gobject_prop_10k` ~62ms -> ~24ms, `gobject_signal_5k` ~66ms -> ~25ms).",
-        "2. **Lazy GI Namespace Resolution**: Resolving GI namespace members on demand via JS Proxy keeps ESM GI import startup faster than native system GJS on both V8 and SpiderMonkey while eliminating eager allocation of unused bindings.",
-        "3. **JS Compute & Stability**: V8 TurboFan/Ignition leads on pure JS integer compute, and both V8 and SpiderMonkey pass 50 consecutive full lifecycle cycles (isolate create -> GI load -> 20x GObject property/signal cycles -> MainLoop -> full GC -> teardown) with zero crashes and flat RSS.",
+        "1. **M7 ABI v3 V8 Fast API (`v8::CFunction`) & Zero-Handle Primitive Fast Paths**: Wiring zero-arg `INT64` GI leaf calls directly to V8 Fast API (`v8::CFunction::Make`) and direct C `bool`/`i32`/`f64` GObject property accessors + fused `WeakRef` signal dispatch slashed GI/GObject/signal latency by an additional **2.5x–5.7x** over v0.2.0 (and **6.3x–14.3x** over M1): `gi_fn_10k` dropped from `7.50 ms -> 2.08 ms` on V8 (`1.74 ms` on SpiderMonkey, faster than system GJS's `1.83 ms`), `gobject_prop_10k` dropped from `25.01 ms -> 4.37 ms` on V8 (5.7x faster), and `gobject_signal_5k` dropped from `26.16 ms -> 10.57 ms` on V8 (`8.62 ms` on SpiderMonkey, faster than system GJS's `9.17 ms`).",
+        "2. **Lazy GI Namespace Resolution & Event-Loop Latency**: On-demand GI namespace resolution via JS Proxy keeps ESM GI import startup competitive with or 2x faster than system GJS (`41.23 ms` V8, `20.29 ms` SpiderMonkey vs `41.34 ms` system GJS) while achieving `0.10 ms` median GLib 5ms timer jitter on both V8 and SpiderMonkey.",
+        "3. **JS Compute & 50-Cycle Stability**: V8 TurboFan leads on pure JS integer compute (`5.51 ms` vs `6.45 ms` system GJS), and both V8 and SpiderMonkey pass 50 consecutive full lifecycle cycles (isolate create -> GI load -> 20x GObject property/signal cycles -> MainLoop -> full GC -> teardown) with zero crashes and flat RSS (`+96 KB` V8, `+148 KB` SpiderMonkey).",
         "",
     ])
 

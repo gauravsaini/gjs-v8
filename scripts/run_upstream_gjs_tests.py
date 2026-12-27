@@ -82,6 +82,7 @@ env.configure({ random: false });
 
 const jasmineInterface = jasmineRequire.interface(jasmineCore, env);
 Object.assign(globalThis, jasmineInterface);
+jasmine.DEFAULT_TIMEOUT_INTERVAL = 2000;
 
 const loop = GLib.MainLoop.new(null, false);
 let totalSpecs = 0;
@@ -122,45 +123,47 @@ env.addReporter({
     },
 });
 
-let loadError = null;
-try {
-    if (TEST_MODE === 'esm') {
-        await import(`file://${TEST_PATH}`);
-    } else {
-        const testSrc = readUtf8(TEST_PATH);
-        (0, eval)(testSrc);
-    }
-} catch (e) {
-    loadError = e;
-}
-
-if (loadError !== null) {
-    const detail = (loadError && loadError.message) ? `${loadError.name || 'Error'}: ${loadError.message}` : String(loadError);
+function reportLoadError(e) {
+    const detail = (e && e.message) ? `${e.name || 'Error'}: ${e.message}` : String(e);
     print(`JASMINE_LOAD_ERROR: ${detail}`);
     print(`JASMINE_SUMMARY: 0 specs, 1 failures, 0 pending`);
-} else {
-    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-        try {
-            env.execute();
-        } catch (e) {
-            print(`JASMINE_EXEC_ERROR: ${e}`);
-            print(`JASMINE_SUMMARY: 0 specs, 1 failures, 0 pending`);
-            loop.quit();
-        }
-        return GLib.SOURCE_REMOVE;
-    });
-    if (typeof loop.runAsync === 'function') {
-        await loop.runAsync();
-    } else {
-        loop.run();
+    loop.quit();
+}
+
+function startExecution() {
+    try {
+        env.execute();
+    } catch (e) {
+        print(`JASMINE_EXEC_ERROR: ${e}`);
+        print(`JASMINE_SUMMARY: 0 specs, 1 failures, 0 pending`);
+        loop.quit();
     }
 }
+
+GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+    if (TEST_MODE === 'esm') {
+        import(`file://${TEST_PATH}`)
+            .then(() => startExecution())
+            .catch(e => reportLoadError(e));
+    } else {
+        try {
+            const testSrc = readUtf8(TEST_PATH);
+            (0, eval)(testSrc);
+            startExecution();
+        } catch (e) {
+            reportLoadError(e);
+        }
+    }
+    return GLib.SOURCE_REMOVE;
+});
+
+loop.run();
 """
 
 SUMMARY_RE = re.compile(r"JASMINE_SUMMARY:\s*(\d+)\s+specs,\s*(\d+)\s+failures(?:,\s*(\d+)\s+pending)?")
 
 
-def run_suite(base_cmd, test_path: Path, mode: str, jasmine_path: Path, timeout_s: int = 30):
+def run_suite(base_cmd, test_path: Path, mode: str, jasmine_path: Path, timeout_s: int = 15):
     harness_src = (
         HARNESS_TEMPLATE
         .replace("__JASMINE_PATH__", json.dumps(str(jasmine_path)))
