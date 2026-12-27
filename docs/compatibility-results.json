@@ -20,25 +20,25 @@
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 99.24
+          "ms": 30.23
         },
         "v8": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 71.14
+          "ms": 39.45
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 46.33
+          "ms": 19.89
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 71.84
+          "ms": 29.78
         }
       },
       "parity": {
@@ -58,25 +58,25 @@
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 67.85
+          "ms": 30.76
         },
         "v8": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 101.4
+          "ms": 44.13
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 35.43
+          "ms": 23.19
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 70.75
+          "ms": 33.96
         }
       },
       "parity": {
@@ -96,25 +96,25 @@
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 87.75
+          "ms": 31.55
         },
         "v8": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 77.57
+          "ms": 43.14
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 45.01
+          "ms": 23.75
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 55.79
+          "ms": 33.83
         }
       },
       "parity": {
@@ -134,25 +134,25 @@
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 60.55
+          "ms": 37.1
         },
         "v8": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 99.38
+          "ms": 47.66
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 39.89
+          "ms": 28.06
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 62.17
+          "ms": 38.44
         }
       },
       "parity": {
@@ -172,25 +172,25 @@
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 71.66
+          "ms": 38.36
         },
         "v8": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 115.84
+          "ms": 64.32
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 51.29
+          "ms": 44.1
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 77.25
+          "ms": 40.18
         }
       },
       "parity": {
@@ -210,25 +210,25 @@
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 138.4
+          "ms": 38.51
         },
         "v8": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 109.89
+          "ms": 58.76
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 51.53
+          "ms": 42.64
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 86.25
+          "ms": 40.82
         }
       },
       "parity": {
@@ -248,25 +248,25 @@
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 64.95
+          "ms": 39.1
         },
         "v8": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 94.31
+          "ms": 59.98
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 49.3
+          "ms": 45.56
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 70.46
+          "ms": 39.68
         }
       },
       "parity": {
@@ -286,25 +286,25 @@
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 60.61
+          "ms": 35.12
         },
         "v8": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 86.33
+          "ms": 45.7
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 41.23
+          "ms": 26.06
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 61.74
+          "ms": 36.69
         }
       },
       "parity": {
@@ -324,25 +324,25 @@
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 67.34
+          "ms": 41.66
         },
         "v8": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 95.64
+          "ms": 53.34
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 67.45
+          "ms": 33.67
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 75.12
+          "ms": 42.65
         }
       },
       "parity": {
@@ -362,25 +362,25 @@
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 78.03
+          "ms": 51.36
         },
         "v8": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 95.02
+          "ms": 61.91
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 48.71
+          "ms": 41.82
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 79.25
+          "ms": 54.17
         }
       },
       "parity": {
@@ -400,25 +400,25 @@
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 72.81
+          "ms": 45.7
         },
         "v8": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 139.7
+          "ms": 87.11
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 81.07
+          "ms": 72.47
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 79.56
+          "ms": 46.3
         }
       },
       "parity": {
@@ -438,25 +438,25 @@
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 63.87
+          "ms": 30.76
         },
         "v8": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 73.95
+          "ms": 40.4
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 37.24
+          "ms": 20.54
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 61.25
+          "ms": 29.43
         }
       },
       "parity": {
@@ -476,25 +476,25 @@
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 100.82
+          "ms": 67.04
         },
         "v8": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 135.18
+          "ms": 89.36
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 157.32
+          "ms": 71.56
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 164.78
+          "ms": 67.39
         }
       },
       "parity": {
@@ -514,25 +514,25 @@
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 79.17
+          "ms": 43.25
         },
         "v8": {
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 105.64
+          "ms": 63.47
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 96.94
+          "ms": 47.44
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 133.82
+          "ms": 40.6
         }
       },
       "parity": {
@@ -552,25 +552,25 @@
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 83.54
+          "ms": 39.58
         },
         "v8": {
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 233.95
+          "ms": 66.38
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 76.08
+          "ms": 47.43
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 103.72
+          "ms": 42.79
         }
       },
       "parity": {
@@ -590,25 +590,25 @@
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 339.58
+          "ms": 40.22
         },
         "v8": {
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 139.18
+          "ms": 63.83
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 68.55
+          "ms": 47.91
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 129.33
+          "ms": 40.27
         }
       },
       "parity": {
@@ -628,25 +628,25 @@
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 87.09
+          "ms": 41.53
         },
         "v8": {
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 122.94
+          "ms": 64.12
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 55.4
+          "ms": 42.61
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 137.41
+          "ms": 41.2
         }
       },
       "parity": {
@@ -666,25 +666,25 @@
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 53.13
+          "ms": 28.64
         },
         "v8": {
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 117.96
+          "ms": 40.66
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 47.79
+          "ms": 19.97
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 103.98
+          "ms": 30.59
         }
       },
       "parity": {
@@ -704,25 +704,25 @@
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 116.06
+          "ms": 52.07
         },
         "v8": {
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 128.45
+          "ms": 83.9
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 86.89
+          "ms": 68.21
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 118.64
+          "ms": 53.36
         }
       },
       "parity": {
@@ -742,25 +742,25 @@
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 104.73
+          "ms": 60.75
         },
         "v8": {
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 191.57
+          "ms": 97.84
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 156.85
+          "ms": 71.06
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 134.05
+          "ms": 62.86
         }
       },
       "parity": {
@@ -783,25 +783,25 @@
           "rc": 0,
           "stdout": "gtk4_instanceof=true,true,true,true\ngtk4_tree=children:true,parent:true,spacing:8,btn:Increment\ngtk4_clicks=count:0->count:1->count:2->count:2,prop:2\n",
           "stderr": "libEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\n",
-          "ms": 496.68
+          "ms": 188.1
         },
         "v8": {
           "rc": 0,
           "stdout": "gtk4_instanceof=true,true,true,true\ngtk4_tree=children:true,parent:true,spacing:8,btn:Increment\ngtk4_clicks=count:0->count:1->count:2->count:2,prop:2\n",
           "stderr": "libEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\n",
-          "ms": 596.59
+          "ms": 215.37
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gtk4_instanceof=true,true,true,true\ngtk4_tree=children:true,parent:true,spacing:8,btn:Increment\ngtk4_clicks=count:0->count:1->count:2->count:2,prop:2\n",
           "stderr": "libEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\n",
-          "ms": 371.62
+          "ms": 201.33
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gtk4_instanceof=true,true,true,true\ngtk4_tree=children:true,parent:true,spacing:8,btn:Increment\ngtk4_clicks=count:0->count:1->count:2->count:2,prop:2\n",
           "stderr": "libEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\n",
-          "ms": 370.5
+          "ms": 173.79
         }
       },
       "parity": {
@@ -823,26 +823,26 @@
         "system_gjs": {
           "rc": 0,
           "stdout": "dbus_session=connected:true,unique_valid:true\ndbus_get_id=valid:true,sig:(s)\ndbus_list_names=has_daemon:true,has_self:true,daemon_owned:true\n",
-          "stderr": "dbus-daemon[1372761]: [session uid=1000 pid=1372761 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1372762 comm=\"/usr/bin/gjs -m /mnt/sdc2/gjs-v8/tests/compat/21_d\" label=\"unconfined\")\ndbus-daemon[1372761]: [session uid=1000 pid=1372761 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
-          "ms": 118.64
+          "stderr": "dbus-daemon[1790812]: [session uid=1000 pid=1790812 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1790813 comm=\"/usr/bin/gjs -m /mnt/sdc2/gjs-v8/tests/compat/21_d\" label=\"unconfined\")\ndbus-daemon[1790812]: [session uid=1000 pid=1790812 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
+          "ms": 52.1
         },
         "v8": {
           "rc": 0,
           "stdout": "dbus_session=connected:true,unique_valid:true\ndbus_get_id=valid:true,sig:(s)\ndbus_list_names=has_daemon:true,has_self:true,daemon_owned:true\n",
-          "stderr": "dbus-daemon[1372825]: [session uid=1000 pid=1372825 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1372826 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=v8\" label=\"unconfined\")\ndbus-daemon[1372825]: [session uid=1000 pid=1372825 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
-          "ms": 288.56
+          "stderr": "dbus-daemon[1790840]: [session uid=1000 pid=1790840 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1790841 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=v8\" label=\"unconfined\")\ndbus-daemon[1790840]: [session uid=1000 pid=1790840 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
+          "ms": 75.74
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "dbus_session=connected:true,unique_valid:true\ndbus_get_id=valid:true,sig:(s)\ndbus_list_names=has_daemon:true,has_self:true,daemon_owned:true\n",
-          "stderr": "dbus-daemon[1372890]: [session uid=1000 pid=1372890 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1372891 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=sp\" label=\"unconfined\")\ndbus-daemon[1372890]: [session uid=1000 pid=1372890 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
-          "ms": 75.35
+          "stderr": "dbus-daemon[1790863]: [session uid=1000 pid=1790863 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1790864 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=sp\" label=\"unconfined\")\ndbus-daemon[1790863]: [session uid=1000 pid=1790863 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
+          "ms": 60.88
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "dbus_session=connected:true,unique_valid:true\ndbus_get_id=valid:true,sig:(s)\ndbus_list_names=has_daemon:true,has_self:true,daemon_owned:true\n",
-          "stderr": "dbus-daemon[1372918]: [session uid=1000 pid=1372918 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1372919 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=gj\" label=\"unconfined\")\ndbus-daemon[1372918]: [session uid=1000 pid=1372918 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
-          "ms": 99.71
+          "stderr": "dbus-daemon[1790888]: [session uid=1000 pid=1790888 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1790889 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=gj\" label=\"unconfined\")\ndbus-daemon[1790888]: [session uid=1000 pid=1790888 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nA connection to the bus can't be made\n",
+          "ms": 52.13
         }
       },
       "parity": {
@@ -862,25 +862,25 @@
           "rc": 0,
           "stdout": "bind=alpha/alpha|beta/beta|gamma/gamma|delta/gamma\nconnect_object=ping:one,ping:two\njs_signals=conn:true->false,events:theme=dark\nmainloop=idle,timeout\n",
           "stderr": "",
-          "ms": 100.47
+          "ms": 46.86
         },
         "v8": {
           "rc": 0,
           "stdout": "bind=alpha/alpha|beta/beta|gamma/gamma|delta/gamma\nconnect_object=ping:one,ping:two\njs_signals=conn:true->false,events:theme=dark\nmainloop=idle,timeout\n",
           "stderr": "",
-          "ms": 109.51
+          "ms": 60.38
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "bind=alpha/alpha|beta/beta|gamma/gamma|delta/gamma\nconnect_object=ping:one,ping:two\njs_signals=conn:true->false,events:theme=dark\nmainloop=idle,timeout\n",
           "stderr": "",
-          "ms": 53.82
+          "ms": 41.6
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "bind=alpha/alpha|beta/beta|gamma/gamma|delta/gamma\nconnect_object=ping:one,ping:two\njs_signals=conn:true->false,events:theme=dark\nmainloop=idle,timeout\n",
           "stderr": "",
-          "ms": 86.06
+          "ms": 48.58
         }
       },
       "parity": {
@@ -904,26 +904,26 @@
         "system_gjs": {
           "rc": 0,
           "stdout": "gtk4_panel=booting->refreshed:1,is_box:true\ndbus_cairo=dbus:true,cairo:true\nvariant_async=panel:refreshed:1,dbus:true,width:32,hosts:true\n",
-          "stderr": "dbus-daemon[1373076]: [session uid=1000 pid=1373076 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1373078 comm=\"/usr/bin/gjs -m /mnt/sdc2/gjs-v8/tests/compat/23_g\" label=\"unconfined\")\ndbus-daemon[1373076]: [session uid=1000 pid=1373076 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1373076]: [session uid=1000 pid=1373076 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1373078 comm=\"/usr/bin/gjs -m /mnt/sdc2/gjs-v8/tests/compat/23_g\" label=\"unconfined\")\ndbus-daemon[1373076]: [session uid=1000 pid=1373076 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
-          "ms": 419.15
+          "stderr": "dbus-daemon[1790973]: [session uid=1000 pid=1790973 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1790974 comm=\"/usr/bin/gjs -m /mnt/sdc2/gjs-v8/tests/compat/23_g\" label=\"unconfined\")\ndbus-daemon[1790973]: [session uid=1000 pid=1790973 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1790973]: [session uid=1000 pid=1790973 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1790974 comm=\"/usr/bin/gjs -m /mnt/sdc2/gjs-v8/tests/compat/23_g\" label=\"unconfined\")\ndbus-daemon[1790973]: [session uid=1000 pid=1790973 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
+          "ms": 227.25
         },
         "v8": {
           "rc": 0,
           "stdout": "gtk4_panel=booting->refreshed:1,is_box:true\ndbus_cairo=dbus:true,cairo:true\nvariant_async=panel:refreshed:1,dbus:true,width:32,hosts:true\n",
-          "stderr": "dbus-daemon[1373180]: [session uid=1000 pid=1373180 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1373182 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=v8\" label=\"unconfined\")\ndbus-daemon[1373180]: [session uid=1000 pid=1373180 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1373180]: [session uid=1000 pid=1373180 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1373182 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=v8\" label=\"unconfined\")\ndbus-daemon[1373180]: [session uid=1000 pid=1373180 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
-          "ms": 569.75
+          "stderr": "dbus-daemon[1791042]: [session uid=1000 pid=1791042 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1791043 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=v8\" label=\"unconfined\")\ndbus-daemon[1791042]: [session uid=1000 pid=1791042 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1791042]: [session uid=1000 pid=1791042 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1791043 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=v8\" label=\"unconfined\")\ndbus-daemon[1791042]: [session uid=1000 pid=1791042 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
+          "ms": 298.11
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gtk4_panel=booting->refreshed:1,is_box:true\ndbus_cairo=dbus:true,cairo:true\nvariant_async=panel:refreshed:1,dbus:true,width:32,hosts:true\n",
-          "stderr": "dbus-daemon[1373323]: [session uid=1000 pid=1373323 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1373324 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=sp\" label=\"unconfined\")\ndbus-daemon[1373323]: [session uid=1000 pid=1373323 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1373323]: [session uid=1000 pid=1373323 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1373324 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=sp\" label=\"unconfined\")\ndbus-daemon[1373323]: [session uid=1000 pid=1373323 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
-          "ms": 462.06
+          "stderr": "dbus-daemon[1791109]: [session uid=1000 pid=1791109 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1791110 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=sp\" label=\"unconfined\")\ndbus-daemon[1791109]: [session uid=1000 pid=1791109 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1791109]: [session uid=1000 pid=1791109 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1791110 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=sp\" label=\"unconfined\")\ndbus-daemon[1791109]: [session uid=1000 pid=1791109 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
+          "ms": 282.16
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gtk4_panel=booting->refreshed:1,is_box:true\ndbus_cairo=dbus:true,cairo:true\nvariant_async=panel:refreshed:1,dbus:true,width:32,hosts:true\n",
-          "stderr": "dbus-daemon[1373513]: [session uid=1000 pid=1373513 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1373514 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=gj\" label=\"unconfined\")\ndbus-daemon[1373513]: [session uid=1000 pid=1373513 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1373513]: [session uid=1000 pid=1373513 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1373514 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=gj\" label=\"unconfined\")\ndbus-daemon[1373513]: [session uid=1000 pid=1373513 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
-          "ms": 436.34
+          "stderr": "dbus-daemon[1791179]: [session uid=1000 pid=1791179 pidfd=5] Activating service name='org.gtk.vfs.Daemon' requested by ':1.0' (uid=1000 pid=1791180 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=gj\" label=\"unconfined\")\ndbus-daemon[1791179]: [session uid=1000 pid=1791179 pidfd=5] Successfully activated service 'org.gtk.vfs.Daemon'\nfusermount3: failed to access mountpoint /run/user/1000/gvfs: Permission denied\nlibEGL warning: DRI3 error: Could not get DRI3 device\nlibEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\ndbus-daemon[1791179]: [session uid=1000 pid=1791179 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1000 pid=1791180 comm=\"/mnt/sdc2/gjs-v8/target/release/gjs-v8 --engine=gj\" label=\"unconfined\")\ndbus-daemon[1791179]: [session uid=1000 pid=1791179 pidfd=5] Successfully activated service 'org.a11y.Bus'\nA connection to the bus can't be made\n",
+          "ms": 239.61
         }
       },
       "parity": {
@@ -943,25 +943,25 @@
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 104.72
+          "ms": 62.2
         },
         "v8": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 124.91
+          "ms": 89.19
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 79.54
+          "ms": 67.23
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 94.66
+          "ms": 61.38
         }
       },
       "parity": {
@@ -976,28 +976,28 @@
       "id": "cli_v8_profile_json",
       "description": "CLI --profile=<file>.json emits valid Chrome DevTools V8 CPU profile JSON",
       "pass": true,
-      "ms": 147.19,
-      "detail": "valid JSON with 33 nodes (6746 bytes)"
+      "ms": 88.19,
+      "detail": "valid JSON with 32 nodes (6544 bytes)"
     },
     {
       "id": "cli_v8_profile_syscap",
       "description": "CLI --profile=<file>.syscap emits real binary Sysprof capture (.syscap)",
       "pass": true,
-      "ms": 140.66,
-      "detail": "valid Sysprof capture (magic 0xFDCA975E, 19968 bytes)"
+      "ms": 88.13,
+      "detail": "valid Sysprof capture (magic 0xFDCA975E, 21776 bytes)"
     },
     {
       "id": "cli_v8_inspect_stdio",
       "description": "CLI --inspect-stdio handles real CDP Runtime.evaluate (-> 42) & Debugger.enable",
       "pass": true,
-      "ms": 77.02,
+      "ms": 42.2,
       "detail": "CDP Runtime.evaluate('21 * 2')==42 and Debugger.enable ok (3 msgs)"
     },
     {
       "id": "cli_v8_repl",
       "description": "CLI stdin REPL evaluates '21 * 2' -> '42' and exits cleanly on '.quit'",
       "pass": true,
-      "ms": 116.79,
+      "ms": 39.92,
       "detail": "evaluated '21 * 2' -> 42 and exited cleanly on .quit"
     }
   ]

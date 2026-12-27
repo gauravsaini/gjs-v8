@@ -1,6 +1,6 @@
 # GJS-V8 Live GNOME Shell 49 Readiness Validation Report
 
-Generated: `2026-12-27 22:42:53 AEDT`
+Generated: `2026-12-28 00:19:00 AEDT`
 
 ## 1. Reference Environment
 
@@ -20,39 +20,39 @@ All tests run non-destructively with `GSETTINGS_BACKEND=memory`, `GDK_BACKEND=x1
 
 | Check | Description | `/usr/bin/gjs` 1.86 | `gjs-v8` (V8) | `gjs-v8` (SpiderMonkey) | Notes |
 |---|---|---|---|---|---|
-| `Shell-1a` | Meta/Clutter/Cogl/Mtk/Shell/St-17 typelibs, enums, classes & subclasses | **PASS** (122.1 ms) | **PASS** (186.3 ms) | **PASS** (137.9 ms) | Exact oracle parity |
-| `Shell-1b` | Headless Mutter 17 MetaContext + real St.Label & St.BoxLayout | **PASS** (195.9 ms) | **PASS** (238.1 ms) | **PASS** (214.5 ms) | Exact oracle parity |
-| `Shell-2a` | Real org.gnome.Extensions.{src,data}.gresource & GTK4 ExtensionRow | **PASS** (259.1 ms) | **PASS** (385.6 ms) | **PASS** (315.4 ms) | Exact oracle parity |
-| `Shell-2b` | Real libshell-17.so core JS (params, signalTracker, extensionUtils, Extension) | **PASS** (60.2 ms) | **PASS** (62.6 ms) | **PASS** (33.9 ms) | Exact oracle parity |
+| `Shell-1a` | Meta/Clutter/Cogl/Mtk/Shell/St-17 typelibs, enums, classes & subclasses | **PASS** (123.2 ms) | **PASS** (229.4 ms) | **PASS** (219.9 ms) | Exact oracle parity |
+| `Shell-1b` | Headless Mutter 17 MetaContext + real St.Label & St.BoxLayout | **PASS** (194.8 ms) | **PASS** (265.2 ms) | **PASS** (244.4 ms) | Exact oracle parity |
+| `Shell-2a` | Real org.gnome.Extensions.{src,data}.gresource & GTK4 ExtensionRow | **PASS** (248.5 ms) | **PASS** (318.6 ms) | **PASS** (294.2 ms) | Exact oracle parity |
+| `Shell-2b` | Real libshell-17.so core JS (params, signalTracker, extensionUtils, Extension) | **PASS** (45.9 ms) | **PASS** (65.0 ms) | **PASS** (48.6 ms) | Exact oracle parity |
 
 ## 3. Shell-3 — All 20 Real Installed GNOME 49 `extension.js` Files
 
 - **Total discovered**: **20** extensions (`19` user + `1` system; `1` pre-GNOME-45 legacy `bigSur-StatusArea@korpsvart`)
-- **ESM Load + `Extension` Instantiation**: Oracle **16/20** | **V8 16/16** of oracle-loading (`18/20` total) | **SpiderMonkey 16/16** of oracle-loading (`18/20` total)
+- **ESM Load + `Extension` Instantiation**: Oracle **16/20** | **V8 16/16** of oracle-loading (`17/20` total) | **SpiderMonkey 16/16** of oracle-loading (`17/20` total)
 - **Headless `enable()`/`disable()` Lifecycle**: Oracle **5/20** | **V8 5/5** | **SpiderMonkey 5/5**
-- **Exact Stage Parity vs Oracle (all 20)**: **V8 18/20** | **SpiderMonkey 18/20**
+- **Exact Stage Parity vs Oracle (all 20)**: **V8 19/20** | **SpiderMonkey 19/20**
 
 | Extension UUID | Origin | `/usr/bin/gjs` 1.86 | `gjs-v8` (V8) | `gjs-v8` (SM) | Notes |
 |---|---|---|---|---|---|
-| `CoverflowAltTab@palatis.blogspot.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of null (reading 'connect')) |
-| `Vitals@CoreCoding.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
-| `appindicatorsupport@rgcjonas.gmail.com` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: TypeError: Gio.DBus.session.watch_name is not a function) |
+| `CoverflowAltTab@palatis.blogspot.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Expected GObject of matching type) |
+| `Vitals@CoreCoding.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (Error: Uncaught Error: engine status ErrType: Argument to the constructor should be a plain JS object with properties to) |
+| `appindicatorsupport@rgcjonas.gmail.com` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: Error: Could not find definition of virtual function event) |
 | `bigSur-StatusArea@korpsvart` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: TypeError: Cannot read properties of undefined (reading 'main')) |
 | `blur-my-shell@aunetx` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
 | `caffeine@patapon.info` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 | `clipboard-indicator@tudmotu.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
-| `compiz-alike-magic-lamp-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (265.4ms) |
-| `compiz-windows-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (269.0ms) |
+| `compiz-alike-magic-lamp-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (161.9ms) |
+| `compiz-windows-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (173.3ms) |
 | `dash2dock-lite@icedman.github.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot set properties of undefined (setting 'reactive')) |
 | `focused-window-dbus@flexagoon.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 | `freon@UshakovVasilii_Github.yahoo.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
 | `gnome-ui-tune@itstime.tech` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of null (reading 'ease')) |
 | `just-perfection-desktop@just-perfection` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: bannerBin.get_y_align is not a function) |
 | `keylightd-control@jmylchreest.github.io` | user | **FAIL** | **LOAD_ONLY** | **LOAD_ONLY** | V8: `loaded; enable() SIGSEGV (rc=139)`; SM: `loaded; enable() SIGSEGV (rc=139)` |
-| `notification-configurator@exposedcat` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (284.7ms) |
-| `space-bar@luchrioh` | user | **FAIL** | **LOAD_ONLY** | **LOAD_ONLY** | V8: `loaded; enable() SIGSEGV (rc=139)`; SM: `loaded; enable() SIGSEGV (rc=139)` |
-| `super-key@tommimon.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (282.9ms) |
-| `user-theme@gnome-shell-extensions.gcampax.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (277.7ms) |
+| `notification-configurator@exposedcat` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (156.8ms) |
+| `space-bar@luchrioh` | user | **FAIL** | **FAIL** | **FAIL** | Parity (Uncaught exception: Error: Could not find definition of virtual function event) |
+| `super-key@tommimon.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (149.9ms) |
+| `user-theme@gnome-shell-extensions.gcampax.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (152.4ms) |
 | `snapd-prompting@canonical.com` | system | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 
 ## 4. Shell-4 — Real Ubuntu GNOME Shell 49 `nm -D -u` `gjs_*` Symbol Audit
