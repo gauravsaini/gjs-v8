@@ -239,6 +239,20 @@ pub struct EngineRuntime {
     inner: Rc<RuntimeInner>,
 }
 
+static POST_GC_HOOKS: std::sync::OnceLock<std::sync::Mutex<Vec<fn()>>> =
+    std::sync::OnceLock::new();
+
+/// Register a callback invoked synchronously immediately after `EngineRuntime::gc()`
+/// returns (once the JS engine has exited its GC sweeping / `DisallowJavascriptExecution` scope).
+pub fn register_post_gc_hook(hook: fn()) {
+    let hooks = POST_GC_HOOKS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = hooks.lock() {
+        if !guard.iter().any(|&h| (h as usize) == (hook as usize)) {
+            guard.push(hook);
+        }
+    }
+}
+
 impl EngineRuntime {
     pub fn new(
         adapter: &'static AdapterLibrary,
@@ -274,6 +288,12 @@ impl EngineRuntime {
         let st = unsafe { (self.inner.adapter.vtable().runtime_gc)(self.inner.raw, full) };
         if st != GjsStatus::Ok {
             return Err(EngineError::Status(st, "runtime_gc failed".into()));
+        }
+        if let Some(hooks) = POST_GC_HOOKS.get() {
+            let snapshot: Vec<fn()> = hooks.lock().map(|g| g.clone()).unwrap_or_default();
+            for hook in snapshot {
+                hook();
+            }
         }
         Ok(())
     }

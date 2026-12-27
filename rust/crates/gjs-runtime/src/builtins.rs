@@ -1018,7 +1018,9 @@ pub fn build_system_module(
     sys.set_property("programArgs", &args_arr)?;
 
     let gc_fn = ctx.make_function("gc", |inv| {
+        let _ = inv.ctx.drain_microtasks();
         inv.ctx.gc(true)?;
+        gjs_gi::drain_deferred_gobject_teardowns();
         inv.ctx.undefined()
     })?;
     sys.set_property("gc", &gc_fn)?;
@@ -1173,6 +1175,19 @@ fn install_legacy_imports(
             'use strict';
             // Ensure globalThis.window === globalThis
             globalThis.window = globalThis;
+
+            // Polyfill Reflect.parse (SpiderMonkey extension) and Error.isError (ES2026)
+            if (typeof Reflect.parse !== 'function') {
+                Reflect.parse = function parse(src) {
+                    new Function(String(src));
+                    return { type: 'Program', body: [] };
+                };
+            }
+            if (typeof Error.isError !== 'function') {
+                Error.isError = function isError(v) {
+                    return v instanceof Error || Object.prototype.toString.call(v) === '[object Error]';
+                };
+            }
 
             // --- Spec-compliant timers (setTimeout/clearTimeout/setInterval/clearInterval) ---
             const _nativeSetTimeout = globalThis.__gjs_set_timeout;
@@ -2021,6 +2036,154 @@ fn install_legacy_imports(
                 },
             };
             imports.package = pkgMod;
+
+            // --- imports.tweener (legacy GJS animation helpers used by GNOME Shell extensions) ---
+            const tweenerEquations = {
+                linear: (t, b, c, d) => c * t / d + b,
+                easeNone: (t, b, c, d) => c * t / d + b,
+                easeInQuad: (t, b, c, d) => c * (t /= d) * t + b,
+                easeOutQuad: (t, b, c, d) => -c * (t /= d) * (t - 2) + b,
+                easeInOutQuad: (t, b, c, d) => ((t /= d / 2) < 1) ? c / 2 * t * t + b : -c / 2 * ((--t) * (t - 2) - 1) + b,
+                easeInCubic: (t, b, c, d) => c * (t /= d) * t * t + b,
+                easeOutCubic: (t, b, c, d) => c * ((t = t / d - 1) * t * t + 1) + b,
+                easeInOutCubic: (t, b, c, d) => ((t /= d / 2) < 1) ? c / 2 * t * t * t + b : c / 2 * ((t -= 2) * t * t + 2) + b,
+                easeInSine: (t, b, c, d) => -c * Math.cos(t / d * (Math.PI / 2)) + c + b,
+                easeOutSine: (t, b, c, d) => c * Math.sin(t / d * (Math.PI / 2)) + b,
+                easeInOutSine: (t, b, c, d) => -c / 2 * (Math.cos(Math.PI * t / d) - 1) + b,
+            };
+            const _activeTweens = [];
+            const _specialProps = Object.create(null);
+            const _specialModifiers = Object.create(null);
+            const _specialSplitters = Object.create(null);
+            const tweenerCore = {
+                registerSpecialProperty(name, getFn, setFn, params, preProcess) {
+                    _specialProps[name] = { getValue: getFn, setValue: setFn, parameters: params, preProcess };
+                },
+                registerSpecialPropertyModifier(name, modifyFn, getFn) {
+                    _specialModifiers[name] = { modifyValues: modifyFn, getValue: getFn };
+                },
+                registerSpecialPropertySplitter(name, splitFn, params) {
+                    _specialSplitters[name] = { splitValues: splitFn, parameters: params };
+                },
+                addTween(scope, params) {
+                    if (!scope || !params) return false;
+                    const entry = { scope, params, paused: false };
+                    _activeTweens.push(entry);
+                    const timeSec = Number(params.time || 0);
+                    const reserved = new Set([
+                        'time', 'delay', 'transition', 'transitionParams',
+                        'onStart', 'onStartParams', 'onStartScope',
+                        'onUpdate', 'onUpdateParams', 'onUpdateScope',
+                        'onComplete', 'onCompleteParams', 'onCompleteScope',
+                        'onOverwrite', 'onOverwriteParams', 'onOverwriteScope', 'rounded',
+                    ]);
+                    if (typeof params.onStart === 'function') {
+                        params.onStart.apply(params.onStartScope || scope, params.onStartParams || []);
+                    }
+                    const finish = () => {
+                        const idx = _activeTweens.indexOf(entry);
+                        if (idx >= 0) _activeTweens.splice(idx, 1);
+                        for (const k of Object.keys(params)) {
+                            if (reserved.has(k)) continue;
+                            if (_specialProps[k] && typeof _specialProps[k].setValue === 'function') {
+                                _specialProps[k].setValue(scope, params[k], _specialProps[k].parameters);
+                            } else {
+                                scope[k] = params[k];
+                            }
+                        }
+                        if (typeof params.onUpdate === 'function') {
+                            params.onUpdate.apply(params.onUpdateScope || scope, params.onUpdateParams || []);
+                        }
+                        if (typeof params.onComplete === 'function') {
+                            params.onComplete.apply(params.onCompleteScope || scope, params.onCompleteParams || []);
+                        }
+                    };
+                    if (timeSec <= 0) {
+                        finish();
+                    } else {
+                        const ms = Math.max(1, Math.round(timeSec * 1000));
+                        entry._timer = imports.gi.GLib.timeout_add(imports.gi.GLib.PRIORITY_DEFAULT, ms, () => {
+                            if (!entry.paused) finish();
+                            return imports.gi.GLib.SOURCE_REMOVE;
+                        });
+                    }
+                    return true;
+                },
+                removeTweens(scope) {
+                    let removed = false;
+                    for (let i = _activeTweens.length - 1; i >= 0; i--) {
+                        if (_activeTweens[i].scope === scope) {
+                            if (_activeTweens[i]._timer) {
+                                imports.gi.GLib.source_remove(_activeTweens[i]._timer);
+                            }
+                            _activeTweens.splice(i, 1);
+                            removed = true;
+                        }
+                    }
+                    return removed;
+                },
+                removeAllTweens() {
+                    for (const t of _activeTweens) {
+                        if (t._timer) imports.gi.GLib.source_remove(t._timer);
+                    }
+                    _activeTweens.length = 0;
+                    return true;
+                },
+                pauseTweens(scope) {
+                    let paused = false;
+                    for (const t of _activeTweens) {
+                        if (t.scope === scope) { t.paused = true; paused = true; }
+                    }
+                    return paused;
+                },
+                resumeTweens(scope) {
+                    let resumed = false;
+                    for (const t of _activeTweens) {
+                        if (t.scope === scope) { t.paused = false; resumed = true; }
+                    }
+                    return resumed;
+                },
+                pauseAllTweens() { _activeTweens.forEach(t => { t.paused = true; }); return true; },
+                resumeAllTweens() { _activeTweens.forEach(t => { t.paused = false; }); return true; },
+                getTweenCount(scope) { return _activeTweens.filter(t => t.scope === scope).length; },
+                isTweening(scope) { return _activeTweens.some(t => t.scope === scope); },
+            };
+            imports.tweener = {
+                tweener: tweenerCore,
+                equations: tweenerEquations,
+                tweenList: { makePropertiesChain: (o) => o },
+            };
+
+            // --- imports._gi (internal GJS GI hook symbols used by GNOME Shell InjectionManager) ---
+            const _giGObjectProtoSym = Symbol.for('gjs.gobject_prototype');
+            const _giHookUpVfuncSym = Symbol.for('gjs.hook_up_vfunc');
+            const _giSignalFindSym = Symbol.for('gjs.signal_find');
+            imports._gi = {
+                gobject_prototype_symbol: _giGObjectProtoSym,
+                hook_up_vfunc_symbol: _giHookUpVfuncSym,
+                signal_find_symbol: _giSignalFindSym,
+                register_type(parent, name, interfaces, properties) {
+                    const GObject = imports.gi.GObject;
+                    return GObject.registerClass({
+                        GTypeName: name,
+                        Implements: interfaces || [],
+                        Properties: properties || {},
+                    }, class extends parent {});
+                },
+                register_interface(name, requires, properties) {
+                    const GObject = imports.gi.GObject;
+                    return GObject.registerClass({
+                        GTypeName: name,
+                        Requires: requires || [],
+                        Properties: properties || {},
+                    }, class extends GObject.Interface {});
+                },
+                override_property(proto, name, pspec) {
+                    if (proto && name && pspec) {
+                        proto[name] = pspec;
+                    }
+                },
+            };
 
             // Expose gettext.domain(name) convenience helper matching upstream GJS
             imports.gettext.domain = function (domainName) {

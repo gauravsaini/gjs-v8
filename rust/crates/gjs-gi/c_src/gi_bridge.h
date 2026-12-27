@@ -27,7 +27,8 @@ typedef enum GiBridgeValTag {
     GI_BVAL_LIST = 14,
     GI_BVAL_HASH = 15,
     GI_BVAL_CALLBACK = 16,
-    GI_BVAL_PSPEC = 17
+    GI_BVAL_PSPEC = 17,
+    GI_BVAL_GERROR = 18
 } GiBridgeValTag;
 
 typedef struct GiBridgeVal {
@@ -351,6 +352,7 @@ void gi_bridge_free_ptr_array(void* ptr);
 void gi_bridge_pspec_ref(void* pspec);
 void gi_bridge_pspec_unref(void* pspec);
 void* gi_bridge_pspec_new_string(const char* name, const char* nick, const char* blurb, const char* def_val, uint32_t flags);
+void* gi_bridge_pspec_new_boolean(const char* name, const char* nick, const char* blurb, bool def_val, uint32_t flags);
 const char* gi_bridge_pspec_get_name(void* pspec);
 const char* gi_bridge_pspec_get_nick(void* pspec);
 const char* gi_bridge_pspec_get_blurb(void* pspec);
@@ -480,6 +482,44 @@ bool gi_bridge_main_context_iteration_ctx(void* main_ctx, bool may_block);
 bool gi_bridge_main_context_has_blocking_work(void* main_ctx);
 void gi_bridge_main_context_invoke(GiBridgeSourceFn cb, void* userdata, GiBridgeDestroyFn destroy_cb);
 void gi_bridge_log_gjs_warning(const char* msg);
+void gi_bridge_log_gjs_critical(const char* msg);
+
+/* GLib.Regex match helpers (preserving caller-owned UTF-8 buffer lifetime for GMatchInfo) */
+uint64_t gi_bridge_gtype_match_info(void);
+bool gi_bridge_regex_match(void* regex, const char* str, uint32_t match_opts, void** out_mi);
+bool gi_bridge_regex_match_full(void* regex, const char* str, int64_t str_len,
+                                int32_t start_pos, uint32_t match_opts,
+                                void** out_mi, char** out_err);
+bool gi_bridge_regex_match_all(void* regex, const char* str, uint32_t match_opts, void** out_mi);
+bool gi_bridge_regex_match_all_full(void* regex, const char* str, int64_t str_len,
+                                    int32_t start_pos, uint32_t match_opts,
+                                    void** out_mi, char** out_err);
+
+/* Interface prerequisites query */
+size_t gi_bridge_interface_prerequisites(uint64_t iface_gtype, uint64_t** out_prereqs);
+
+/* Error domain quark -> (namespace, enum_name) lookup across loaded GI namespaces */
+bool gi_bridge_find_error_domain(uint32_t domain_quark, char** out_ns, char** out_name);
+
+/* Step 3: GObject weak-ref disposal notify, JSObject GType, GClosure & signal query */
+typedef void (*GiBridgeWeakFn)(void* userdata, void* gobj);
+void gi_bridge_gobject_add_weak_notify(void* gobj, GiBridgeWeakFn notify_cb, void* userdata);
+void gi_bridge_gobject_remove_weak_notify(void* gobj, GiBridgeWeakFn notify_cb, void* userdata);
+void gi_bridge_gobject_set_finalize_notify(void* gobj, GiBridgeDestroyFn notify_cb, void* userdata);
+void gi_bridge_gobject_clear_finalize_notify(void* gobj, void* userdata);
+uint64_t gi_bridge_gtype_jsobject(void);
+void* gi_bridge_closure_new(GiBridgeSignalFn cb, void* userdata, GiBridgeDestroyFn destroy_cb);
+bool gi_bridge_compiled_arg_is_closure(const GiCompiledFunc* cfn, size_t js_arg_idx);
+bool gi_bridge_signal_query_types(void* obj, const char* detailed_signal,
+                                  uint64_t* out_param_types, size_t max_params,
+                                  size_t* out_n_params, uint64_t* out_return_type);
+
+/* Dynamic GObject JS property getter/setter hooks */
+typedef bool (*GiBridgeDynPropGetFn)(void* gobj, const char* prop_name,
+                                     GiBridgeVal* out_val, bool* out_handled);
+typedef bool (*GiBridgeDynPropSetFn)(void* gobj, const char* prop_name,
+                                     const GiBridgeVal* val, bool* out_handled);
+void gi_bridge_set_dyn_prop_hooks(GiBridgeDynPropGetFn get_fn, GiBridgeDynPropSetFn set_fn);
 
 /* GIO D-Bus Introspection struct field accessors */
 size_t gi_bridge_dbus_node_info_n_interfaces(void* node_info);

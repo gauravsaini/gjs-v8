@@ -26,6 +26,8 @@ struct BoxedHolder {
     gtype: u64,
     ptr: *mut c_void,
     owned: bool,
+    #[allow(dead_code)]
+    keep_buf: Option<Vec<u8>>,
 }
 
 #[allow(dead_code)]
@@ -36,21 +38,62 @@ enum BridgeKeeper {
     Strv(Vec<CString>, Vec<*const c_char>),
     List(Vec<GiBridgeVal>, Vec<BridgeKeeper>),
     Hash(Vec<GiBridgeVal>, Vec<BridgeKeeper>),
+    BoxedClosure(*mut c_void, u64),
+}
+
+impl Drop for BridgeKeeper {
+    fn drop(&mut self) {
+        if let BridgeKeeper::BoxedClosure(ptr, gtype) = self {
+            if !ptr.is_null() && *gtype != 0 {
+                unsafe { gi_bridge_boxed_free(*gtype, *ptr) };
+                *ptr = std::ptr::null_mut();
+            }
+        }
+    }
 }
 
 struct ToggleShared {
     finalized: AtomicBool,
+    c_finalized: AtomicBool,
+    disposed: AtomicBool,
+}
+
+#[derive(Clone)]
+struct ToggleRegistryEntry {
+    owner_thread: std::thread::ThreadId,
+    shared: Arc<ToggleShared>,
+    data_ptr: usize,
+}
+
+static NEXT_TOGGLE_TOKEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+static TOGGLE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, ToggleRegistryEntry>>> =
+    std::sync::OnceLock::new();
+
+fn toggle_registry() -> &'static std::sync::Mutex<HashMap<usize, ToggleRegistryEntry>> {
+    TOGGLE_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 struct ToggleWrapperData {
     gobj_ptr: *mut c_void,
+    toggle_token: usize,
     toggle_handle: Cell<*mut c_void>,
     ctx_weak: WeakEngineContext,
     gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
     weakref_handle: Cell<GjsValueHandle>,
     strong_handle: Cell<GjsValueHandle>,
-    owner_thread: std::thread::ThreadId,
     shared: Arc<ToggleShared>,
+    finalized_warned: Cell<bool>,
+    weak_installed: Cell<bool>,
+    proxy_installed: Cell<bool>,
+    type_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisposedState {
+    Alive,
+    Disposed,
+    Finalized,
 }
 
 fn apply_toggle_transition_on_main_thread(data: &ToggleWrapperData, is_last_ref: bool) {
@@ -101,6 +144,458 @@ thread_local! {
     /// Prevents V8/SM re-entrancy (`ctx.call` / JS invocation) from toggle notifications
     /// or `vfunc_dispose` triggered synchronously during GC sweeping.
     static IN_GC_FINALIZER: Cell<usize> = const { Cell::new(0) };
+    /// Active GI context on this thread (for C dynamic GObject property callbacks).
+    static ACTIVE_GI_CTX: RefCell<Option<(WeakEngineContext, std::rc::Weak<RefCell<GiContextInner>>)>> =
+        const { RefCell::new(None) };
+    /// JS `this` wrapper currently inside `gi_bridge_gobject_new` (before toggle-ref attachment).
+    static CONSTRUCTING_JS_THIS: RefCell<Option<(WeakEngineContext, GjsValueHandle)>> =
+        const { RefCell::new(None) };
+    /// Re-entrancy guard for dynamic JS property getter/setter hooks.
+    static IN_DYN_PROP_JS: Cell<bool> = const { Cell::new(false) };
+    /// Deferred GObject toggle-ref detach / unref queue so GC weak callbacks
+    /// never invoke JS `vfunc_dispose` inside V8's `DisallowJavascriptExecution` scope.
+    /// Keeps `Box<ToggleWrapperData>` alive until AFTER `gi_bridge_gobject_detach_toggle_ref`
+    /// completes so concurrent toggle notifications never hit a freed `ToggleWrapperData`.
+    static DEFERRED_GOBJECT_TEARDOWNS: RefCell<Vec<Box<ToggleWrapperData>>> =
+        const { RefCell::new(Vec::new()) };
+    static DEFERRED_DRAIN_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    static IN_GC_TEARDOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct GcTeardownGuard(bool);
+impl GcTeardownGuard {
+    fn enter() -> Self {
+        let prev = IN_GC_TEARDOWN.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+impl Drop for GcTeardownGuard {
+    fn drop(&mut self) {
+        IN_GC_TEARDOWN.with(|c| c.set(self.0));
+    }
+}
+
+/// Drain any GObject toggle-ref teardowns deferred during GC sweeping.
+/// Safe to invoke immediately after `ctx.gc()` (e.g. inside `System.gc()`).
+pub fn drain_deferred_gobject_teardowns() {
+    let _td_guard = GcTeardownGuard::enter();
+    loop {
+        let batch: Vec<Box<ToggleWrapperData>> = DEFERRED_GOBJECT_TEARDOWNS.with(|q| {
+            let mut b = q.borrow_mut();
+            std::mem::take(&mut *b)
+        });
+        if batch.is_empty() {
+            break;
+        }
+        for data in batch {
+            let token_ptr = data.toggle_token as *mut c_void;
+            if data.shared.c_finalized.load(Ordering::Acquire) {
+                if !data.finalized_warned.replace(true) {
+                    let msg = format!(
+                        "Object 0x{:x} ({}) has been finalized — skipping unref on garbage collection.",
+                        data.gobj_ptr as usize,
+                        data.type_label
+                    );
+                    let c_msg = CString::new(msg).unwrap_or_default();
+                    unsafe { gi_bridge_log_gjs_critical(c_msg.as_ptr()) };
+                }
+                let _ = data.toggle_handle.replace(std::ptr::null_mut());
+                continue;
+            }
+            if !data.gobj_ptr.is_null() {
+                unsafe { gi_bridge_gobject_clear_finalize_notify(data.gobj_ptr, token_ptr) };
+            }
+            if data.weak_installed.replace(false)
+                && !data.shared.disposed.load(Ordering::Acquire)
+                && !data.gobj_ptr.is_null()
+            {
+                unsafe {
+                    gi_bridge_gobject_remove_weak_notify(
+                        data.gobj_ptr,
+                        gobject_weak_notify,
+                        token_ptr,
+                    );
+                }
+            }
+            let th = data.toggle_handle.replace(std::ptr::null_mut());
+            if !data.gobj_ptr.is_null() {
+                unsafe {
+                    if !th.is_null() {
+                        gi_bridge_gobject_detach_toggle_ref(data.gobj_ptr, th);
+                    } else {
+                        gi_bridge_gobject_unref(data.gobj_ptr);
+                    }
+                }
+            }
+            // `data` drops here AFTER toggle ref and weak ref are both detached.
+        }
+    }
+    // Also report any C-finalized wrappers still pinned by conservative stack scanning during System.gc()
+    if let Some((_, gi_weak)) = ACTIVE_GI_CTX.with(|c| c.borrow().clone()) {
+        if let Some(gi_inner) = gi_weak.upgrade() {
+            if let Ok(inner) = gi_inner.try_borrow() {
+                for &data_addr in inner.gobject_wrappers.values() {
+                    let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
+                    if data.shared.c_finalized.load(Ordering::Acquire) && !data.finalized_warned.replace(true) {
+                        let msg = format!(
+                            "Object 0x{:x} ({}) has been finalized — skipping unref on garbage collection.",
+                            data.gobj_ptr as usize,
+                            data.type_label
+                        );
+                        let c_msg = CString::new(msg).unwrap_or_default();
+                        unsafe { gi_bridge_log_gjs_critical(c_msg.as_ptr()) };
+                    }
+                }
+            }
+        }
+    }
+    DEFERRED_DRAIN_SCHEDULED.with(|c| c.set(false));
+}
+
+unsafe extern "C" fn deferred_teardown_idle_cb(_ud: *mut c_void) -> bool {
+    drain_deferred_gobject_teardowns();
+    false
+}
+
+unsafe extern "C" fn deferred_teardown_idle_destroy(_ud: *mut c_void) {}
+
+unsafe extern "C" fn gobject_weak_notify(ud: *mut c_void, _gobj: *mut c_void) {
+    let token = ud as usize;
+    if token == 0 {
+        return;
+    }
+    let shared_opt = toggle_registry()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&token).map(|e| e.shared.clone()));
+    if let Some(shared) = shared_opt {
+        if !shared.finalized.load(Ordering::Acquire) {
+            shared.disposed.store(true, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn gobject_finalize_notify(ud: *mut c_void) {
+    let token = ud as usize;
+    if token == 0 {
+        return;
+    }
+    let entry_opt = toggle_registry()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&token).cloned());
+    let Some(entry) = entry_opt else {
+        return;
+    };
+    if !entry.shared.finalized.load(Ordering::Acquire) {
+        entry.shared.c_finalized.store(true, Ordering::Release);
+        entry.shared.disposed.store(true, Ordering::Release);
+        // Drop strong + weakref JS roots on owner thread so `System.gc()` can collect the finalized wrapper.
+        if std::thread::current().id() == entry.owner_thread {
+            let data = &*(entry.data_ptr as *const ToggleWrapperData);
+            data.weak_installed.set(false);
+            if let Some(ctx) = data.ctx_weak.upgrade() {
+                let sh = data.strong_handle.replace(GJS_VALUE_HANDLE_INVALID);
+                if sh != GJS_VALUE_HANDLE_INVALID {
+                    (ctx.vt().value_release)(ctx.raw(), sh);
+                }
+                let wh = data.weakref_handle.replace(GJS_VALUE_HANDLE_INVALID);
+                if wh != GJS_VALUE_HANDLE_INVALID {
+                    (ctx.vt().value_release)(ctx.raw(), wh);
+                }
+            }
+        } else {
+            struct CrossThreadFinalize {
+                data_ptr: usize,
+                shared: Arc<ToggleShared>,
+            }
+            unsafe extern "C" fn idle_finalize(msg_ud: *mut c_void) -> bool {
+                if !msg_ud.is_null() {
+                    let msg = &*(msg_ud as *const CrossThreadFinalize);
+                    if !msg.shared.finalized.load(Ordering::Acquire) {
+                        let data = &*(msg.data_ptr as *const ToggleWrapperData);
+                        data.weak_installed.set(false);
+                        if let Some(ctx) = data.ctx_weak.upgrade() {
+                            let sh = data.strong_handle.replace(GJS_VALUE_HANDLE_INVALID);
+                            if sh != GJS_VALUE_HANDLE_INVALID {
+                                (ctx.vt().value_release)(ctx.raw(), sh);
+                            }
+                            let wh = data.weakref_handle.replace(GJS_VALUE_HANDLE_INVALID);
+                            if wh != GJS_VALUE_HANDLE_INVALID {
+                                (ctx.vt().value_release)(ctx.raw(), wh);
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            unsafe extern "C" fn idle_finalize_destroy(msg_ud: *mut c_void) {
+                if !msg_ud.is_null() {
+                    drop(Box::from_raw(msg_ud as *mut CrossThreadFinalize));
+                }
+            }
+            let msg = Box::into_raw(Box::new(CrossThreadFinalize {
+                data_ptr: entry.data_ptr,
+                shared: entry.shared,
+            })) as *mut c_void;
+            gi_bridge_main_context_invoke(idle_finalize, msg, idle_finalize_destroy);
+        }
+    }
+}
+
+fn find_js_wrapper_for_dyn_prop(gobj: *mut c_void) -> Option<(EngineContext, GiContextState, JsValue)> {
+    let (ctx_weak, gi_weak) = ACTIVE_GI_CTX.with(|c| c.borrow().clone())?;
+    let ctx = ctx_weak.upgrade()?;
+    let gi_inner = gi_weak.upgrade()?;
+    let gi = GiContextState { inner: gi_inner };
+
+    // 1. Check active wrapper table
+    let existing = gi.inner.borrow().gobject_wrappers.get(&(gobj as usize)).copied();
+    if let Some(data_addr) = existing {
+        let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
+        if !data.shared.finalized.load(Ordering::Acquire) {
+            let sh = data.strong_handle.get();
+            if sh != GJS_VALUE_HANDLE_INVALID {
+                if let Ok(obj) = ctx.wrap_retained(sh) {
+                    return Some((ctx, gi, obj));
+                }
+            }
+            let wh = data.weakref_handle.get();
+            if wh != GJS_VALUE_HANDLE_INVALID {
+                if let Ok((_, deref_h)) = gi.ensure_toggle_wr_helpers(&ctx) {
+                    if let (Ok(deref_fn), Ok(wr_obj)) =
+                        (ctx.wrap_retained(deref_h), ctx.wrap_retained(wh))
+                    {
+                        if let Ok(obj) = ctx.call(&deref_fn, None, &[&wr_obj]) {
+                            if matches!(obj.kind(), GjsValueKind::Object | GjsValueKind::Function) {
+                                return Some((ctx, gi, obj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: currently constructing JS `this` inside `gi_bridge_gobject_new`
+    let ctor_this = CONSTRUCTING_JS_THIS.with(|c| {
+        let b = c.borrow();
+        if let Some((ref cw, h)) = *b {
+            if let Some(c2) = cw.upgrade() {
+                if let Ok(obj) = c2.wrap_retained(h) {
+                    return Some(obj);
+                }
+            }
+        }
+        None
+    });
+    ctor_this.map(|obj| (ctx, gi, obj))
+}
+
+fn format_dyn_prop_error(err: &EngineError) -> String {
+    match err {
+        EngineError::Exception(ex) => {
+            if ex.message.starts_with("Error:")
+                || ex.message.starts_with("TypeError:")
+                || ex.message.starts_with("RangeError:")
+                || ex.message.starts_with("ReferenceError:")
+                || ex.message.starts_with("SyntaxError:")
+            {
+                format!("JS ERROR: {}", ex.message)
+            } else {
+                format!("JS ERROR: Error: {}", ex.message)
+            }
+        }
+        other => format!("JS ERROR: {other}"),
+    }
+}
+
+unsafe extern "C" fn dyn_prop_get_trampoline(
+    gobj: *mut c_void,
+    prop_name: *const c_char,
+    out_val: *mut GiBridgeVal,
+    out_handled: *mut bool,
+) -> bool {
+    if !out_handled.is_null() {
+        *out_handled = false;
+    }
+    if gobj.is_null() || prop_name.is_null() || IN_DYN_PROP_JS.with(|c| c.get()) {
+        return false;
+    }
+    if IN_GC_FINALIZER.with(|c| c.get() > 0) {
+        return false;
+    }
+    let Some((ctx, gi, js_obj)) = find_js_wrapper_for_dyn_prop(gobj) else {
+        return false;
+    };
+    let kebab = CStr::from_ptr(prop_name).to_string_lossy().into_owned();
+    let snake = kebab_to_snake(&kebab);
+    let camel = kebab_to_camel(&kebab);
+
+    IN_DYN_PROP_JS.with(|c| c.set(true));
+    let helper = ctx.eval_script(
+        r#"(function(obj, names) {
+            let cur = Object.getPrototypeOf(obj);
+            while (cur && cur !== Object.prototype) {
+                if (cur.hasOwnProperty('_init') && cur.hasOwnProperty('connectObject')) break;
+                for (const n of names) {
+                    const desc = Object.getOwnPropertyDescriptor(cur, n);
+                    if (desc && typeof desc.get === 'function' && !desc.get.__gjs_gi_accessor) {
+                        try {
+                            return { handled: true, ok: true, value: desc.get.call(obj) };
+                        } catch (e) {
+                            const msg = (e && e.name && e.message !== undefined)
+                                ? `${e.name}: ${e.message}`
+                                : String(e);
+                            return { handled: true, ok: false, error: msg };
+                        }
+                    }
+                }
+                cur = Object.getPrototypeOf(cur);
+            }
+            return { handled: false };
+        })"#,
+        "<gjs-dyn-prop-get>",
+    );
+    let mut handled = false;
+    let mut ok_ret = false;
+    if let Ok(hfn) = helper {
+        if let Ok(arr) = ctx.make_array(3) {
+            let _ = arr.array_set(0, &ctx.make_string(&snake).unwrap_or_else(|_| js_obj.clone()));
+            let _ = arr.array_set(1, &ctx.make_string(&camel).unwrap_or_else(|_| js_obj.clone()));
+            let _ = arr.array_set(2, &ctx.make_string(&kebab).unwrap_or_else(|_| js_obj.clone()));
+            match ctx.call(&hfn, None, &[&js_obj, &arr]) {
+                Ok(res) => {
+                    handled = res.get_property("handled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if handled {
+                        let is_ok = res.get_property("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if is_ok {
+                            if let Ok(val) = res.get_property("value") {
+                                if !out_val.is_null() {
+                                    if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&val) {
+                                        if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                            bv.str_val = gi_bridge_strdup(bv.str_val);
+                                            bv.owned = true;
+                                        }
+                                        *out_val = bv;
+                                        drop(keep);
+                                        ok_ret = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            let err_s = res
+                                .get_property("error")
+                                .and_then(|v| v.to_js_string())
+                                .unwrap_or_else(|_| "Error".into());
+                            let c_msg = CString::new(format!("JS ERROR: {err_s}")).unwrap_or_default();
+                            gi_bridge_log_gjs_critical(c_msg.as_ptr());
+                        }
+                    }
+                }
+                Err(e) => {
+                    handled = true;
+                    let c_msg = CString::new(format_dyn_prop_error(&e)).unwrap_or_default();
+                    gi_bridge_log_gjs_critical(c_msg.as_ptr());
+                }
+            }
+        }
+    }
+    IN_DYN_PROP_JS.with(|c| c.set(false));
+    if !out_handled.is_null() {
+        *out_handled = handled;
+    }
+    ok_ret
+}
+
+unsafe extern "C" fn dyn_prop_set_trampoline(
+    gobj: *mut c_void,
+    prop_name: *const c_char,
+    val: *const GiBridgeVal,
+    out_handled: *mut bool,
+) -> bool {
+    if !out_handled.is_null() {
+        *out_handled = false;
+    }
+    if gobj.is_null() || prop_name.is_null() || val.is_null() || IN_DYN_PROP_JS.with(|c| c.get()) {
+        return false;
+    }
+    if IN_GC_FINALIZER.with(|c| c.get() > 0) {
+        return false;
+    }
+    let Some((ctx, gi, js_obj)) = find_js_wrapper_for_dyn_prop(gobj) else {
+        return false;
+    };
+    let kebab = CStr::from_ptr(prop_name).to_string_lossy().into_owned();
+    let snake = kebab_to_snake(&kebab);
+    let camel = kebab_to_camel(&kebab);
+    let Ok(js_val) = gi.bridge_val_to_js(&ctx, &*val) else {
+        return false;
+    };
+
+    IN_DYN_PROP_JS.with(|c| c.set(true));
+    let helper = ctx.eval_script(
+        r#"(function(obj, names, val) {
+            let cur = Object.getPrototypeOf(obj);
+            while (cur && cur !== Object.prototype) {
+                if (cur.hasOwnProperty('_init') && cur.hasOwnProperty('connectObject')) break;
+                for (const n of names) {
+                    const desc = Object.getOwnPropertyDescriptor(cur, n);
+                    if (desc && typeof desc.set === 'function' && !desc.set.__gjs_gi_accessor) {
+                        try {
+                            desc.set.call(obj, val);
+                            return { handled: true, ok: true };
+                        } catch (e) {
+                            const msg = (e && e.name && e.message !== undefined)
+                                ? `${e.name}: ${e.message}`
+                                : String(e);
+                            return { handled: true, ok: false, error: msg };
+                        }
+                    }
+                }
+                cur = Object.getPrototypeOf(cur);
+            }
+            return { handled: false };
+        })"#,
+        "<gjs-dyn-prop-set>",
+    );
+    let mut handled = false;
+    let mut ok_ret = false;
+    if let Ok(hfn) = helper {
+        if let Ok(arr) = ctx.make_array(3) {
+            let _ = arr.array_set(0, &ctx.make_string(&snake).unwrap_or_else(|_| js_obj.clone()));
+            let _ = arr.array_set(1, &ctx.make_string(&camel).unwrap_or_else(|_| js_obj.clone()));
+            let _ = arr.array_set(2, &ctx.make_string(&kebab).unwrap_or_else(|_| js_obj.clone()));
+            match ctx.call(&hfn, None, &[&js_obj, &arr, &js_val]) {
+                Ok(res) => {
+                    handled = res.get_property("handled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if handled {
+                        let is_ok = res.get_property("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if is_ok {
+                            ok_ret = true;
+                        } else {
+                            let err_s = res
+                                .get_property("error")
+                                .and_then(|v| v.to_js_string())
+                                .unwrap_or_else(|_| "Error".into());
+                            let c_msg = CString::new(format!("JS ERROR: {err_s}")).unwrap_or_default();
+                            gi_bridge_log_gjs_critical(c_msg.as_ptr());
+                        }
+                    }
+                }
+                Err(e) => {
+                    handled = true;
+                    let c_msg = CString::new(format_dyn_prop_error(&e)).unwrap_or_default();
+                    gi_bridge_log_gjs_critical(c_msg.as_ptr());
+                }
+            }
+        }
+    }
+    IN_DYN_PROP_JS.with(|c| c.set(false));
+    if !out_handled.is_null() {
+        *out_handled = handled;
+    }
+    ok_ret
 }
 
 struct GcFinalizerGuard;
@@ -121,15 +616,23 @@ unsafe extern "C" fn gobject_toggle_notify(
     _gobj: *mut c_void,
     is_last_ref: bool,
 ) {
-    if userdata.is_null() {
+    let token = userdata as usize;
+    if token == 0 {
         return;
     }
-    let data = &*(userdata as *const ToggleWrapperData);
-    if data.shared.finalized.load(Ordering::Acquire) {
+    let entry_opt = toggle_registry()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&token).cloned());
+    let Some(entry) = entry_opt else {
+        return;
+    };
+    if entry.shared.finalized.load(Ordering::Acquire) {
         return;
     }
     let in_gc = IN_GC_FINALIZER.with(|c| c.get() > 0);
-    if std::thread::current().id() == data.owner_thread && !in_gc {
+    if std::thread::current().id() == entry.owner_thread && !in_gc {
+        let data = &*(entry.data_ptr as *const ToggleWrapperData);
         apply_toggle_transition_on_main_thread(data, is_last_ref);
     } else {
         // Cross-thread or mid-GC toggle notification:
@@ -156,8 +659,8 @@ unsafe extern "C" fn gobject_toggle_notify(
             }
         }
         let msg = Box::into_raw(Box::new(CrossThreadToggle {
-            data_ptr: userdata as usize,
-            shared: data.shared.clone(),
+            data_ptr: entry.data_ptr,
+            shared: entry.shared,
             is_last_ref,
         })) as *mut c_void;
         gi_bridge_main_context_invoke(idle_apply, msg, idle_destroy);
@@ -174,6 +677,9 @@ unsafe extern "C" fn gobject_toggle_finalizer(ptr: *mut c_void, ud: *mut c_void)
     }
     let data = Box::from_raw(ud as *mut ToggleWrapperData);
     data.shared.finalized.store(true, Ordering::Release);
+    if let Ok(mut map) = toggle_registry().lock() {
+        map.remove(&data.toggle_token);
+    }
 
     // Remove from per-context wrapper identity map if we are still the active entry for this GObject*.
     if let Some(gi_rc) = data.gi_weak.upgrade() {
@@ -197,13 +703,26 @@ unsafe extern "C" fn gobject_toggle_finalizer(ptr: *mut c_void, ud: *mut c_void)
         }
     }
 
-    let th = data.toggle_handle.replace(std::ptr::null_mut());
-    if !data.gobj_ptr.is_null() {
-        if !th.is_null() {
-            gi_bridge_gobject_detach_toggle_ref(data.gobj_ptr, th);
+    // Keep `data` alive in DEFERRED_GOBJECT_TEARDOWNS until toggle ref & weak notify are detached
+    // outside V8's `DisallowJavascriptExecution` GC weak callback scope!
+    DEFERRED_GOBJECT_TEARDOWNS.with(|q| {
+        q.borrow_mut().push(data);
+    });
+    let need_schedule = DEFERRED_DRAIN_SCHEDULED.with(|c| {
+        if !c.get() {
+            c.set(true);
+            true
         } else {
-            gi_bridge_gobject_unref(data.gobj_ptr);
+            false
         }
+    });
+    if need_schedule {
+        gi_bridge_idle_add(
+            -100, // G_PRIORITY_HIGH
+            deferred_teardown_idle_cb,
+            std::ptr::null_mut(),
+            deferred_teardown_idle_destroy,
+        );
     }
 }
 
@@ -329,10 +848,13 @@ struct GiContextInner {
     error_domain_ctors: HashMap<u32, GjsValueHandle>,
     /// Cached `GObject.Interface` base class constructor
     gobject_iface_ctor: Option<GjsValueHandle>,
+    /// Whether GNOME GJS `logError` override has been installed on `globalThis`
+    log_error_installed: bool,
 }
 
 impl GiContextState {
     pub fn new() -> Self {
+        gjs_engine_abi::register_post_gc_hook(drain_deferred_gobject_teardowns);
         Self::default()
     }
 
@@ -350,6 +872,15 @@ impl GiContextState {
         if let Some(&h) = self.inner.borrow().namespaces.get(namespace) {
             return ctx.wrap_retained(h);
         }
+
+        // Register dynamic GObject property hooks & GNOME GJS `logError` on first GI load
+        ACTIVE_GI_CTX.with(|c| {
+            *c.borrow_mut() = Some((ctx.downgrade(), Rc::downgrade(&self.inner)));
+        });
+        unsafe {
+            gi_bridge_set_dyn_prop_hooks(Some(dyn_prop_get_trampoline), Some(dyn_prop_set_trampoline));
+        }
+        self.ensure_gjs_log_error(ctx);
 
         let c_ns = CString::new(namespace).unwrap_or_default();
         let c_ver = version.map(|v| CString::new(v).unwrap_or_default());
@@ -410,6 +941,9 @@ impl GiContextState {
 
         if namespace == "Gio" {
             self.install_gio_dbus_namespace(ctx, &target_obj, &ns_proxy)?;
+            self.install_gio_post_proxy_overrides(ctx, &target_obj, &ns_proxy)?;
+        } else if namespace == "GLib" {
+            self.install_glib_post_proxy_overrides(ctx, &target_obj, &ns_proxy)?;
         }
 
         {
@@ -424,6 +958,406 @@ impl GiContextState {
         self.apply_searchpath_overrides(ctx, namespace, &ns_proxy);
 
         Ok(ns_proxy)
+    }
+
+    fn ensure_gjs_log_error(&self, ctx: &EngineContext) {
+        if self.inner.borrow().log_error_installed {
+            return;
+        }
+        self.inner.borrow_mut().log_error_installed = true;
+        let Ok(glob) = ctx.global() else { return };
+        let Ok(emit_warn) = ctx.make_function("__gjs_log_error_emit", |inv| {
+            let msg = inv
+                .args
+                .first()
+                .and_then(|v| v.to_js_string().ok())
+                .unwrap_or_default();
+            let c_msg = CString::new(msg).unwrap_or_default();
+            unsafe { gi_bridge_log_gjs_warning(c_msg.as_ptr()) };
+            inv.ctx.undefined()
+        }) else {
+            return;
+        };
+        let Ok(q2s) = ctx.make_function("__gjs_log_error_q2s", |inv| {
+            let q = inv.args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as u32;
+            let p = unsafe { gi_bridge_quark_to_string(q) };
+            if p.is_null() {
+                inv.ctx.null()
+            } else {
+                let s = unsafe { CStr::from_ptr(p).to_string_lossy() };
+                inv.ctx.make_string(&s)
+            }
+        }) else {
+            return;
+        };
+        let Ok(installer) = ctx.eval_script(
+            r#"(function(globalObj, emitWarn, quarkToString) {
+                function normalizeStack(rawStack) {
+                    if (!rawStack || typeof rawStack !== 'string') return '';
+                    const lines = rawStack.split('\n');
+                    const out = [];
+                    for (const raw of lines) {
+                        const line = raw.trim();
+                        if (!line) continue;
+                        // Skip V8 header line ("Error: ...")
+                        if (/^[A-Za-z0-9_.$]+Error\b/.test(line) && !line.includes('@') && !line.startsWith('at ')) {
+                            continue;
+                        }
+                        if (line.includes('<gjs-glib-error>') || line.includes('<gjs-error-enum>') ||
+                            line.includes('<gjs-throw-trampoline>') || line.includes('<gjs-install-log-error>')) {
+                            continue;
+                        }
+                        if (line.startsWith('at ')) {
+                            const body = line.slice(3).trim();
+                            const m = body.match(/^(.+?)\s+\((.+)\)$/);
+                            if (m) {
+                                out.push(`${m[1]}@${m[2]}`);
+                            } else {
+                                out.push(`@${body}`);
+                            }
+                        } else {
+                            out.push(line);
+                        }
+                    }
+                    return out.join('\n');
+                }
+
+                function formatHeader(err) {
+                    if (err && typeof err === 'object') {
+                        const name = err.name || 'Error';
+                        const msg = err.message !== undefined ? String(err.message) : '';
+                        if (typeof err.domain === 'number' && typeof err.code === 'number') {
+                            // Domain enum ctor (e.g. Gio.IOErrorEnum) vs raw quark GLib.Error
+                            if (name.includes('.') && name !== 'GLib.Error') {
+                                return msg ? `${name}: ${msg}` : name;
+                            }
+                            const qname = quarkToString(err.domain) || name;
+                            return msg ? `GLib.Error ${qname}: ${msg}` : `GLib.Error ${qname}`;
+                        }
+                        return msg ? `${name}: ${msg}` : String(name);
+                    }
+                    return String(err);
+                }
+
+                function formatChain(err, seen, fallbackStack) {
+                    if (err === null || err === undefined || typeof err !== 'object') {
+                        return String(err);
+                    }
+                    if (seen.has(err)) {
+                        return '';
+                    }
+                    seen.add(err);
+                    let out = formatHeader(err);
+                    let st = normalizeStack(err.stack);
+                    if (!st && fallbackStack) {
+                        st = fallbackStack;
+                    }
+                    if (st) {
+                        out += '\n' + st;
+                    }
+                    if ('cause' in err && err.cause !== undefined) {
+                        const cause = err.cause;
+                        if (cause !== null && typeof cause === 'object') {
+                            if (!seen.has(cause)) {
+                                const sub = formatChain(cause, seen, '');
+                                if (sub) {
+                                    out += '\nCaused by: ' + sub;
+                                }
+                            }
+                        } else {
+                            out += '\nCaused by: ' + String(cause);
+                        }
+                    }
+                    return out;
+                }
+
+                globalObj.logError = function logError(err, prefix) {
+                    const seen = new Set();
+                    let callStack = '';
+                    try {
+                        const raw = new Error().stack || '';
+                        const norm = normalizeStack(raw).split('\n').filter(l => !l.startsWith('logError@'));
+                        callStack = norm.join('\n');
+                    } catch (_) {}
+                    const body = formatChain(err, seen, callStack);
+                    const full = (prefix !== undefined && prefix !== null && String(prefix).length > 0)
+                        ? `JS ERROR: ${prefix}: ${body}`
+                        : `JS ERROR: ${body}`;
+                    emitWarn(full);
+                };
+            })"#,
+            "<gjs-install-log-error>",
+        ) else {
+            return;
+        };
+        let _ = ctx.call(&installer, None, &[&glob, &emit_warn, &q2s]);
+    }
+
+    fn install_gio_post_proxy_overrides(
+        &self,
+        ctx: &EngineContext,
+        target: &JsValue,
+        gio_proxy: &JsValue,
+    ) -> EngineResult<()> {
+        let installer = ctx.eval_script(
+            r#"(function(target, Gio) {
+                try {
+                    const sampleFile = Gio.File.new_for_path('/');
+                    if (sampleFile && sampleFile.constructor && sampleFile.constructor.prototype) {
+                        target._LocalFilePrototype = sampleFile.constructor.prototype;
+                    }
+                } catch (_) {}
+
+                if (Gio.InputStream && Gio.InputStream.prototype) {
+                    Gio.InputStream.prototype.createSyncIterator = function* createSyncIterator(count) {
+                        while (true) {
+                            const bytes = this.read_bytes(count, null);
+                            if (!bytes || bytes.get_size() === 0)
+                                return;
+                            yield bytes;
+                        }
+                    };
+
+                    Gio.InputStream.prototype.createAsyncIterator = async function* createAsyncIterator(
+                        count, ioPriority = 0) {
+                        const self = this;
+                        function next() {
+                            return new Promise((resolve, reject) => {
+                                self.read_bytes_async(count, ioPriority, null, (_self, res) => {
+                                    try {
+                                        resolve(self.read_bytes_finish(res));
+                                    } catch (err) {
+                                        reject(err);
+                                    }
+                                });
+                            });
+                        }
+                        while (true) {
+                            const bytes = await next();
+                            if (!bytes || bytes.get_size() === 0)
+                                return;
+                            yield bytes;
+                        }
+                    };
+                }
+
+                if (Gio.FileEnumerator && Gio.FileEnumerator.prototype) {
+                    Gio.FileEnumerator.prototype[Symbol.iterator] = function* FileEnumeratorIterator() {
+                        while (true) {
+                            try {
+                                const info = this.next_file(null);
+                                if (info === null)
+                                    break;
+                                yield info;
+                            } catch (err) {
+                                this.close(null);
+                                throw err;
+                            }
+                        }
+                        this.close(null);
+                    };
+
+                    Gio.FileEnumerator.prototype[Symbol.asyncIterator] = async function* AsyncFileEnumeratorIterator() {
+                        const self = this;
+                        function next() {
+                            return new Promise((resolve, reject) => {
+                                self.next_files_async(1, 0, null, (_self, res) => {
+                                    try {
+                                        const files = self.next_files_finish(res);
+                                        resolve(!files || files.length === 0 ? null : files[0]);
+                                    } catch (err) {
+                                        reject(err);
+                                    }
+                                });
+                            });
+                        }
+                        function close() {
+                            return new Promise((resolve, reject) => {
+                                self.close_async(0, null, (_self, res) => {
+                                    try {
+                                        resolve(self.close_finish(res));
+                                    } catch (err) {
+                                        reject(err);
+                                    }
+                                });
+                            });
+                        }
+                        while (true) {
+                            try {
+                                const info = await next();
+                                if (info === null)
+                                    break;
+                                yield info;
+                            } catch (err) {
+                                await close();
+                                throw err;
+                            }
+                        }
+                        await close();
+                    };
+                }
+            })"#,
+            "<gjs-gio-post-proxy>",
+        )?;
+        let _ = ctx.call(&installer, None, &[target, gio_proxy])?;
+        Ok(())
+    }
+
+    fn install_glib_post_proxy_overrides(
+        &self,
+        ctx: &EngineContext,
+        target: &JsValue,
+        glib_proxy: &JsValue,
+    ) -> EngineResult<()> {
+        let mi_gtype = unsafe { gi_bridge_gtype_match_info() };
+
+        // Native regex match wrappers that keep the NUL-terminated UTF-8 buffer alive inside
+        // BoxedHolder.keep_buf for the entire lifetime of GMatchInfo*.
+        let make_regex_fn = |full: bool, all: bool| -> EngineResult<JsValue> {
+            let gi_r = self.clone();
+            let name = match (full, all) {
+                (false, false) => "match",
+                (true, false) => "match_full",
+                (false, true) => "match_all",
+                (true, true) => "match_all_full",
+            };
+            ctx.make_function(name, move |inv| {
+                let hp = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED)?;
+                let regex_ptr = unsafe { (*(hp as *const BoxedHolder)).ptr };
+                if inv.args.is_empty() {
+                    return Err(EngineError::Status(
+                        GjsStatus::ErrInvalidArg,
+                        format!("GLib.Regex.{name} requires string argument"),
+                    ));
+                }
+                let raw_str = inv.args[0].to_js_string()?;
+                let mut buf = raw_str.into_bytes();
+                let byte_len = buf.len() as i64;
+                buf.push(0); // NUL terminator; keep_buf keeps this heap allocation pinned
+                let str_ptr = buf.as_ptr() as *const c_char;
+
+                let mut out_mi: *mut c_void = std::ptr::null_mut();
+                let mut err_ptr: *mut c_char = std::ptr::null_mut();
+                let matched = if full {
+                    let start_pos = inv.args.get(1).and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as i32;
+                    let opts = inv.args.get(2).and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as u32;
+                    if all {
+                        unsafe {
+                            gi_bridge_regex_match_all_full(
+                                regex_ptr,
+                                str_ptr,
+                                byte_len,
+                                start_pos,
+                                opts,
+                                &mut out_mi,
+                                &mut err_ptr,
+                            )
+                        }
+                    } else {
+                        unsafe {
+                            gi_bridge_regex_match_full(
+                                regex_ptr,
+                                str_ptr,
+                                byte_len,
+                                start_pos,
+                                opts,
+                                &mut out_mi,
+                                &mut err_ptr,
+                            )
+                        }
+                    }
+                } else {
+                    let opts = inv.args.get(1).and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as u32;
+                    if all {
+                        unsafe { gi_bridge_regex_match_all(regex_ptr, str_ptr, opts, &mut out_mi) }
+                    } else {
+                        unsafe { gi_bridge_regex_match(regex_ptr, str_ptr, opts, &mut out_mi) }
+                    }
+                };
+                if !err_ptr.is_null() {
+                    let msg = unsafe { take_c_err(err_ptr) };
+                    return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                }
+                let mi_js = if out_mi.is_null() {
+                    inv.ctx.null()?
+                } else {
+                    gi_r.wrap_boxed_with_buf(
+                        inv.ctx,
+                        mi_gtype,
+                        Some("GLib.MatchInfo"),
+                        out_mi,
+                        true,
+                        Some(buf),
+                    )?
+                };
+                let arr = inv.ctx.make_array(2)?;
+                arr.array_set(0, &inv.ctx.make_bool(matched)?)?;
+                arr.array_set(1, &mi_js)?;
+                Ok(arr)
+            })
+        };
+
+        let f_match = make_regex_fn(false, false)?;
+        let f_match_full = make_regex_fn(true, false)?;
+        let f_match_all = make_regex_fn(false, true)?;
+        let f_match_all_full = make_regex_fn(true, true)?;
+
+        let installer = ctx.eval_script(
+            r#"(function(target, GLib, fMatch, fMatchFull, fMatchAll, fMatchAllFull) {
+                if (GLib.VariantDict && GLib.VariantDict.prototype) {
+                    GLib.VariantDict.prototype.lookup = function lookup(key, variantType = null, deep = false) {
+                        if (typeof variantType === 'string') {
+                            variantType = new GLib.VariantType(variantType);
+                        }
+                        const variant = this.lookup_value(key, variantType);
+                        if (variant === null) {
+                            return null;
+                        }
+                        return deep ? variant.deepUnpack() : variant.unpack();
+                    };
+                }
+
+                const origBase64Encode = GLib.base64_encode;
+                if (typeof origBase64Encode === 'function') {
+                    target.base64_encode = function base64_encode(data) {
+                        if (typeof data === 'string') {
+                            data = new TextEncoder().encode(data);
+                        }
+                        return origBase64Encode(data);
+                    };
+                }
+
+                if (GLib.MatchInfo && GLib.MatchInfo.prototype) {
+                    const miProto = GLib.MatchInfo.prototype;
+                    miProto.toString = function toString() {
+                        return '[object boxed instance wrapper GIName:GjsPrivate.MatchInfo]';
+                    };
+                    function NonConstructibleMatchInfo() {
+                        throw new TypeError('GLib.MatchInfo cannot be constructed directly');
+                    }
+                    NonConstructibleMatchInfo.prototype = miProto;
+                    miProto.constructor = NonConstructibleMatchInfo;
+                    if (GLib.MatchInfo.$gtype) {
+                        NonConstructibleMatchInfo.$gtype = GLib.MatchInfo.$gtype;
+                    }
+                    target.MatchInfo = NonConstructibleMatchInfo;
+                }
+
+                if (GLib.Regex && GLib.Regex.prototype) {
+                    GLib.Regex.prototype.match = fMatch;
+                    GLib.Regex.prototype.match_full = fMatchFull;
+                    GLib.Regex.prototype.match_all = fMatchAll;
+                    GLib.Regex.prototype.match_all_full = fMatchAllFull;
+                }
+            })"#,
+            "<gjs-glib-post-proxy>",
+        )?;
+        let _ = ctx.call(
+            &installer,
+            None,
+            &[target, glib_proxy, &f_match, &f_match_full, &f_match_all, &f_match_all_full],
+        )?;
+        Ok(())
     }
 
     fn apply_searchpath_overrides(&self, ctx: &EngineContext, namespace: &str, ns_proxy: &JsValue) {
@@ -611,11 +1545,15 @@ impl GiContextState {
                 h
             } else {
                 let p = ctx.eval_script(
-                    r#"({
-                        toString() {
-                            return `[object GType for '${this.name}']`;
+                    r#"(function() {
+                        function GType() {
+                            throw new TypeError('GType cannot be instantiated directly');
                         }
-                    })"#,
+                        GType.prototype.toString = function toString() {
+                            return `[object GType for '${this.name}']`;
+                        };
+                        return GType.prototype;
+                    })()"#,
                     "<gjs-gtype-proto>",
                 )?;
                 let h = p.into_raw();
@@ -648,12 +1586,18 @@ impl GiContextState {
                     value: n,
                     writable: false,
                     configurable: false,
-                    enumerable: true,
+                    enumerable: false,
                 });
             })"#,
             "<gjs-gtype-name>",
         )?;
         let _ = ctx.call(&def_name, None, &[&obj, &name_js])?;
+
+        if gtype == unsafe { gi_bridge_gtype_gtype() } {
+            if let Ok(ctor) = proto.get_property("constructor") {
+                let _ = ctor.set_property("$gtype", &obj);
+            }
+        }
 
         self.inner
             .borrow_mut()
@@ -745,15 +1689,37 @@ impl GiContextState {
             ctx.null()?
         };
 
-        obj.set_property("name", &ctx.make_string(name)?)?;
-        obj.set_property("nick", &ctx.make_string(nick)?)?;
-        obj.set_property("_nick", &ctx.make_string(nick)?)?;
-        obj.set_property("blurb", &ctx.make_string(blurb)?)?;
-        obj.set_property("_blurb", &ctx.make_string(blurb)?)?;
-        obj.set_property("flags", &ctx.make_f64(flags as f64)?)?;
-        obj.set_property("value_type", &self.wrap_gtype(ctx, value_type)?)?;
-        obj.set_property("owner_type", &self.wrap_gtype(ctx, owner_type)?)?;
-        obj.set_property("default_value", &def_js)?;
+        let def_props = ctx.eval_script(
+            r#"(function(obj, name, nick, blurb, flags, vtype, otype, defVal) {
+                const mk = (v) => ({ value: v, writable: false, enumerable: false, configurable: true });
+                Object.defineProperties(obj, {
+                    name: mk(name),
+                    nick: mk(nick),
+                    _nick: mk(nick),
+                    blurb: mk(blurb),
+                    _blurb: mk(blurb),
+                    flags: mk(flags),
+                    value_type: mk(vtype),
+                    owner_type: mk(otype),
+                    default_value: mk(defVal),
+                });
+            })"#,
+            "<gjs-wrap-pspec>",
+        )?;
+        let _ = ctx.call(
+            &def_props,
+            None,
+            &[
+                &obj,
+                &ctx.make_string(name)?,
+                &ctx.make_string(nick)?,
+                &ctx.make_string(blurb)?,
+                &ctx.make_f64(flags as f64)?,
+                &self.wrap_gtype(ctx, value_type)?,
+                &self.wrap_gtype(ctx, owner_type)?,
+                &def_js,
+            ],
+        )?;
         Ok(obj)
     }
 
@@ -785,17 +1751,55 @@ impl GiContextState {
         let wr_new_fn = ctx.wrap_retained(wr_new_h)?;
         let wr_val = ctx.call(&wr_new_fn, None, &[js_obj])?;
 
+        let gt_for_label = unsafe { gi_bridge_gobject_get_type(gobj_ptr) };
+        let type_label = {
+            let raw_tname = if gt_for_label != 0 {
+                unsafe {
+                    let p = gi_bridge_gtype_name(gt_for_label);
+                    if p.is_null() { None } else { Some(CStr::from_ptr(p).to_string_lossy().into_owned()) }
+                }
+            } else {
+                None
+            };
+            if raw_tname.as_deref() == Some("GLocalFile") {
+                "GLocalFile".to_string()
+            } else {
+                let mut ns_p: *mut c_char = std::ptr::null_mut();
+                let mut nm_p: *mut c_char = std::ptr::null_mut();
+                if gt_for_label != 0 && unsafe { gi_bridge_find_gtype_info(gt_for_label, &mut ns_p, &mut nm_p) } {
+                    let ns = unsafe { take_c_err(ns_p) };
+                    let nm = unsafe { take_c_err(nm_p) };
+                    if !ns.is_empty() && !nm.is_empty() {
+                        format!("{ns}.{nm}")
+                    } else {
+                        raw_tname.unwrap_or_else(|| "GObject".into())
+                    }
+                } else {
+                    raw_tname.unwrap_or_else(|| "GObject".into())
+                }
+            }
+        };
+
+        let toggle_token = NEXT_TOGGLE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(ToggleShared {
+            finalized: AtomicBool::new(false),
+            c_finalized: AtomicBool::new(false),
+            disposed: AtomicBool::new(false),
+        });
+        let owner_thread = std::thread::current().id();
         let data = Box::new(ToggleWrapperData {
             gobj_ptr,
+            toggle_token,
             toggle_handle: Cell::new(std::ptr::null_mut()),
             ctx_weak: ctx.downgrade(),
             gi_weak: Rc::downgrade(&self.inner),
             weakref_handle: Cell::new(wr_val.into_raw()),
             strong_handle: Cell::new(GJS_VALUE_HANDLE_INVALID),
-            owner_thread: std::thread::current().id(),
-            shared: Arc::new(ToggleShared {
-                finalized: AtomicBool::new(false),
-            }),
+            shared: shared.clone(),
+            finalized_warned: Cell::new(false),
+            weak_installed: Cell::new(false),
+            proxy_installed: Cell::new(false),
+            type_label,
         });
         let data_raw = Box::into_raw(data);
 
@@ -826,17 +1830,36 @@ impl GiContextState {
             .gobject_wrappers
             .insert(gobj_ptr as usize, data_raw as usize);
 
-        // Attach GLib toggle reference (suppresses re-entrant notify during ref -> toggle handoff)
+        // Attach GLib toggle reference BEFORE registering `toggle_token` in TOGGLE_REGISTRY
+        // so any re-entrant notify during the ref -> toggle_ref handoff is cleanly ignored.
+        let token_ptr = toggle_token as *mut c_void;
         let th = unsafe {
             gi_bridge_gobject_attach_toggle_ref(
                 gobj_ptr,
                 take_existing_ref,
                 gobject_toggle_notify,
-                data_raw as *mut c_void,
+                token_ptr,
             )
         };
+        if let Ok(mut map) = toggle_registry().lock() {
+            map.insert(
+                toggle_token,
+                ToggleRegistryEntry {
+                    owner_thread,
+                    shared,
+                    data_ptr: data_raw as usize,
+                },
+            );
+        }
         unsafe {
             (*data_raw).toggle_handle.set(th);
+            gi_bridge_gobject_add_weak_notify(gobj_ptr, gobject_weak_notify, token_ptr);
+            gi_bridge_gobject_set_finalize_notify(
+                gobj_ptr,
+                gobject_finalize_notify,
+                token_ptr,
+            );
+            (*data_raw).weak_installed.set(true);
         }
 
         // If C already holds another ref (refcount > 1), strongly root the JS wrapper now!
@@ -847,6 +1870,86 @@ impl GiContextState {
             }
         }
         Ok(())
+    }
+
+    fn warn_if_disposed(&self, ptr: *mut c_void, action: &str) -> DisposedState {
+        if ptr.is_null() {
+            return DisposedState::Alive;
+        }
+        let entry = self.inner.borrow().gobject_wrappers.get(&(ptr as usize)).copied();
+        if let Some(data_addr) = entry {
+            let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
+            if data.shared.c_finalized.load(Ordering::Acquire) {
+                let msg = format!(
+                    "Object {} (0x{:x}), has been already finalized — impossible to {}. This might be caused by the object having been destroyed from C code using something such as destroy(), dispose(), or remove() vfuncs.",
+                    data.type_label,
+                    ptr as usize,
+                    action
+                );
+                let c_msg = CString::new(msg).unwrap_or_default();
+                unsafe { gi_bridge_log_gjs_critical(c_msg.as_ptr()) };
+                return DisposedState::Finalized;
+            }
+            if data.shared.disposed.load(Ordering::Acquire) {
+                let msg = format!(
+                    "Object {} (0x{:x}), has been already disposed — impossible to {}. This might be caused by the object having been destroyed from C code using something such as destroy(), dispose(), or remove() vfuncs.",
+                    data.type_label,
+                    ptr as usize,
+                    action
+                );
+                let c_msg = CString::new(msg).unwrap_or_default();
+                unsafe { gi_bridge_log_gjs_critical(c_msg.as_ptr()) };
+                return DisposedState::Disposed;
+            }
+        }
+        DisposedState::Alive
+    }
+
+    fn maybe_install_disposed_proxy(&self, ctx: &EngineContext, js_obj: &JsValue, ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        let data_addr_opt = {
+            let inner = self.inner.borrow();
+            inner.gobject_wrappers.get(&(ptr as usize)).and_then(|&data_addr| {
+                let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
+                if data.shared.disposed.load(Ordering::Acquire) && !data.proxy_installed.replace(true) {
+                    Some(data_addr)
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(_data_addr) = data_addr_opt else {
+            return;
+        };
+        let gi_p = self.clone();
+        let ptr_addr = ptr as usize;
+        let Ok(log_crit) = ctx.make_function("__gjs_disposed_crit", move |inv| {
+            gi_p.warn_if_disposed(ptr_addr as *mut c_void, "set any property on it");
+            inv.ctx.undefined()
+        }) else {
+            return;
+        };
+        if let Ok(installer) = ctx.eval_script(
+            r#"(function(obj, logCritical) {
+                const origProto = Object.getPrototypeOf(obj);
+                if (!origProto) return;
+                const disposedProto = new Proxy(origProto, {
+                    set(target, prop, value, receiver) {
+                        if (!(prop in target)) {
+                            logCritical();
+                            return true;
+                        }
+                        return Reflect.set(target, prop, value, receiver);
+                    }
+                });
+                Object.setPrototypeOf(obj, disposedProto);
+            })"#,
+            "<gjs-disposed-proxy>",
+        ) {
+            let _ = ctx.call(&installer, None, &[js_obj, &log_crit]);
+        }
     }
 
     fn construct_gobject_on_this(
@@ -887,6 +1990,15 @@ impl GiContextState {
                     if let Some(ref jps) = jsobj_props {
                         let kebab = to_kebab_case(&k);
                         if let Some((_, map_h)) = jps.iter().find(|(kn, _)| *kn == kebab) {
+                            if !matches!(
+                                v.kind(),
+                                GjsValueKind::Null | GjsValueKind::Object | GjsValueKind::Function | GjsValueKind::Array
+                            ) {
+                                return Err(EngineError::Status(
+                                    GjsStatus::ErrType,
+                                    "JSObject expected".into(),
+                                ));
+                            }
                             jsobj_init.push((*map_h, v));
                             continue;
                         }
@@ -900,6 +2012,9 @@ impl GiContextState {
         }
         let name_ptrs: Vec<*const c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
         let mut err: *mut c_char = std::ptr::null_mut();
+        let prev_ctor_this = CONSTRUCTING_JS_THIS.with(|c| {
+            c.borrow_mut().replace((ctx.downgrade(), this_val.clone().into_raw()))
+        });
         let gobj = unsafe {
             gi_bridge_gobject_new(
                 target_gtype,
@@ -917,6 +2032,15 @@ impl GiContextState {
                 &mut err,
             )
         };
+        if let Some((cw, h)) = CONSTRUCTING_JS_THIS.with(|c| {
+            let old = c.borrow_mut().take();
+            *c.borrow_mut() = prev_ctor_this;
+            old
+        }) {
+            if let Some(c2) = cw.upgrade() {
+                unsafe { (c2.vt().value_release)(c2.raw(), h) };
+            }
+        }
         drop(keepers);
         drop(c_names);
 
@@ -1035,16 +2159,83 @@ impl GiContextState {
                     }
                     ownerMap.delete(owner);
                 };
+
+                const hookUpVfuncSym = Symbol.for('gjs.hook_up_vfunc');
+                const gobjProtoSym = Symbol.for('gjs.gobject_prototype');
+                Object.defineProperty(proto, hookUpVfuncSym, {
+                    value: function hook_up_vfunc(name, func) {
+                        if (typeof name !== 'string' || typeof func !== 'function') {
+                            throw new TypeError('hook_up_vfunc requires (string, function)');
+                        }
+                        const key = name.startsWith('vfunc_') ? name : ('vfunc_' + name);
+                        Object.defineProperty(this, key, {
+                            value: func,
+                            writable: true,
+                            configurable: true,
+                            enumerable: false,
+                        });
+                    },
+                    writable: true,
+                    configurable: true,
+                    enumerable: false,
+                });
+                Object.defineProperty(proto, gobjProtoSym, {
+                    get() { return this; },
+                    configurable: true,
+                    enumerable: false,
+                });
             })"#,
             "<gjs-gobject-connect-object>",
         )?;
         let _ = ctx.call(&install_modern_helpers, None, &[proto])?;
+
+        let gi_tostr = self.clone();
+        let to_string_fn = ctx.make_function("toString", move |inv| {
+            if let Ok(ptr) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
+                let (state_prefix, label) = {
+                    let inner = gi_tostr.inner.borrow();
+                    if let Some(&data_addr) = inner.gobject_wrappers.get(&(ptr as usize)) {
+                        let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
+                        let pfx = if data.shared.c_finalized.load(Ordering::Acquire) {
+                            "(FINALIZED) "
+                        } else if data.shared.disposed.load(Ordering::Acquire) {
+                            "(DISPOSED) "
+                        } else {
+                            ""
+                        };
+                        (pfx, data.type_label.clone())
+                    } else {
+                        let gt = unsafe { gi_bridge_gobject_get_type(ptr) };
+                        let tname = unsafe {
+                            let p = gi_bridge_gtype_name(gt);
+                            if p.is_null() {
+                                "GObject".to_string()
+                            } else {
+                                CStr::from_ptr(p).to_string_lossy().into_owned()
+                            }
+                        };
+                        ("", tname)
+                    }
+                };
+                let kind_key = if label.contains('.') { "GIName" } else { "GType" };
+                let ptr_hex = format!("{:x}", ptr as usize);
+                let js_hex = format!("{:x}", inv.this_val.raw() as usize);
+                return inv.ctx.make_string(&format!(
+                    "[object {state_prefix}instance wrapper {kind_key}:{label} jsobj@0x{js_hex} native@0x{ptr_hex}]"
+                ));
+            }
+            inv.ctx.make_string("[object GObject.Object]")
+        })?;
+        proto.set_property("toString", &to_string_fn)?;
 
         // connect(signal, callback) & connect_after(signal, callback)
         for (fname, after) in [("connect", false), ("connect_after", true)] {
             let gi_conn = self.clone();
             let f = ctx.make_function(fname, move |inv| {
                 let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                if gi_conn.warn_if_disposed(ptr, "connect to any signal on it") != DisposedState::Alive {
+                    return inv.ctx.make_i32(0);
+                }
                 if inv.args.len() < 2 {
                     return Err(EngineError::Status(
                         GjsStatus::ErrInvalidArg,
@@ -1065,8 +2256,12 @@ impl GiContextState {
         }
 
         // disconnect(handler_id)
-        let disc_fn = ctx.make_function("disconnect", |inv| {
+        let gi_disc = self.clone();
+        let disc_fn = ctx.make_function("disconnect", move |inv| {
             let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+            if gi_disc.warn_if_disposed(ptr, "disconnect any signal on it") != DisposedState::Alive {
+                return inv.ctx.undefined();
+            }
             if let Some(arg) = inv.args.first() {
                 let id = arg.as_f64()? as u64;
                 unsafe { gi_bridge_signal_disconnect(ptr, id) };
@@ -1076,8 +2271,12 @@ impl GiContextState {
         proto.set_property("disconnect", &disc_fn)?;
 
         // block_signal_handler / unblock_signal_handler
-        let block_fn = ctx.make_function("block_signal_handler", |inv| {
+        let gi_blk = self.clone();
+        let block_fn = ctx.make_function("block_signal_handler", move |inv| {
             let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+            if gi_blk.warn_if_disposed(ptr, "block any signal on it") != DisposedState::Alive {
+                return inv.ctx.undefined();
+            }
             if let Some(arg) = inv.args.first() {
                 let id = arg.as_f64()? as u64;
                 unsafe { gi_bridge_signal_block(ptr, id) };
@@ -1086,8 +2285,12 @@ impl GiContextState {
         })?;
         proto.set_property("block_signal_handler", &block_fn)?;
 
-        let unblock_fn = ctx.make_function("unblock_signal_handler", |inv| {
+        let gi_ublk = self.clone();
+        let unblock_fn = ctx.make_function("unblock_signal_handler", move |inv| {
             let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+            if gi_ublk.warn_if_disposed(ptr, "unblock any signal on it") != DisposedState::Alive {
+                return inv.ctx.undefined();
+            }
             if let Some(arg) = inv.args.first() {
                 let id = arg.as_f64()? as u64;
                 unsafe { gi_bridge_signal_unblock(ptr, id) };
@@ -1100,6 +2303,9 @@ impl GiContextState {
         let gi_emit = self.clone();
         let emit_fn = ctx.make_function("emit", move |inv| {
             let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+            if gi_emit.warn_if_disposed(ptr, "emit any signal on it") != DisposedState::Alive {
+                return inv.ctx.undefined();
+            }
             if inv.args.is_empty() {
                 return Err(EngineError::Status(
                     GjsStatus::ErrInvalidArg,
@@ -1108,12 +2314,52 @@ impl GiContextState {
             }
             let sig_name = inv.args[0].to_js_string()?;
             let c_sig = CString::new(sig_name.as_str()).unwrap_or_default();
+            let jsobj_gt = unsafe { gi_bridge_gtype_jsobject() };
+            let mut param_gtypes = [0u64; 16];
+            let mut n_sig_params = 0usize;
+            let mut ret_gtype = 0u64;
+            let _ = unsafe {
+                gi_bridge_signal_query_types(
+                    ptr,
+                    c_sig.as_ptr(),
+                    param_gtypes.as_mut_ptr(),
+                    16,
+                    &mut n_sig_params,
+                    &mut ret_gtype,
+                )
+            };
             let n_extra = inv.args.len() - 1;
             let mut bvals_stack = [GiBridgeVal::default(); 16];
             let mut keepers_stack: [BridgeKeeper; 16] = std::array::from_fn(|_| BridgeKeeper::None);
             let use_n = n_extra.min(16);
             for i in 0..use_n {
-                let (bv, keep) = gi_emit.js_to_bridge_val(&inv.args[i + 1])?;
+                let arg = &inv.args[i + 1];
+                if i < n_sig_params && param_gtypes[i] == jsobj_gt {
+                    match arg.kind() {
+                        GjsValueKind::Null => {
+                            let mut bv = GiBridgeVal::default();
+                            bv.tag = GiBridgeValTag::Pointer;
+                            bv.ptr_val = std::ptr::null_mut();
+                            bv.gtype_val = jsobj_gt;
+                            bvals_stack[i] = bv;
+                        }
+                        GjsValueKind::Object | GjsValueKind::Function | GjsValueKind::Array => {
+                            let mut bv = GiBridgeVal::default();
+                            bv.tag = GiBridgeValTag::Pointer;
+                            bv.ptr_val = (arg.raw() as usize) as *mut c_void;
+                            bv.gtype_val = jsobj_gt;
+                            bvals_stack[i] = bv;
+                        }
+                        _ => {
+                            return Err(EngineError::Status(
+                                GjsStatus::ErrType,
+                                "JSObject expected".into(),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                let (bv, keep) = gi_emit.js_to_bridge_val(arg)?;
                 bvals_stack[i] = bv;
                 keepers_stack[i] = keep;
             }
@@ -1138,7 +2384,18 @@ impl GiContextState {
                 let msg = unsafe { take_c_err(err) };
                 return Err(EngineError::Status(GjsStatus::ErrException, msg));
             }
-            let js_ret = gi_emit.bridge_val_to_js(inv.ctx, &ret)?;
+            let js_ret = if ret_gtype == jsobj_gt {
+                if ret.ptr_val.is_null() {
+                    inv.ctx.null()?
+                } else {
+                    let h = ret.ptr_val as usize as GjsValueHandle;
+                    let wrapped = inv.ctx.wrap_retained(h)?;
+                    unsafe { (inv.ctx.vt().value_release)(inv.ctx.raw(), h) };
+                    wrapped
+                }
+            } else {
+                gi_emit.bridge_val_to_js(inv.ctx, &ret)?
+            };
             if ret.owned || ret.tag == GiBridgeValTag::Boxed {
                 unsafe { gi_bridge_val_clear(&mut ret) };
             }
@@ -1290,7 +2547,9 @@ impl GiContextState {
         let existing_ptr_opt = self.inner.borrow().gobject_wrappers.get(&(ptr as usize)).copied();
         if let Some(data_addr) = existing_ptr_opt {
             let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
-            if !data.shared.finalized.load(Ordering::Acquire) {
+            if !data.shared.finalized.load(Ordering::Acquire)
+                && !data.shared.c_finalized.load(Ordering::Acquire)
+            {
                 let sh = data.strong_handle.get();
                 if sh != GJS_VALUE_HANDLE_INVALID {
                     if let Ok(existing_obj) = ctx.wrap_retained(sh) {
@@ -1376,13 +2635,49 @@ impl GiContextState {
                     (gtype, false)
                 };
                 if let Ok(ctor) = self.build_object_class(ctx, &ns, &name, canonical_gt, is_iface) {
-                    if let Ok(proto) = ctor.get_property("prototype") {
-                        // Also cache concrete non-introspected GType (e.g. GLocalFile) -> Gio.File.prototype
+                    if let Ok(canonical_proto) = ctor.get_property("prototype") {
+                        if gtype != canonical_gt && gtype != 0 {
+                            // Concrete non-introspected class (e.g. GLocalFile implementing Gio.File):
+                            // create a distinct subclass constructor/prototype inheriting from `canonical_proto`
+                            // so `Gio._LocalFilePrototype` is distinct from `Gio.File.prototype` while
+                            // preserving `instanceof`, prototype override inheritance, and shadowing.
+                            let concrete_name = unsafe {
+                                let p = gi_bridge_gtype_name(gtype);
+                                if p.is_null() {
+                                    "GjsConcreteGObject".to_string()
+                                } else {
+                                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                                }
+                            };
+                            let make_sub = ctx.eval_script(
+                                r#"(function(cname, parentProto, gtypeObj) {
+                                    function ConcreteGObject() {
+                                        throw new TypeError(`Cannot instantiate abstract/private GType ${cname}`);
+                                    }
+                                    Object.defineProperty(ConcreteGObject, 'name', { value: cname, configurable: true });
+                                    Object.setPrototypeOf(ConcreteGObject.prototype, parentProto);
+                                    ConcreteGObject.$gtype = gtypeObj;
+                                    return ConcreteGObject.prototype;
+                                })"#,
+                                "<gjs-concrete-subproto>",
+                            )?;
+                            let gt_val = self.wrap_gtype(ctx, gtype)?;
+                            let sub_proto = ctx.call(
+                                &make_sub,
+                                None,
+                                &[&ctx.make_string(&concrete_name)?, &canonical_proto, &gt_val],
+                            )?;
+                            self.inner
+                                .borrow_mut()
+                                .class_protos_by_gtype
+                                .insert(gtype, sub_proto.clone().into_raw());
+                            return Ok(sub_proto);
+                        }
                         self.inner
                             .borrow_mut()
                             .class_protos_by_gtype
-                            .insert(gtype, proto.clone().into_raw());
-                        return Ok(proto);
+                            .insert(gtype, canonical_proto.clone().into_raw());
+                        return Ok(canonical_proto);
                     }
                 }
             }
@@ -1416,6 +2711,18 @@ impl GiContextState {
         ptr: *mut c_void,
         owned: bool,
     ) -> EngineResult<JsValue> {
+        self.wrap_boxed_with_buf(ctx, gtype, struct_key, ptr, owned, None)
+    }
+
+    fn wrap_boxed_with_buf(
+        &self,
+        ctx: &EngineContext,
+        gtype: u64,
+        struct_key: Option<&str>,
+        ptr: *mut c_void,
+        owned: bool,
+        keep_buf: Option<Vec<u8>>,
+    ) -> EngineResult<JsValue> {
         if ptr.is_null() {
             return ctx.null();
         }
@@ -1431,6 +2738,7 @@ impl GiContextState {
             gtype: valid_gtype,
             ptr,
             owned,
+            keep_buf,
         })) as *mut c_void;
         let obj = unsafe {
             ctx.make_native_object(
@@ -1513,20 +2821,19 @@ impl GiContextState {
         let gi = self.clone();
 
         let ctor = ctx.make_function(struct_name, move |inv| {
-            let mut bvals_stack = [GiBridgeVal::default(); 16];
-            let mut keepers_stack: [BridgeKeeper; 16] = std::array::from_fn(|_| BridgeKeeper::None);
-            let n_args = inv.args.len().min(16);
-            for i in 0..n_args {
-                let (bv, keep) = gi.js_to_bridge_val(&inv.args[i])?;
-                bvals_stack[i] = bv;
-                keepers_stack[i] = keep;
-            }
-            let mut ret = GiBridgeVal::default();
-            let mut out_cnt = 0usize;
-            let mut err: *mut c_char = std::ptr::null_mut();
-            if compiled_new == 0 {
-                // Zero-initialize boxed/plain GIR structs that have no `new` constructor
-                // (e.g. `new giCairo.RectangleInt()`, `new Mtk.Rectangle({ x: 10, y: 20 })`).
+            // Check for GJS boxed-struct property-dict initialization:
+            // `new Mtk.Rectangle({ x: 10, y: 20, width: 300, height: 400 })` or `new giCairo.RectangleInt()`.
+            // Must run BEFORE positional `new(...)` when a single plain JS object is passed,
+            // because structs like `Mtk.Rectangle` also expose positional `mtk_rectangle_new(x, y, w, h)`.
+            let is_plain_dict_arg = inv.args.len() == 1
+                && inv.args[0].kind() == GjsValueKind::Object
+                && inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_GOBJECT).is_err()
+                && inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_BOXED).is_err()
+                && inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_GTYPE).is_err()
+                && inv.ctx.get_native_ptr(&inv.args[0], CLASS_TAG_PSPEC).is_err()
+                && !inv.args[0].has_property("byteLength").unwrap_or(false);
+
+            if is_plain_dict_arg || compiled_new == 0 {
                 let c_ns2 = CString::new(ns_s.as_str()).unwrap_or_default();
                 let c_owner2 = CString::new(name_s.as_str()).unwrap_or_default();
                 let mut alloc_gt = 0u64;
@@ -1548,6 +2855,18 @@ impl GiContextState {
                     return Ok(wrapped);
                 }
             }
+
+            let mut bvals_stack = [GiBridgeVal::default(); 16];
+            let mut keepers_stack: [BridgeKeeper; 16] = std::array::from_fn(|_| BridgeKeeper::None);
+            let n_args = inv.args.len().min(16);
+            for i in 0..n_args {
+                let (bv, keep) = gi.js_to_bridge_val(&inv.args[i])?;
+                bvals_stack[i] = bv;
+                keepers_stack[i] = keep;
+            }
+            let mut ret = GiBridgeVal::default();
+            let mut out_cnt = 0usize;
+            let mut err: *mut c_char = std::ptr::null_mut();
             let ok = if compiled_new != 0 {
                 unsafe {
                     gi_bridge_invoke_compiled(
@@ -1592,6 +2911,19 @@ impl GiContextState {
             };
             if !ok {
                 drop(keepers_stack);
+                if inv.args.is_empty() {
+                    let c_ns2 = CString::new(ns_s.as_str()).unwrap_or_default();
+                    let c_owner2 = CString::new(name_s.as_str()).unwrap_or_default();
+                    let mut alloc_gt = 0u64;
+                    let raw_ptr = unsafe {
+                        gi_bridge_struct_alloc_zero(c_ns2.as_ptr(), c_owner2.as_ptr(), &mut alloc_gt)
+                    };
+                    if !raw_ptr.is_null() {
+                        let _ = unsafe { take_c_err(err) };
+                        let skey = format!("{ns_s}.{name_s}");
+                        return gi.wrap_boxed(inv.ctx, alloc_gt, Some(&skey), raw_ptr, true);
+                    }
+                }
                 let msg = unsafe { take_c_err(err) };
                 return Err(EngineError::Status(GjsStatus::ErrException, msg));
             }
@@ -1974,13 +3306,22 @@ impl GiContextState {
         proto.set_property("init_from_instance", &init_from_inst_fn)?;
 
         let gi_gt = self.clone();
-        let get_gtype_fn = ctx.make_function("get_gtype", move |inv| {
+        let g_type_getter = move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
             let hp = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED)?;
             let gv = unsafe { (*(hp as *const BoxedHolder)).ptr };
             let gt = unsafe { gi_bridge_gvalue_get_gtype(gv) };
-            gi_gt.wrap_gtype(inv.ctx, gt)
-        })?;
-        proto.set_property("get_gtype", &get_gtype_fn)?;
+            if gt == 0 {
+                inv.ctx.null()
+            } else {
+                gi_gt.wrap_gtype(inv.ctx, gt)
+            }
+        };
+        let _ = ctx.define_accessor(
+            &proto,
+            "g_type",
+            Some(g_type_getter),
+            None::<fn(&gjs_engine_abi::CallbackInvocation<'_>) -> EngineResult<JsValue>>,
+        );
 
         let reset_fn = ctx.make_function("reset", |inv| {
             let hp = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED)?;
@@ -2105,7 +3446,9 @@ impl GiContextState {
                         super(message !== undefined && message !== null ? String(message) : '');
                         this.domain = d;
                         this.code = Number(code) | 0;
-                        this.name = quarkToString(d) || 'GLib.Error';
+                        this.name = (typeof domain === 'function' && domain.name && domain.name.includes('.'))
+                            ? domain.name
+                            : (quarkToString(d) || 'GLib.Error');
                     }
                     matches(domain, code) {
                         const d = resolveDomain(domain);
@@ -2169,7 +3512,19 @@ impl GiContextState {
         code: i32,
         message: &str,
     ) -> EngineResult<JsValue> {
-        let domain_ctor_h = self.inner.borrow().error_domain_ctors.get(&domain).copied();
+        let mut domain_ctor_h = self.inner.borrow().error_domain_ctors.get(&domain).copied();
+        if domain_ctor_h.is_none() && domain != 0 {
+            let mut ns_ptr: *mut c_char = std::ptr::null_mut();
+            let mut name_ptr: *mut c_char = std::ptr::null_mut();
+            if unsafe { gi_bridge_find_error_domain(domain, &mut ns_ptr, &mut name_ptr) } {
+                let ns = unsafe { take_c_err(ns_ptr) };
+                let name = unsafe { take_c_err(name_ptr) };
+                if !ns.is_empty() && !name.is_empty() {
+                    let _ = self.resolve_namespace_member(ctx, &ns, &name);
+                    domain_ctor_h = self.inner.borrow().error_domain_ctors.get(&domain).copied();
+                }
+            }
+        }
         if let Some(h) = domain_ctor_h {
             if let Ok(ctor) = ctx.wrap_retained(h) {
                 let bag = ctx.make_object()?;
@@ -3390,8 +4745,65 @@ impl GiContextState {
             Some(self.ensure_gobject_base_proto(ctx)?)
         };
 
+        let is_fundamental = gtype != 0
+            && !is_interface
+            && !is_root_gobject
+            && !unsafe { gi_bridge_gtype_is_a(gtype, gi_bridge_gtype_object()) };
+        let fund_ns = CString::new(namespace).unwrap_or_default();
+        let fund_name = CString::new(obj_name).unwrap_or_default();
+        let fund_new_cfn = if is_fundamental {
+            let c_new = CString::new("new").unwrap_or_default();
+            unsafe { gi_bridge_compile_function(fund_ns.as_ptr(), fund_name.as_ptr(), c_new.as_ptr()) }
+        } else {
+            std::ptr::null()
+        } as usize;
+
         let gi = self.clone();
         let ctor = ctx.make_function(obj_name, move |inv| {
+            if is_fundamental && fund_new_cfn != 0 {
+                let n_in = inv.args.len().min(16);
+                let mut bvals = [GiBridgeVal::default(); 16];
+                let mut keepers: [BridgeKeeper; 16] = std::array::from_fn(|_| BridgeKeeper::None);
+                for i in 0..n_in {
+                    let (bv, keep) = gi.js_to_bridge_val(&inv.args[i])?;
+                    bvals[i] = bv;
+                    keepers[i] = keep;
+                }
+                let mut out_vals = [GiBridgeVal::default(); 4];
+                let mut out_count = 0usize;
+                let mut ret = GiBridgeVal::default();
+                let mut gerr = GiBridgeGError::default();
+                let ok = unsafe {
+                    gi_bridge_invoke_compiled_ex(
+                        fund_new_cfn as *const GiCompiledFunc,
+                        std::ptr::null_mut(),
+                        bvals.as_ptr(),
+                        n_in,
+                        out_vals.as_mut_ptr(),
+                        out_vals.len(),
+                        &mut out_count,
+                        &mut ret,
+                        &mut gerr,
+                    )
+                };
+                drop(keepers);
+                if !ok {
+                    let msg = unsafe {
+                        if !gerr.message.is_null() {
+                            CStr::from_ptr(gerr.message).to_string_lossy().into_owned()
+                        } else {
+                            "fundamental constructor failed".into()
+                        }
+                    };
+                    unsafe { gi_bridge_gerror_clear(&mut gerr) };
+                    return Err(EngineError::Status(GjsStatus::ErrException, msg));
+                }
+                let js_ret = gi.bridge_val_to_js(inv.ctx, &ret)?;
+                if ret.owned || ret.tag == GiBridgeValTag::Boxed {
+                    unsafe { gi_bridge_val_clear(&mut ret) };
+                }
+                return Ok(js_ret);
+            }
             // Invoke `this._init(...args)` matching GNOME GJS semantics so subclasses can
             // override `_init(params) { super._init(...); }` OR use ES6 `constructor(params) { super(...); }`.
             if let Ok(init_fn) = inv.this_val.get_property("_init") {
@@ -3467,6 +4879,48 @@ impl GiContextState {
             let gt_val = self.wrap_gtype(ctx, gtype)?;
             ctor.set_property("$gtype", &gt_val)?;
             if is_interface {
+                // Expose own enumerable `toString` on GI interface prototypes (matching GNOME GJS)
+                // Use gobject_wrappers-first lookup so finalized objects never dereference freed ptr!
+                let iface_label = format!("{namespace}.{obj_name}");
+                let gi_its = self.clone();
+                let iface_to_str = ctx.make_function("toString", move |inv| {
+                    if let Ok(ptr) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
+                        let (state_prefix, label) = {
+                            let inner = gi_its.inner.borrow();
+                            if let Some(&data_addr) = inner.gobject_wrappers.get(&(ptr as usize)) {
+                                let data = unsafe { &*(data_addr as *const ToggleWrapperData) };
+                                let pfx = if data.shared.c_finalized.load(Ordering::Acquire) {
+                                    "(FINALIZED) "
+                                } else if data.shared.disposed.load(Ordering::Acquire) {
+                                    "(DISPOSED) "
+                                } else {
+                                    ""
+                                };
+                                (pfx, data.type_label.clone())
+                            } else {
+                                let gt = unsafe { gi_bridge_gobject_get_type(ptr) };
+                                let tname = unsafe {
+                                    let p = gi_bridge_gtype_name(gt);
+                                    if p.is_null() {
+                                        iface_label.clone()
+                                    } else {
+                                        CStr::from_ptr(p).to_string_lossy().into_owned()
+                                    }
+                                };
+                                ("", tname)
+                            }
+                        };
+                        let kind_key = if label.contains('.') { "GIName" } else { "GType" };
+                        return inv.ctx.make_string(&format!(
+                            "[object {state_prefix}instance wrapper {kind_key}:{label} jsobj@0x{:x} native@0x{:x}]",
+                            inv.this_val.raw() as usize,
+                            ptr as usize
+                        ));
+                    }
+                    inv.ctx.make_string(&format!("[object interface prototype GIName:{iface_label}]"))
+                })?;
+                let _ = proto.set_property("toString", &iface_to_str);
+
                 // Allow `obj instanceof Gio.Action` / `customObj instanceof Gio.ListModel`
                 let is_a_fn = ctx.make_function("__gjs_iface_has_instance", move |inv| {
                     let Some(inst) = inv.args.first() else {
@@ -4227,6 +5681,21 @@ impl GiContextState {
         let t_int = unsafe { gi_bridge_gtype_int() };
         let t_double = unsafe { gi_bridge_gtype_double() };
 
+        let has_own_fn = ctx.eval_script(
+            "(function(o, k) { return Object.prototype.hasOwnProperty.call(o, k); })",
+            "<gjs-has-own-prop>",
+        )?;
+        let mark_accessor_fn = ctx.eval_script(
+            r#"(function(o, k) {
+                const d = Object.getOwnPropertyDescriptor(o, k);
+                if (d) {
+                    if (typeof d.get === 'function') d.get.__gjs_gi_accessor = true;
+                    if (typeof d.set === 'function') d.set.__gjs_gi_accessor = true;
+                }
+            })"#,
+            "<gjs-mark-gi-accessor>",
+        )?;
+
         for (kebab, readable, writable) in props {
             if !readable && !writable {
                 continue;
@@ -4241,6 +5710,31 @@ impl GiContextState {
                 unsafe { gi_bridge_pspec_value_type(pspec_ptr) }
             } else {
                 0
+            };
+            let raw_ps = unsafe { gi_bridge_gobject_find_raw_pspec(gtype, c_kebab.as_ptr()) };
+            let ps_flags = if !raw_ps.is_null() {
+                let fl = unsafe { gi_bridge_pspec_get_flags(raw_ps) };
+                unsafe { gi_bridge_pspec_unref(raw_ps) };
+                fl
+            } else {
+                0
+            };
+            let is_deprecated = (ps_flags & (1u32 << 31)) != 0;
+            let deprecated_msg: Option<CString> = if is_deprecated {
+                let owner_name = unsafe {
+                    let p = gi_bridge_gtype_name(gtype);
+                    if p.is_null() {
+                        "GObject".to_string()
+                    } else {
+                        CStr::from_ptr(p).to_string_lossy().into_owned()
+                    }
+                };
+                Some(
+                    CString::new(format!("GObject property {owner_name}.{kebab} is deprecated"))
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
             };
 
             let snake = kebab_to_snake(&kebab);
@@ -4257,9 +5751,18 @@ impl GiContextState {
                 if matches!(alias.as_str(), "constructor" | "__proto__" | "prototype") {
                     continue;
                 }
+                if let Ok(al_js) = ctx.make_string(&alias) {
+                    if ctx
+                        .call(&has_own_fn, None, &[proto, &al_js])
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
 
                 // ABI v3 zero-handle direct C fast accessors for bool / i32 / f64 properties!
-                if has_fast_api && (val_type == t_bool || val_type == t_int || val_type == t_double) {
+                if has_fast_api && !is_deprecated && (val_type == t_bool || val_type == t_int || val_type == t_double) {
                     let c_alias = CString::new(alias.as_str()).unwrap_or_default();
                     let st = unsafe {
                         if val_type == t_bool {
@@ -4298,14 +5801,24 @@ impl GiContextState {
                         }
                     };
                     if st == GjsStatus::Ok {
+                        if let Ok(al_js) = ctx.make_string(&alias) {
+                            let _ = ctx.call(&mark_accessor_fn, None, &[proto, &al_js]);
+                        }
                         continue;
                     }
                 }
 
                 let gi_g = self.clone();
+                let dep_g = deprecated_msg.clone();
                 let getter = if readable {
                     Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
                         let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                        if let Some(ref dmsg) = dep_g {
+                            unsafe { gi_bridge_log_gjs_warning(dmsg.as_ptr()) };
+                        }
+                        if gi_g.warn_if_disposed(ptr, "get any property from it") == DisposedState::Finalized {
+                            return inv.ctx.undefined();
+                        }
                         let mut bval = GiBridgeVal::default();
                         let mut err: *mut c_char = std::ptr::null_mut();
                         let ok = unsafe {
@@ -4331,9 +5844,16 @@ impl GiContextState {
                 };
 
                 let gi_s = self.clone();
+                let dep_s = deprecated_msg.clone();
                 let setter = if writable {
                     Some(move |inv: &gjs_engine_abi::CallbackInvocation<'_>| {
                         let ptr = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT)?;
+                        if let Some(ref dmsg) = dep_s {
+                            unsafe { gi_bridge_log_gjs_warning(dmsg.as_ptr()) };
+                        }
+                        if gi_s.warn_if_disposed(ptr, "set any property on it") == DisposedState::Finalized {
+                            return inv.ctx.undefined();
+                        }
                         let val = inv.args.first().ok_or_else(|| {
                             EngineError::Status(GjsStatus::ErrInvalidArg, "missing setter value".into())
                         })?;
@@ -4359,6 +5879,9 @@ impl GiContextState {
 
                 if getter.is_some() || setter.is_some() {
                     let _ = ctx.define_accessor(proto, &alias, getter, setter);
+                    if let Ok(al_js) = ctx.make_string(&alias) {
+                        let _ = ctx.call(&mark_accessor_fn, None, &[proto, &al_js]);
+                    }
                 }
             }
         }
@@ -4406,7 +5929,18 @@ impl GiContextState {
             || ((namespace == "Gio" || namespace == "Gtk") && owner == Some("Application") && func_name == "run");
 
         // ABI v3 zero-handle fast void method for 0-arg non-throwing void GObject methods
-        if is_method && is_gobject_owner && !has_out && !has_async && !has_complex && !throws && !needs_mainloop_drain && ctx.info().has_fast_api() {
+        // (skip `destroy` and `run_dispose` so disposed prototype proxy installs immediately on return)
+        if is_method
+            && is_gobject_owner
+            && !has_out
+            && !has_async
+            && !has_complex
+            && !throws
+            && !needs_mainloop_drain
+            && func_name != "destroy"
+            && func_name != "run_dispose"
+            && ctx.info().has_fast_api()
+        {
             if let Some(ref c_own) = c_owner {
                 let raw_fn = unsafe {
                     gi_bridge_get_fast_void_method_0_fn_ptr(c_ns.as_ptr(), c_own.as_ptr(), c_fn.as_ptr())
@@ -4431,6 +5965,9 @@ impl GiContextState {
             return ctx.make_function(func_name, move |inv| {
                 let cfn = cfn_addr as *const GiCompiledFunc;
                 let instance_ptr = if let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
+                    if is_gobject_owner {
+                        gi.warn_if_disposed(p, "access it");
+                    }
                     p
                 } else if let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) {
                     unsafe { (*(hp as *const BoxedHolder)).ptr }
@@ -4504,6 +6041,9 @@ impl GiContextState {
                     }
                 };
 
+                if is_gobject_owner {
+                    gi.maybe_install_disposed_proxy(inv.ctx, &inv.this_val, instance_ptr);
+                }
                 if !ok {
                     drop(keep0);
                     drop(keepers_stack);
@@ -4564,6 +6104,9 @@ impl GiContextState {
 
             let instance_ptr = if is_method {
                 if let Ok(p) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_GOBJECT) {
+                    if is_gobject_owner {
+                        gi.warn_if_disposed(p, "access it");
+                    }
                     p
                 } else if let Ok(hp) = inv.ctx.get_native_ptr(&inv.this_val, CLASS_TAG_BOXED) {
                     unsafe { (*(hp as *const BoxedHolder)).ptr }
@@ -4599,6 +6142,20 @@ impl GiContextState {
                         bv.tag = GiBridgeValTag::Callback;
                         bv.ptr_val = cb_ptr;
                         bvals_stack[i] = bv;
+                        continue;
+                    }
+                }
+                if has_complex && unsafe { gi_bridge_compiled_arg_is_closure(cfn, i) } {
+                    if let Some(cb_fn) = gi.normalize_callable(inv.ctx, a)? {
+                        let closure_ptr = gi.make_gclosure(inv.ctx, cb_fn);
+                        let c_gcl = CString::new("GClosure").unwrap_or_default();
+                        let cl_gt = unsafe { gi_bridge_gtype_from_name(c_gcl.as_ptr()) };
+                        let mut bv = GiBridgeVal::default();
+                        bv.tag = GiBridgeValTag::Boxed;
+                        bv.ptr_val = closure_ptr;
+                        bv.gtype_val = cl_gt;
+                        bvals_stack[i] = bv;
+                        keepers_stack[i] = BridgeKeeper::BoxedClosure(closure_ptr, cl_gt);
                         continue;
                     }
                 }
@@ -4677,6 +6234,9 @@ impl GiContextState {
                     &mut gerr,
                 )
             };
+            if is_method && is_gobject_owner {
+                gi.maybe_install_disposed_proxy(inv.ctx, &inv.this_val, instance_ptr);
+            }
             if !ok {
                 drop(keepers_stack);
                 let domain = gerr.domain;
@@ -4799,6 +6359,79 @@ impl GiContextState {
             cb_handle: cb_fn.into_raw(),
         })) as *mut c_void;
         unsafe { gi_bridge_make_async_cb(async_trampoline, state, async_destroy) }
+    }
+
+    fn make_gclosure(&self, ctx: &EngineContext, cb_fn: JsValue) -> *mut c_void {
+        struct ClosureCbState {
+            ctx_weak: WeakEngineContext,
+            gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+            cb_handle: GjsValueHandle,
+        }
+        impl Drop for ClosureCbState {
+            fn drop(&mut self) {
+                if let Some(ctx) = self.ctx_weak.upgrade() {
+                    unsafe {
+                        (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
+                    }
+                }
+            }
+        }
+        unsafe extern "C" fn closure_trampoline(
+            ud: *mut c_void,
+            params: *const GiBridgeVal,
+            n_params: u32,
+            out_ret: *mut GiBridgeVal,
+        ) {
+            let state = &*(ud as *const ClosureCbState);
+            let Some(ctx) = state.ctx_weak.upgrade() else {
+                return;
+            };
+            let Some(gi_inner) = state.gi_weak.upgrade() else {
+                return;
+            };
+            let gi = GiContextState { inner: gi_inner };
+            let Ok(cb_fn) = ctx.wrap_retained(state.cb_handle) else {
+                return;
+            };
+            let slice = if params.is_null() || n_params == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(params, (n_params as usize).min(16))
+            };
+            let mut js_args = Vec::with_capacity(slice.len());
+            for pv in slice {
+                if let Ok(jv) = gi.bridge_val_to_js(&ctx, pv) {
+                    js_args.push(jv);
+                }
+            }
+            let refs: Vec<&JsValue> = js_args.iter().collect();
+            if let Ok(rv) = ctx.call(&cb_fn, None, &refs) {
+                let _ = ctx.drain_microtasks();
+                if !out_ret.is_null() && rv.kind() != GjsValueKind::Undefined {
+                    if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&rv) {
+                        if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                            bv.str_val = gi_bridge_strdup(bv.str_val);
+                            bv.owned = true;
+                        }
+                        *out_ret = bv;
+                        drop(keep);
+                    }
+                }
+            } else if let Some(ex) = ctx.take_exception() {
+                eprintln!("Gjs-GI GClosure callback error: {ex}");
+            }
+        }
+        unsafe extern "C" fn closure_destroy(ud: *mut c_void) {
+            if !ud.is_null() {
+                drop(Box::from_raw(ud as *mut ClosureCbState));
+            }
+        }
+        let state = Box::into_raw(Box::new(ClosureCbState {
+            ctx_weak: ctx.downgrade(),
+            gi_weak: Rc::downgrade(&self.inner),
+            cb_handle: cb_fn.into_raw(),
+        })) as *mut c_void;
+        unsafe { gi_bridge_closure_new(closure_trampoline, state, closure_destroy) }
     }
 
     fn make_generic_cb(&self, ctx: &EngineContext, cb_fn: JsValue) -> *mut c_void {
@@ -5968,11 +7601,43 @@ impl GiContextState {
                 ("TYPE_GTYPE", gi_bridge_gtype_gtype()),
                 ("TYPE_VARIANT", gi_bridge_gtype_variant()),
                 ("TYPE_STRV", gi_bridge_gtype_strv()),
-                ("TYPE_JSOBJECT", gi_bridge_gtype_pointer()),
+                ("TYPE_JSOBJECT", gi_bridge_gtype_jsobject()),
             ]
         };
         for &(name, gt) in fundamental_types {
             gobj.set_property(name, &self.wrap_gtype(ctx, gt)?)?;
+        }
+        if let Ok(install_builtin_gtypes) = ctx.eval_script(
+            r#"(function(GObject) {
+                String.$gtype = GObject.TYPE_STRING;
+                Number.$gtype = GObject.TYPE_DOUBLE;
+                Boolean.$gtype = GObject.TYPE_BOOLEAN;
+                Object.$gtype = GObject.TYPE_BOXED;
+            })"#,
+            "<gjs-builtin-gtypes>",
+        ) {
+            let _ = ctx.call(&install_builtin_gtypes, None, &[gobj]);
+        }
+
+        for (sig_helper_name, action) in [
+            ("signal_handlers_disconnect_by_func", "disconnect any signal on it"),
+            ("signal_handlers_block_by_func", "block any signal on it"),
+            ("signal_handlers_unblock_by_func", "unblock any signal on it"),
+            ("signal_handler_find", "find any signal on it"),
+            ("signal_handlers_disconnect_matched", "disconnect any signal on it"),
+            ("signal_handlers_block_matched", "block any signal on it"),
+            ("signal_handlers_unblock_matched", "unblock any signal on it"),
+        ] {
+            let gi_sh = self.clone();
+            let f_sh = ctx.make_function(sig_helper_name, move |inv| {
+                if let Some(inst) = inv.args.first() {
+                    if let Ok(ptr) = inv.ctx.get_native_ptr(inst, CLASS_TAG_GOBJECT) {
+                        gi_sh.warn_if_disposed(ptr, action);
+                    }
+                }
+                inv.ctx.make_i32(0)
+            })?;
+            gobj.set_property(sig_helper_name, &f_sh)?;
         }
 
         // Standard GJS GObject fundamental type aliases (e.g. GObject.VoidType, GObject.Int, etc.)
@@ -6243,6 +7908,27 @@ impl GiContextState {
 
         let gi_bool = self.clone();
         let ps_bool = ctx.make_function("boolean", move |inv| {
+            if inv.args.len() >= 5 {
+                let c_name = CString::new(inv.args[0].to_js_string().unwrap_or_default()).ok();
+                let c_nick = CString::new(inv.args[1].to_js_string().unwrap_or_default()).ok();
+                let c_blurb = CString::new(inv.args[2].to_js_string().unwrap_or_default()).ok();
+                let flags = inv.args[3].as_f64().unwrap_or(0.0) as u32;
+                let def_val = inv.args[4].as_bool().unwrap_or(false);
+                if let Some(cn) = c_name {
+                    let raw_ps = unsafe {
+                        gi_bridge_pspec_new_boolean(
+                            cn.as_ptr(),
+                            c_nick.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                            c_blurb.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                            def_val,
+                            flags,
+                        )
+                    };
+                    if !raw_ps.is_null() {
+                        return gi_bool.wrap_raw_pspec(inv.ctx, raw_ps);
+                    }
+                }
+            }
             let obj = inv.ctx.make_object()?;
             if let Ok(p) = inv.ctx.wrap_retained(ps_proto_h) {
                 let _ = inv.ctx.set_prototype(&obj, &p);
@@ -6289,18 +7975,10 @@ impl GiContextState {
                     };
                 }
             }
-            let obj = if !raw_ps.is_null() {
-                unsafe {
-                    inv.ctx.make_native_object(
-                        CLASS_TAG_PSPEC,
-                        raw_ps,
-                        Some(pspec_finalizer),
-                        std::ptr::null_mut(),
-                    )?
-                }
-            } else {
-                inv.ctx.make_object()?
-            };
+            if !raw_ps.is_null() {
+                return gi_str.wrap_raw_pspec(inv.ctx, raw_ps);
+            }
+            let obj = inv.ctx.make_object()?;
             if let Ok(p) = inv.ctx.wrap_retained(ps_proto_h) {
                 let _ = inv.ctx.set_prototype(&obj, &p);
             }
@@ -6946,10 +8624,16 @@ impl GiContextState {
                 if ud.is_null() {
                     return false;
                 }
-                if IN_GC_FINALIZER.with(|c| c.get() > 0) {
+                let st = &*(ud as *const VFuncCbState);
+                if IN_GC_FINALIZER.with(|c| c.get() > 0) || IN_GC_TEARDOWN.with(|c| c.get()) {
+                    let vname = st.prop_name.strip_prefix("vfunc_").unwrap_or(&st.prop_name);
+                    let msg = format!(
+                        "Calling vfunc during garbage collection is not allowed — offending callback was {vname}()"
+                    );
+                    let c_msg = CString::new(msg).unwrap_or_default();
+                    gi_bridge_log_gjs_critical(c_msg.as_ptr());
                     return false;
                 }
-                let st = &*(ud as *const VFuncCbState);
                 let Some(ctx) = st.ctx_weak.upgrade() else {
                     return false;
                 };
@@ -6988,18 +8672,7 @@ impl GiContextState {
                 match ctx.call(&fn_js, Some(&this_js), &arg_refs) {
                     Ok(res) => {
                         let _ = ctx.drain_microtasks();
-                        if !out_ret.is_null() && !res.is_undefined() {
-                            if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&res) {
-                                // Promote borrowed CString to GLib-owned strdup so C trampoline
-                                // safely owns it after `keep` drops!
-                                if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
-                                    bv.str_val = gi_bridge_strdup(bv.str_val);
-                                    bv.owned = true;
-                                }
-                                *out_ret = bv;
-                                drop(keep);
-                            }
-                        } else if !out_vals.is_null() && max_out > 0 && res.kind() == GjsValueKind::Array {
+                        if !out_vals.is_null() && max_out > 0 && res.kind() == GjsValueKind::Array {
                             let len = res.array_length().unwrap_or(0).min(max_out);
                             for i in 0..len {
                                 if let Ok(elem) = res.array_get(i) {
@@ -7015,6 +8688,17 @@ impl GiContextState {
                             }
                             if !out_count.is_null() {
                                 *out_count = len;
+                            }
+                        } else if !out_ret.is_null() && !res.is_undefined() {
+                            if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&res) {
+                                // Promote borrowed CString to GLib-owned strdup so C trampoline
+                                // safely owns it after `keep` drops!
+                                if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                    bv.str_val = gi_bridge_strdup(bv.str_val);
+                                    bv.owned = true;
+                                }
+                                *out_ret = bv;
+                                drop(keep);
                             }
                         }
                         true
@@ -7082,6 +8766,60 @@ impl GiContextState {
             }
             for (vd, cn) in vfunc_defs.iter_mut().zip(vfunc_c_names.iter()) {
                 vd.name = cn.as_ptr();
+            }
+
+            // Validate interface prerequisites (`Requires`) and ordering (matching GNOME GJS),
+            // plus `Gio.AsyncInitable` requiring `vfunc_async_init`.
+            if !is_ginterface && !iface_gtypes.is_empty() {
+                let c_async_init = CString::new("GAsyncInitable").unwrap_or_default();
+                let async_initable_gt = unsafe { gi_bridge_gtype_from_name(c_async_init.as_ptr()) };
+                for (idx, &iface_gt) in iface_gtypes.iter().enumerate() {
+                    let mut prereqs_ptr: *mut u64 = std::ptr::null_mut();
+                    let n_prereqs =
+                        unsafe { gi_bridge_interface_prerequisites(iface_gt, &mut prereqs_ptr) };
+                    if !prereqs_ptr.is_null() && n_prereqs > 0 {
+                        let prereqs = unsafe { std::slice::from_raw_parts(prereqs_ptr, n_prereqs) };
+                        let mut missing_req: Option<u64> = None;
+                        for &req_gt in prereqs {
+                            let ok_parent = unsafe { gi_bridge_gtype_is_a(parent_gtype, req_gt) };
+                            let ok_prev = iface_gtypes[..idx]
+                                .iter()
+                                .any(|&prev_gt| unsafe { gi_bridge_gtype_is_a(prev_gt, req_gt) });
+                            if !ok_parent && !ok_prev {
+                                missing_req = Some(req_gt);
+                                break;
+                            }
+                        }
+                        unsafe { gi_bridge_free_ptr_array(prereqs_ptr as *mut c_void) };
+                        if let Some(req_gt) = missing_req {
+                            let iname = unsafe {
+                                let p = gi_bridge_gtype_name(iface_gt);
+                                if p.is_null() { "Interface" } else { CStr::from_ptr(p).to_str().unwrap_or("Interface") }
+                            };
+                            let rname = unsafe {
+                                let p = gi_bridge_gtype_name(req_gt);
+                                if p.is_null() { "Prerequisite" } else { CStr::from_ptr(p).to_str().unwrap_or("Prerequisite") }
+                            };
+                            return Err(EngineError::Status(
+                                GjsStatus::ErrException,
+                                format!("Interface {iname} requires {rname} to be implemented first"),
+                            ));
+                        }
+                    }
+                    if async_initable_gt != 0 && iface_gt == async_initable_gt {
+                        let has_vfunc = klass
+                            .get_property("prototype")
+                            .and_then(|p| p.get_property("vfunc_async_init"))
+                            .map(|v| v.kind() == GjsValueKind::Function)
+                            .unwrap_or(false);
+                        if !has_vfunc {
+                            return Err(EngineError::Status(
+                                GjsStatus::ErrException,
+                                "Gio.AsyncInitable requires implementing vfunc_async_init".into(),
+                            ));
+                        }
+                    }
+                }
             }
 
             let c_tname = CString::new(type_name.as_str()).unwrap_or_default();
@@ -7351,9 +9089,17 @@ impl GiContextState {
                             const desc = { configurable: true, enumerable: true };
                             if (readable) {
                                 desc.get = function() { return map.has(this) ? map.get(this) : null; };
+                                desc.get.__gjs_gi_accessor = true;
                             }
                             if (writable) {
-                                desc.set = function(v) { map.set(this, v); this.notify(kebab); };
+                                desc.set = function(v) {
+                                    if (v !== null && typeof v !== 'object' && typeof v !== 'function') {
+                                        throw new TypeError('JSObject expected');
+                                    }
+                                    map.set(this, v);
+                                    try { this.notify(kebab); } catch (_) {}
+                                };
+                                desc.set.__gjs_gi_accessor = true;
                             }
                             for (const a of aliases) {
                                 Object.defineProperty(proto, a, desc);
@@ -7708,20 +9454,46 @@ impl GiContextState {
             if st == GjsStatus::Ok {
                 let _ = ctx.drain_microtasks();
                 if want_ret && out_h != GJS_VALUE_HANDLE_INVALID {
+                    let jsobj_gt = gi_bridge_gtype_jsobject();
+                    let expected_ret_gt = (*out_ret).gtype_val;
                     let kind = (vt.value_typeof)(raw_ctx, out_h);
-                    if kind != GjsValueKind::Undefined {
-                        if let Ok(rv) = ctx.wrap_retained(out_h) {
-                            if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&rv) {
-                                if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
-                                    bv.str_val = gi_bridge_strdup(bv.str_val);
-                                    bv.owned = true;
-                                }
-                                *out_ret = bv;
-                                drop(keep);
+                    if expected_ret_gt == jsobj_gt {
+                        match kind {
+                            GjsValueKind::Undefined | GjsValueKind::Null => {
+                                (*out_ret).tag = GiBridgeValTag::Null;
+                                (*out_ret).ptr_val = std::ptr::null_mut();
+                                (vt.value_release)(raw_ctx, out_h);
+                            }
+                            GjsValueKind::Object | GjsValueKind::Function | GjsValueKind::Array => {
+                                // Hand retained handle ownership to `emit` caller!
+                                (*out_ret).tag = GiBridgeValTag::Pointer;
+                                (*out_ret).ptr_val = (out_h as usize) as *mut c_void;
+                                (*out_ret).gtype_val = jsobj_gt;
+                            }
+                            _ => {
+                                let c_msg = CString::new("JSObject expected for signal return value")
+                                    .unwrap_or_default();
+                                gi_bridge_log_gjs_warning(c_msg.as_ptr());
+                                (*out_ret).tag = GiBridgeValTag::Null;
+                                (*out_ret).ptr_val = std::ptr::null_mut();
+                                (vt.value_release)(raw_ctx, out_h);
                             }
                         }
+                    } else {
+                        if kind != GjsValueKind::Undefined {
+                            if let Ok(rv) = ctx.wrap_retained(out_h) {
+                                if let Ok((mut bv, keep)) = gi.js_to_bridge_val(&rv) {
+                                    if bv.tag == GiBridgeValTag::String && !bv.str_val.is_null() {
+                                        bv.str_val = gi_bridge_strdup(bv.str_val);
+                                        bv.owned = true;
+                                    }
+                                    *out_ret = bv;
+                                    drop(keep);
+                                }
+                            }
+                        }
+                        (vt.value_release)(raw_ctx, out_h);
                     }
-                    (vt.value_release)(raw_ctx, out_h);
                 }
             } else if let Some(ex) = ctx.take_exception() {
                 eprintln!("Gjs-GI signal callback error: {ex}");
@@ -7897,9 +9669,23 @@ impl GiContextState {
                     self.wrap_raw_pspec(ctx, v.ptr_val)
                 }
             }
+            GiBridgeValTag::GError => {
+                let domain = (v.u64_val >> 32) as u32;
+                let code = (v.u64_val & 0xFFFF_FFFF) as u32 as i32;
+                let msg = if v.str_val.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(v.str_val).to_string_lossy().into_owned() }
+                };
+                self.make_gerror_js(ctx, domain, code, &msg)
+            }
             GiBridgeValTag::Pointer | GiBridgeValTag::AsyncCb | GiBridgeValTag::Callback => {
                 if v.ptr_val.is_null() {
                     ctx.null()
+                } else if v.tag == GiBridgeValTag::Pointer
+                    && v.gtype_val == unsafe { gi_bridge_gtype_jsobject() }
+                {
+                    ctx.wrap_retained(v.ptr_val as usize as GjsValueHandle)
                 } else {
                     ctx.make_f64((v.ptr_val as usize) as f64)
                 }
@@ -8013,9 +9799,18 @@ impl GiContextState {
                     bv.gtype_val = gt_ptr as usize as u64;
                     Ok((bv, BridgeKeeper::None))
                 } else if let Ok(ptr) = ctx.get_native_ptr(v, CLASS_TAG_GOBJECT) {
+                    let st = self.warn_if_disposed(ptr, "pass it to a function");
                     bv.tag = GiBridgeValTag::GObject;
-                    bv.ptr_val = ptr;
-                    bv.gtype_val = unsafe { gi_bridge_gobject_get_type(ptr) };
+                    bv.ptr_val = if st == DisposedState::Finalized {
+                        std::ptr::null_mut()
+                    } else {
+                        ptr
+                    };
+                    bv.gtype_val = if st == DisposedState::Finalized {
+                        0
+                    } else {
+                        unsafe { gi_bridge_gobject_get_type(ptr) }
+                    };
                     Ok((bv, BridgeKeeper::None))
                 } else if let Ok(ps_ptr) = ctx.get_native_ptr(v, CLASS_TAG_PSPEC) {
                     bv.tag = GiBridgeValTag::PSpec;

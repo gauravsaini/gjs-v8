@@ -1691,13 +1691,13 @@ def write_report(info: dict, shell1: list, shell2: list, shell3: list, shell4: d
 
     lines += [
         "",
-        "## 5. Standalone Regression Test & Remaining Gaps",
+        "## 5. Standalone Regression Test & Gap Resolution",
         "",
         "- **Standalone regression (`tests/shell/test_gnome_shell49_lifecycle.mjs`)**: Verifies GNOME Shell 49 `Extension`, `SignalTracker`, `TransientSignalHolder`, `InjectionManager`, and `GObject.registerClass` subclassing lifecycle. Passes on `/usr/bin/gjs`, V8, and SpiderMonkey with zero GLib/GObject warnings.",
-        "- **Remaining minor gaps vs `/usr/bin/gjs` 1.86.0**:",
-        "  1. `new Mtk.Rectangle({ x, y, width, height })` initializes fields to `0` when the boxed struct also exposes a positional C constructor (`mtk_rectangle_new`); field mutation (`r.x = 5`) works on both engines.",
-        "  2. Legacy `imports.tweener.tweener` (referenced by `blur-my-shell@aunetx/components/appfolders.js`) is not bundled.",
-        "  3. Private `imports._gi.{gobject_prototype_symbol, hook_up_vfunc_symbol}` (used by `InjectionManager.overrideMethod` for `vfunc_*` hooks) is not exposed.",
+        "- **Previously tracked GNOME Shell 49 gaps — all resolved (0 remaining vs `/usr/bin/gjs` 1.86.0)**:",
+        "  1. `new Mtk.Rectangle({ x, y, width, height })` now initializes boxed struct fields from plain JS dictionaries even when the struct also exposes a positional C constructor (`mtk_rectangle_new`).",
+        "  2. Legacy `imports.tweener.tweener` (referenced by `blur-my-shell@aunetx/components/appfolders.js`) is implemented in `gjs-runtime`, bringing extension load parity to 16/16 oracle-loading extensions.",
+        "  3. Private `imports._gi.{gobject_prototype_symbol, hook_up_vfunc_symbol}` and `GObject.Object.prototype[hook_up_vfunc_symbol]` are exposed for `InjectionManager.overrideMethod` `vfunc_*` hooks.",
     ]
 
     report_path = ROOT / "docs/gnome-shell-validation.md"

@@ -25,6 +25,7 @@ pub enum GiBridgeValTag {
     Hash = 15,
     Callback = 16,
     PSpec = 17,
+    GError = 18,
 }
 
 #[repr(C)]
@@ -193,6 +194,19 @@ pub type GiBridgePropVisitor =
     unsafe extern "C" fn(name: *const c_char, readable: bool, writable: bool, userdata: *mut c_void);
 pub type GiBridgeFieldVisitor =
     unsafe extern "C" fn(name: *const c_char, readable: bool, writable: bool, userdata: *mut c_void);
+pub type GiBridgeDynPropGetFn = unsafe extern "C" fn(
+    gobj: *mut c_void,
+    prop_name: *const c_char,
+    out_val: *mut GiBridgeVal,
+    out_handled: *mut bool,
+) -> bool;
+pub type GiBridgeDynPropSetFn = unsafe extern "C" fn(
+    gobj: *mut c_void,
+    prop_name: *const c_char,
+    val: *const GiBridgeVal,
+    out_handled: *mut bool,
+) -> bool;
+pub type GiBridgeWeakFn = unsafe extern "C" fn(userdata: *mut c_void, gobj: *mut c_void);
 
 extern "C" {
     pub fn gi_bridge_strdup(s: *const c_char) -> *mut c_char;
@@ -509,6 +523,13 @@ extern "C" {
         def_val: *const c_char,
         flags: u32,
     ) -> *mut c_void;
+    pub fn gi_bridge_pspec_new_boolean(
+        name: *const c_char,
+        nick: *const c_char,
+        blurb: *const c_char,
+        def_val: bool,
+        flags: u32,
+    ) -> *mut c_void;
     pub fn gi_bridge_pspec_get_name(pspec: *mut c_void) -> *const c_char;
     pub fn gi_bridge_pspec_get_nick(pspec: *mut c_void) -> *const c_char;
     pub fn gi_bridge_pspec_get_blurb(pspec: *mut c_void) -> *const c_char;
@@ -716,6 +737,88 @@ extern "C" {
         destroy_cb: GiBridgeDestroyFn,
     );
     pub fn gi_bridge_log_gjs_warning(msg: *const c_char);
+    pub fn gi_bridge_log_gjs_critical(msg: *const c_char);
+
+    pub fn gi_bridge_gtype_match_info() -> u64;
+    pub fn gi_bridge_regex_match(
+        regex: *mut c_void,
+        str_ptr: *const c_char,
+        match_opts: u32,
+        out_mi: *mut *mut c_void,
+    ) -> bool;
+    pub fn gi_bridge_regex_match_full(
+        regex: *mut c_void,
+        str_ptr: *const c_char,
+        str_len: i64,
+        start_pos: i32,
+        match_opts: u32,
+        out_mi: *mut *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_regex_match_all(
+        regex: *mut c_void,
+        str_ptr: *const c_char,
+        match_opts: u32,
+        out_mi: *mut *mut c_void,
+    ) -> bool;
+    pub fn gi_bridge_regex_match_all_full(
+        regex: *mut c_void,
+        str_ptr: *const c_char,
+        str_len: i64,
+        start_pos: i32,
+        match_opts: u32,
+        out_mi: *mut *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+
+    pub fn gi_bridge_interface_prerequisites(
+        iface_gtype: u64,
+        out_prereqs: *mut *mut u64,
+    ) -> usize;
+    pub fn gi_bridge_find_error_domain(
+        domain_quark: u32,
+        out_ns: *mut *mut c_char,
+        out_name: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_gobject_add_weak_notify(
+        gobj: *mut c_void,
+        notify_cb: GiBridgeWeakFn,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_gobject_remove_weak_notify(
+        gobj: *mut c_void,
+        notify_cb: GiBridgeWeakFn,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_gobject_set_finalize_notify(
+        gobj: *mut c_void,
+        notify_cb: GiBridgeDestroyFn,
+        userdata: *mut c_void,
+    );
+    pub fn gi_bridge_gobject_clear_finalize_notify(gobj: *mut c_void, userdata: *mut c_void);
+    pub fn gi_bridge_gtype_jsobject() -> u64;
+    pub fn gi_bridge_closure_new(
+        cb: GiBridgeSignalFn,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    ) -> *mut c_void;
+    pub fn gi_bridge_compiled_arg_is_closure(
+        cfn: *const GiCompiledFunc,
+        js_arg_idx: usize,
+    ) -> bool;
+    pub fn gi_bridge_signal_query_types(
+        obj: *mut c_void,
+        detailed_signal: *const c_char,
+        out_param_types: *mut u64,
+        max_params: usize,
+        out_n_params: *mut usize,
+        out_return_type: *mut u64,
+    ) -> bool;
+
+    pub fn gi_bridge_set_dyn_prop_hooks(
+        get_fn: Option<GiBridgeDynPropGetFn>,
+        set_fn: Option<GiBridgeDynPropSetFn>,
+    );
 
     pub fn gi_bridge_dbus_node_info_n_interfaces(node_info: *mut c_void) -> usize;
     pub fn gi_bridge_dbus_node_info_get_interface(node_info: *mut c_void, idx: usize) -> *mut c_void;
