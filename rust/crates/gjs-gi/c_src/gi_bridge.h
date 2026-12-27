@@ -92,6 +92,10 @@ typedef void (*GiBridgeSignalFn)(void* userdata,
 typedef void (*GiBridgeAsyncReadyFn)(void* userdata,
                                      void* source_obj,
                                      void* async_res);
+typedef void (*GiBridgeBusNameFn)(void* userdata,
+                                  void* connection,
+                                  const char* name);
+typedef int64_t (*GiBridgeFastI64Fn0)(void);
 typedef void (*GiBridgeEnumVisitor)(const char* member_name, int64_t value, void* userdata);
 typedef void (*GiBridgeMemberVisitor)(const char* name, bool is_method, bool is_ctor, void* userdata);
 typedef void (*GiBridgePropVisitor)(const char* name, bool readable, bool writable, void* userdata);
@@ -144,6 +148,38 @@ void* gi_bridge_make_async_cb(GiBridgeAsyncReadyFn cb,
                               void* userdata,
                               GiBridgeDestroyFn destroy_cb);
 void gi_bridge_free_async_cb(void* async_cb);
+
+/* GIO D-Bus Name Ownership */
+uint32_t gi_bridge_dbus_own_name(int32_t bus_type,
+                                 const char* name,
+                                 uint32_t flags,
+                                 GiBridgeBusNameFn bus_acquired_cb,
+                                 GiBridgeBusNameFn name_acquired_cb,
+                                 GiBridgeBusNameFn name_lost_cb,
+                                 void* userdata,
+                                 GiBridgeDestroyFn destroy_cb);
+uint32_t gi_bridge_dbus_own_name_on_connection(void* connection,
+                                               const char* name,
+                                               uint32_t flags,
+                                               GiBridgeBusNameFn name_acquired_cb,
+                                               GiBridgeBusNameFn name_lost_cb,
+                                               void* userdata,
+                                               GiBridgeDestroyFn destroy_cb);
+void gi_bridge_dbus_unown_name(uint32_t owner_id);
+
+/* ABI v3 Direct Fast-Path Helpers */
+GiBridgeFastI64Fn0 gi_bridge_get_fast_i64_0_fn_ptr(const char* ns, const char* func_name);
+void* gi_bridge_get_fast_void_method_0_fn_ptr(const char* ns,
+                                              const char* owner_name,
+                                              const char* func_name);
+void gi_bridge_invoke_fast_void_method_0(void* native_ptr, void* fn_ptr);
+uint64_t gi_bridge_pspec_value_type(void* pspec);
+bool gi_bridge_gobject_get_bool_fast(void* obj, void* pspec);
+void gi_bridge_gobject_set_bool_fast(void* obj, bool value, void* pspec);
+int32_t gi_bridge_gobject_get_i32_fast(void* obj, void* pspec);
+void gi_bridge_gobject_set_i32_fast(void* obj, int32_t value, void* pspec);
+double gi_bridge_gobject_get_f64_fast(void* obj, void* pspec);
+void gi_bridge_gobject_set_f64_fast(void* obj, double value, void* pspec);
 
 /* Struct / Boxed */
 uint64_t gi_bridge_struct_get_gtype(const char* ns, const char* struct_name);

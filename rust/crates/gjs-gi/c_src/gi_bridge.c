@@ -422,6 +422,114 @@ void gi_bridge_free_async_cb(void* async_cb) {
     g_free(ad);
 }
 
+/* ---------------- GIO D-Bus Name Ownership Bridge ---------------- */
+
+typedef struct {
+    GiBridgeBusNameFn bus_acquired_cb;
+    GiBridgeBusNameFn name_acquired_cb;
+    GiBridgeBusNameFn name_lost_cb;
+    void* userdata;
+    GiBridgeDestroyFn destroy_cb;
+} BridgeBusNameData;
+
+static void bridge_bus_acquired_trampoline(GDBusConnection* conn,
+                                           const gchar* name,
+                                           gpointer user_data) {
+    BridgeBusNameData* bd = (BridgeBusNameData*)user_data;
+    if (bd && bd->bus_acquired_cb) {
+        bd->bus_acquired_cb(bd->userdata, conn, name ? name : "");
+    }
+}
+
+static void bridge_name_acquired_trampoline(GDBusConnection* conn,
+                                            const gchar* name,
+                                            gpointer user_data) {
+    BridgeBusNameData* bd = (BridgeBusNameData*)user_data;
+    if (bd && bd->name_acquired_cb) {
+        bd->name_acquired_cb(bd->userdata, conn, name ? name : "");
+    }
+}
+
+static void bridge_name_lost_trampoline(GDBusConnection* conn,
+                                        const gchar* name,
+                                        gpointer user_data) {
+    BridgeBusNameData* bd = (BridgeBusNameData*)user_data;
+    if (bd && bd->name_lost_cb) {
+        bd->name_lost_cb(bd->userdata, conn, name ? name : "");
+    }
+}
+
+static void bridge_bus_name_destroy(gpointer user_data) {
+    BridgeBusNameData* bd = (BridgeBusNameData*)user_data;
+    if (!bd) return;
+    if (bd->destroy_cb && bd->userdata) {
+        bd->destroy_cb(bd->userdata);
+        bd->userdata = NULL;
+    }
+    g_free(bd);
+}
+
+uint32_t gi_bridge_dbus_own_name(int32_t bus_type,
+                                 const char* name,
+                                 uint32_t flags,
+                                 GiBridgeBusNameFn bus_acquired_cb,
+                                 GiBridgeBusNameFn name_acquired_cb,
+                                 GiBridgeBusNameFn name_lost_cb,
+                                 void* userdata,
+                                 GiBridgeDestroyFn destroy_cb) {
+    if (!name || !name[0]) {
+        if (destroy_cb && userdata) destroy_cb(userdata);
+        return 0;
+    }
+    BridgeBusNameData* bd = g_new0(BridgeBusNameData, 1);
+    bd->bus_acquired_cb = bus_acquired_cb;
+    bd->name_acquired_cb = name_acquired_cb;
+    bd->name_lost_cb = name_lost_cb;
+    bd->userdata = userdata;
+    bd->destroy_cb = destroy_cb;
+    return g_bus_own_name(
+        (GBusType)bus_type,
+        name,
+        (GBusNameOwnerFlags)flags,
+        bus_acquired_cb ? bridge_bus_acquired_trampoline : NULL,
+        name_acquired_cb ? bridge_name_acquired_trampoline : NULL,
+        name_lost_cb ? bridge_name_lost_trampoline : NULL,
+        bd,
+        bridge_bus_name_destroy);
+}
+
+uint32_t gi_bridge_dbus_own_name_on_connection(void* connection,
+                                               const char* name,
+                                               uint32_t flags,
+                                               GiBridgeBusNameFn name_acquired_cb,
+                                               GiBridgeBusNameFn name_lost_cb,
+                                               void* userdata,
+                                               GiBridgeDestroyFn destroy_cb) {
+    if (!connection || !G_IS_DBUS_CONNECTION(connection) || !name || !name[0]) {
+        if (destroy_cb && userdata) destroy_cb(userdata);
+        return 0;
+    }
+    BridgeBusNameData* bd = g_new0(BridgeBusNameData, 1);
+    bd->name_acquired_cb = name_acquired_cb;
+    bd->name_lost_cb = name_lost_cb;
+    bd->userdata = userdata;
+    bd->destroy_cb = destroy_cb;
+    return g_bus_own_name_on_connection(
+        G_DBUS_CONNECTION(connection),
+        name,
+        (GBusNameOwnerFlags)flags,
+        name_acquired_cb ? bridge_name_acquired_trampoline : NULL,
+        name_lost_cb ? bridge_name_lost_trampoline : NULL,
+        bd,
+        bridge_bus_name_destroy);
+}
+
+void gi_bridge_dbus_unown_name(uint32_t owner_id) {
+    if (owner_id != 0) {
+        g_bus_unown_name(owner_id);
+    }
+}
+
 /* ---------------- Precompiled GI Function Cache & Fast Invocation ---------------- */
 
 typedef enum GiIfaceKind {
@@ -1118,6 +1226,38 @@ bool gi_bridge_invoke_compiled(const GiCompiledFunc* cfn,
         return true;
     }
 
+    /* Direct fast path for 0-arg or 1-ptr-arg non-throwing void methods
+       (e.g. Gio.SimpleAction.activate(null), Gtk.Box.append(child), Gtk.Window.set_child(box)) */
+    if (cfn->is_method && cfn->has_invoker && !cfn->throws &&
+        cfn->n_out_gi == 0 && cfn->ret_tag == GI_TYPE_TAG_VOID) {
+        if (cfn->n_args == 0 && cfn->n_in_gi == 1) {
+            ((void (*)(void*))cfn->invoker.native_address)(instance_ptr);
+            if (out_ret) {
+                out_ret->tag = GI_BVAL_VOID;
+                out_ret->owned = false;
+            }
+            return true;
+        }
+        if (cfn->n_args == 1 && cfn->n_in_gi == 2 &&
+            cfn->args[0].tag == GI_TYPE_TAG_INTERFACE &&
+            (cfn->args[0].iface_kind == GI_IFACE_OBJECT ||
+             cfn->args[0].iface_kind == GI_IFACE_VARIANT ||
+             cfn->args[0].iface_kind == GI_IFACE_STRUCT) &&
+            cfn->args[0].transfer == GI_TRANSFER_NOTHING) {
+            void* arg0 = NULL;
+            if (in_count >= 1 && in_vals &&
+                in_vals[0].tag != GI_BVAL_NULL && in_vals[0].tag != GI_BVAL_VOID) {
+                arg0 = in_vals[0].ptr_val;
+            }
+            ((void (*)(void*, void*))cfn->invoker.native_address)(instance_ptr, arg0);
+            if (out_ret) {
+                out_ret->tag = GI_BVAL_VOID;
+                out_ret->owned = false;
+            }
+            return true;
+        }
+    }
+
     GIArgument in_gi[32];
     GIArgument out_gi[32];
     GIArgument out_storage[32];
@@ -1597,91 +1737,119 @@ static void gvalue_to_bval_ex(const GValue* gv, GiBridgeVal* out, bool borrowed)
         return;
     }
     GType t = G_VALUE_TYPE(gv);
-    if (t == G_TYPE_BOOLEAN) {
-        out->tag = GI_BVAL_BOOL;
-        out->i64_val = g_value_get_boolean(gv) ? 1 : 0;
-    } else if (t == G_TYPE_INT) {
-        out->tag = GI_BVAL_INT64;
-        out->i64_val = g_value_get_int(gv);
-    } else if (t == G_TYPE_UINT) {
-        out->tag = GI_BVAL_UINT64;
-        out->u64_val = g_value_get_uint(gv);
-    } else if (t == G_TYPE_LONG) {
-        out->tag = GI_BVAL_INT64;
-        out->i64_val = g_value_get_long(gv);
-    } else if (t == G_TYPE_ULONG) {
-        out->tag = GI_BVAL_UINT64;
-        out->u64_val = g_value_get_ulong(gv);
-    } else if (t == G_TYPE_INT64) {
-        out->tag = GI_BVAL_INT64;
-        out->i64_val = g_value_get_int64(gv);
-    } else if (t == G_TYPE_UINT64) {
-        out->tag = GI_BVAL_UINT64;
-        out->u64_val = g_value_get_uint64(gv);
-    } else if (t == G_TYPE_FLOAT) {
-        out->tag = GI_BVAL_DOUBLE;
-        out->f64_val = (double)g_value_get_float(gv);
-    } else if (t == G_TYPE_DOUBLE) {
-        out->tag = GI_BVAL_DOUBLE;
-        out->f64_val = g_value_get_double(gv);
-    } else if (t == G_TYPE_STRING) {
-        const char* s = g_value_get_string(gv);
-        if (!s) {
-            out->tag = GI_BVAL_NULL;
-        } else {
-            out->tag = GI_BVAL_STRING;
-            if (borrowed) {
-                out->str_val = (char*)s;
-                out->len = strlen(s);
-                out->owned = false;
+    switch (G_TYPE_FUNDAMENTAL(t)) {
+        case G_TYPE_BOOLEAN:
+            out->tag = GI_BVAL_BOOL;
+            out->i64_val = g_value_get_boolean(gv) ? 1 : 0;
+            return;
+        case G_TYPE_INT:
+            out->tag = GI_BVAL_INT64;
+            out->i64_val = g_value_get_int(gv);
+            return;
+        case G_TYPE_UINT:
+            out->tag = GI_BVAL_UINT64;
+            out->u64_val = g_value_get_uint(gv);
+            return;
+        case G_TYPE_LONG:
+            out->tag = GI_BVAL_INT64;
+            out->i64_val = g_value_get_long(gv);
+            return;
+        case G_TYPE_ULONG:
+            out->tag = GI_BVAL_UINT64;
+            out->u64_val = g_value_get_ulong(gv);
+            return;
+        case G_TYPE_INT64:
+            out->tag = GI_BVAL_INT64;
+            out->i64_val = g_value_get_int64(gv);
+            return;
+        case G_TYPE_UINT64:
+            out->tag = GI_BVAL_UINT64;
+            out->u64_val = g_value_get_uint64(gv);
+            return;
+        case G_TYPE_FLOAT:
+            out->tag = GI_BVAL_DOUBLE;
+            out->f64_val = (double)g_value_get_float(gv);
+            return;
+        case G_TYPE_DOUBLE:
+            out->tag = GI_BVAL_DOUBLE;
+            out->f64_val = g_value_get_double(gv);
+            return;
+        case G_TYPE_STRING: {
+            const char* s = g_value_get_string(gv);
+            if (!s) {
+                out->tag = GI_BVAL_NULL;
             } else {
-                out->str_val = g_strdup(s);
-                out->len = strlen(out->str_val);
-                out->owned = true;
+                out->tag = GI_BVAL_STRING;
+                if (borrowed) {
+                    out->str_val = (char*)s;
+                    out->len = strlen(s);
+                    out->owned = false;
+                } else {
+                    out->str_val = g_strdup(s);
+                    out->len = strlen(out->str_val);
+                    out->owned = true;
+                }
             }
+            return;
         }
-    } else if (g_type_is_a(t, G_TYPE_ENUM)) {
-        out->tag = GI_BVAL_INT64;
-        out->i64_val = g_value_get_enum(gv);
-    } else if (g_type_is_a(t, G_TYPE_FLAGS)) {
-        out->tag = GI_BVAL_UINT64;
-        out->u64_val = g_value_get_flags(gv);
-    } else if (g_type_is_a(t, G_TYPE_OBJECT)) {
-        GObject* o = g_value_get_object(gv);
-        if (!o) {
-            out->tag = GI_BVAL_NULL;
-        } else {
-            out->tag = GI_BVAL_GOBJECT;
-            out->ptr_val = borrowed ? (void*)o : (void*)g_object_ref(o);
-            out->gtype_val = (uint64_t)G_OBJECT_TYPE(o);
-            out->owned = !borrowed;
+        case G_TYPE_ENUM:
+            out->tag = GI_BVAL_INT64;
+            out->i64_val = g_value_get_enum(gv);
+            return;
+        case G_TYPE_FLAGS:
+            out->tag = GI_BVAL_UINT64;
+            out->u64_val = g_value_get_flags(gv);
+            return;
+        case G_TYPE_OBJECT: {
+            GObject* o = g_value_get_object(gv);
+            if (!o) {
+                out->tag = GI_BVAL_NULL;
+            } else {
+                out->tag = GI_BVAL_GOBJECT;
+                out->ptr_val = borrowed ? (void*)o : (void*)g_object_ref(o);
+                out->gtype_val = (uint64_t)G_OBJECT_TYPE(o);
+                out->owned = !borrowed;
+            }
+            return;
         }
-    } else if (t == G_TYPE_VARIANT) {
-        GVariant* var = g_value_get_variant(gv);
-        if (!var) {
-            out->tag = GI_BVAL_NULL;
-        } else {
-            out->tag = GI_BVAL_BOXED;
-            out->ptr_val = borrowed ? (void*)var : (void*)g_variant_ref_sink(var);
-            out->gtype_val = (uint64_t)G_TYPE_VARIANT;
-            out->owned = !borrowed;
+        case G_TYPE_VARIANT: {
+            GVariant* var = g_value_get_variant(gv);
+            if (!var) {
+                out->tag = GI_BVAL_NULL;
+            } else {
+                out->tag = GI_BVAL_BOXED;
+                out->ptr_val = borrowed ? (void*)var : (void*)g_variant_ref_sink(var);
+                out->gtype_val = (uint64_t)G_TYPE_VARIANT;
+                out->owned = !borrowed;
+            }
+            return;
         }
-    } else if (g_type_is_a(t, G_TYPE_BOXED)) {
-        void* p = borrowed ? g_value_get_boxed(gv) : g_value_dup_boxed(gv);
-        if (!p) {
-            out->tag = GI_BVAL_NULL;
-        } else {
-            out->tag = GI_BVAL_BOXED;
-            out->ptr_val = p;
-            out->gtype_val = (uint64_t)t;
-            out->owned = !borrowed;
+        case G_TYPE_BOXED: {
+            if (t == G_TYPE_GTYPE) {
+                out->tag = GI_BVAL_GTYPE;
+                out->gtype_val = (uint64_t)g_value_get_gtype(gv);
+                return;
+            }
+            void* p = borrowed ? g_value_get_boxed(gv) : g_value_dup_boxed(gv);
+            if (!p) {
+                out->tag = GI_BVAL_NULL;
+            } else {
+                out->tag = GI_BVAL_BOXED;
+                out->ptr_val = p;
+                out->gtype_val = (uint64_t)t;
+                out->owned = !borrowed;
+            }
+            return;
         }
-    } else if (t == G_TYPE_GTYPE) {
-        out->tag = GI_BVAL_GTYPE;
-        out->gtype_val = (uint64_t)g_value_get_gtype(gv);
-    } else {
-        out->tag = GI_BVAL_POINTER;
-        out->ptr_val = g_value_peek_pointer(gv);
+        default:
+            if (t == G_TYPE_GTYPE) {
+                out->tag = GI_BVAL_GTYPE;
+                out->gtype_val = (uint64_t)g_value_get_gtype(gv);
+            } else {
+                out->tag = GI_BVAL_POINTER;
+                out->ptr_val = g_value_peek_pointer(gv);
+            }
+            return;
     }
 }
 
@@ -1740,7 +1908,10 @@ void* gi_bridge_gobject_new(uint64_t gtype,
         set_err(out_err, "g_object_new_with_properties returned NULL");
         return NULL;
     }
-    if (g_object_is_floating(obj)) {
+    /* For GInitiallyUnowned (including GTK 4 widgets AND GtkWindow/GtkApplicationWindow
+       whose init already sunk the floating ref for GTK's toplevel list), always call
+       g_object_ref_sink so the JS wrapper owns a real reference with zero double-unref. */
+    if (G_IS_INITIALLY_UNOWNED(obj) || g_object_is_floating(obj)) {
         g_object_ref_sink(obj);
     }
     return obj;
@@ -1842,6 +2013,164 @@ void* gi_bridge_gobject_find_pspec(uint64_t gtype, const char* kebab_name) {
     }
     g_type_class_unref(klass);
     return cps;
+}
+
+/* ---------------- ABI v3 Direct Fast-Path Helpers ---------------- */
+
+GiBridgeFastI64Fn0 gi_bridge_get_fast_i64_0_fn_ptr(const char* ns, const char* func_name) {
+    if (!ns || !func_name) return NULL;
+    const GiCompiledFunc* cfn = gi_bridge_compile_function(ns, NULL, func_name);
+    if (!cfn || cfn->is_method || cfn->is_ctor || cfn->throws ||
+        cfn->n_in_gi != 0 || cfn->n_out_gi != 0 || cfn->ret_tag != GI_TYPE_TAG_INT64) {
+        return NULL;
+    }
+    if (cfn->has_invoker && cfn->invoker.native_address != NULL) {
+        return (GiBridgeFastI64Fn0)cfn->invoker.native_address;
+    }
+    return NULL;
+}
+
+void* gi_bridge_get_fast_void_method_0_fn_ptr(const char* ns,
+                                              const char* owner_name,
+                                              const char* func_name) {
+    if (!ns || !owner_name || !func_name) return NULL;
+    const GiCompiledFunc* cfn = gi_bridge_compile_function(ns, owner_name, func_name);
+    if (!cfn || !cfn->is_method || cfn->is_ctor || cfn->throws ||
+        cfn->n_args != 0 || cfn->n_in_gi != 1 || cfn->n_out_gi != 0 ||
+        cfn->ret_tag != GI_TYPE_TAG_VOID) {
+        return NULL;
+    }
+    if (cfn->has_invoker && cfn->invoker.native_address != NULL) {
+        return cfn->invoker.native_address;
+    }
+    return NULL;
+}
+
+void gi_bridge_invoke_fast_void_method_0(void* native_ptr, void* fn_ptr) {
+    if (G_LIKELY(native_ptr && fn_ptr)) {
+        ((void (*)(void*))fn_ptr)(native_ptr);
+    }
+}
+
+uint64_t gi_bridge_pspec_value_type(void* pspec_ptr) {
+    if (!pspec_ptr) return (uint64_t)G_TYPE_INVALID;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    return (uint64_t)cps->value_type;
+}
+
+static inline void fast_set_gvalue_direct(GObject* gobj, GiCachedPropSpec* cps, GValue* gv, bool need_validate) {
+    GObjectClass* klass = G_OBJECT_GET_CLASS(gobj);
+    if (G_LIKELY(G_TYPE_FROM_CLASS(klass) == cps->owner_type &&
+                 (cps->flags & G_PARAM_WRITABLE) != 0 &&
+                 klass->set_property != NULL)) {
+        if (need_validate) {
+            g_param_value_validate(cps->target_pspec, gv);
+        }
+        static guint notify_sig_id = 0;
+        if (G_UNLIKELY(notify_sig_id == 0)) {
+            notify_sig_id = g_signal_lookup("notify", G_TYPE_OBJECT);
+        }
+        if ((cps->flags & G_PARAM_EXPLICIT_NOTIFY) ||
+            !g_signal_has_handler_pending(gobj, notify_sig_id, cps->name_quark, TRUE)) {
+            klass->set_property(gobj, cps->param_id, gv, cps->target_pspec);
+        } else {
+            g_object_freeze_notify(gobj);
+            klass->set_property(gobj, cps->param_id, gv, cps->target_pspec);
+            g_object_notify_by_pspec(gobj, cps->pspec);
+            g_object_thaw_notify(gobj);
+        }
+    } else {
+        g_object_set_property(gobj, cps->pspec->name, gv);
+    }
+}
+
+bool gi_bridge_gobject_get_bool_fast(void* obj, void* pspec_ptr) {
+    if (G_UNLIKELY(!obj || !pspec_ptr)) return false;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    GObject* gobj = (GObject*)obj;
+    GObjectClass* klass = G_OBJECT_GET_CLASS(gobj);
+    GValue gv = G_VALUE_INIT;
+    g_value_init(&gv, G_TYPE_BOOLEAN);
+    if (G_LIKELY(G_TYPE_FROM_CLASS(klass) == cps->owner_type && klass->get_property != NULL)) {
+        klass->get_property(gobj, cps->param_id, &gv, cps->target_pspec);
+    } else {
+        g_object_get_property(gobj, cps->pspec->name, &gv);
+    }
+    return g_value_get_boolean(&gv) != FALSE;
+}
+
+void gi_bridge_gobject_set_bool_fast(void* obj, bool value, void* pspec_ptr) {
+    if (G_UNLIKELY(!obj || !pspec_ptr)) return;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    if (G_UNLIKELY((cps->flags & G_PARAM_CONSTRUCT_ONLY) != 0)) return;
+    GValue gv = G_VALUE_INIT;
+    g_value_init(&gv, G_TYPE_BOOLEAN);
+    g_value_set_boolean(&gv, value ? TRUE : FALSE);
+    fast_set_gvalue_direct((GObject*)obj, cps, &gv, false);
+}
+
+int32_t gi_bridge_gobject_get_i32_fast(void* obj, void* pspec_ptr) {
+    if (G_UNLIKELY(!obj || !pspec_ptr)) return 0;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    GObject* gobj = (GObject*)obj;
+    GObjectClass* klass = G_OBJECT_GET_CLASS(gobj);
+    GValue gv = G_VALUE_INIT;
+    g_value_init(&gv, cps->value_type);
+    if (G_LIKELY(G_TYPE_FROM_CLASS(klass) == cps->owner_type && klass->get_property != NULL)) {
+        klass->get_property(gobj, cps->param_id, &gv, cps->target_pspec);
+    } else {
+        g_object_get_property(gobj, cps->pspec->name, &gv);
+    }
+    if (cps->value_type == G_TYPE_INT) return g_value_get_int(&gv);
+    if (g_type_is_a(cps->value_type, G_TYPE_ENUM)) return g_value_get_enum(&gv);
+    return (int32_t)g_value_get_int(&gv);
+}
+
+void gi_bridge_gobject_set_i32_fast(void* obj, int32_t value, void* pspec_ptr) {
+    if (G_UNLIKELY(!obj || !pspec_ptr)) return;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    if (G_UNLIKELY((cps->flags & G_PARAM_CONSTRUCT_ONLY) != 0)) return;
+    GValue gv = G_VALUE_INIT;
+    g_value_init(&gv, cps->value_type);
+    if (cps->value_type == G_TYPE_INT) {
+        g_value_set_int(&gv, value);
+    } else if (g_type_is_a(cps->value_type, G_TYPE_ENUM)) {
+        g_value_set_enum(&gv, value);
+    } else {
+        return;
+    }
+    fast_set_gvalue_direct((GObject*)obj, cps, &gv, true);
+}
+
+double gi_bridge_gobject_get_f64_fast(void* obj, void* pspec_ptr) {
+    if (G_UNLIKELY(!obj || !pspec_ptr)) return 0.0;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    GObject* gobj = (GObject*)obj;
+    GObjectClass* klass = G_OBJECT_GET_CLASS(gobj);
+    GValue gv = G_VALUE_INIT;
+    g_value_init(&gv, cps->value_type);
+    if (G_LIKELY(G_TYPE_FROM_CLASS(klass) == cps->owner_type && klass->get_property != NULL)) {
+        klass->get_property(gobj, cps->param_id, &gv, cps->target_pspec);
+    } else {
+        g_object_get_property(gobj, cps->pspec->name, &gv);
+    }
+    return (cps->value_type == G_TYPE_FLOAT)
+        ? (double)g_value_get_float(&gv)
+        : g_value_get_double(&gv);
+}
+
+void gi_bridge_gobject_set_f64_fast(void* obj, double value, void* pspec_ptr) {
+    if (G_UNLIKELY(!obj || !pspec_ptr)) return;
+    GiCachedPropSpec* cps = (GiCachedPropSpec*)pspec_ptr;
+    if (G_UNLIKELY((cps->flags & G_PARAM_CONSTRUCT_ONLY) != 0)) return;
+    GValue gv = G_VALUE_INIT;
+    g_value_init(&gv, cps->value_type);
+    if (cps->value_type == G_TYPE_FLOAT) {
+        g_value_set_float(&gv, (gfloat)value);
+    } else {
+        g_value_set_double(&gv, value);
+    }
+    fast_set_gvalue_direct((GObject*)obj, cps, &gv, true);
 }
 
 bool gi_bridge_gobject_get_property_pspec(void* obj, void* pspec_ptr,
@@ -2241,8 +2570,10 @@ static void dyn_set_property(GObject* obj, guint prop_id, const GValue* value, G
 static void dyn_class_init(gpointer g_class, gpointer class_data) {
     GObjectClass* obj_class = G_OBJECT_CLASS(g_class);
     DynamicTypeData* data = (DynamicTypeData*)class_data;
-    obj_class->get_property = dyn_get_property;
-    obj_class->set_property = dyn_set_property;
+    if (data->n_props > 0) {
+        obj_class->get_property = dyn_get_property;
+        obj_class->set_property = dyn_set_property;
+    }
 
     for (size_t i = 0; i < data->n_props; ++i) {
         StoredPropSpec* sp = &data->props[i];
