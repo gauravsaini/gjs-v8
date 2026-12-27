@@ -6,7 +6,7 @@
 pub mod bridge;
 
 use bridge::*;
-use gjs_engine_abi::raw::{GjsStatus, GjsValueKind};
+use gjs_engine_abi::raw::{GjsStatus, GjsValueHandle, GjsValueKind};
 use gjs_engine_abi::{EngineContext, EngineError, EngineResult, JsValue, WeakEngineContext};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -71,11 +71,11 @@ pub struct GiContextState {
 
 #[derive(Default)]
 struct GiContextInner {
-    namespaces: HashMap<String, JsValue>,
-    gobject_base_proto: Option<JsValue>,
-    class_protos_by_gtype: HashMap<u64, JsValue>,
-    struct_protos_by_gtype: HashMap<u64, JsValue>,
-    struct_protos_by_name: HashMap<String, JsValue>,
+    namespaces: HashMap<String, GjsValueHandle>,
+    gobject_base_proto: Option<GjsValueHandle>,
+    class_protos_by_gtype: HashMap<u64, GjsValueHandle>,
+    struct_protos_by_gtype: HashMap<u64, GjsValueHandle>,
+    struct_protos_by_name: HashMap<String, GjsValueHandle>,
     loaded_namespace_names: Vec<String>,
 }
 
@@ -95,8 +95,8 @@ impl GiContextState {
         namespace: &str,
         version: Option<&str>,
     ) -> EngineResult<JsValue> {
-        if let Some(existing) = self.inner.borrow().namespaces.get(namespace).cloned() {
-            return Ok(existing);
+        if let Some(&h) = self.inner.borrow().namespaces.get(namespace) {
+            return ctx.wrap_retained(h);
         }
 
         // Ensure GObject base prototype exists before loading object classes
@@ -121,7 +121,9 @@ impl GiContextState {
         // Insert early to handle recursive type references cleanly
         {
             let mut inner = self.inner.borrow_mut();
-            inner.namespaces.insert(namespace.to_string(), ns_obj.clone());
+            inner
+                .namespaces
+                .insert(namespace.to_string(), ns_obj.clone().into_raw());
             inner.loaded_namespace_names.push(namespace.to_string());
         }
 
@@ -198,8 +200,8 @@ impl GiContextState {
     }
 
     fn ensure_gobject_base_proto(&self, ctx: &EngineContext) -> EngineResult<JsValue> {
-        if let Some(p) = self.inner.borrow().gobject_base_proto.clone() {
-            return Ok(p);
+        if let Some(h) = self.inner.borrow().gobject_base_proto {
+            return ctx.wrap_retained(h);
         }
 
         let proto = ctx.make_object()?;
@@ -348,7 +350,7 @@ impl GiContextState {
         })?;
         proto.set_property("notify", &notify_fn)?;
 
-        self.inner.borrow_mut().gobject_base_proto = Some(proto.clone());
+        self.inner.borrow_mut().gobject_base_proto = Some(proto.clone().into_raw());
         Ok(proto)
     }
 
@@ -383,8 +385,8 @@ impl GiContextState {
     }
 
     fn resolve_proto_for_gtype(&self, ctx: &EngineContext, gtype: u64) -> EngineResult<JsValue> {
-        if let Some(p) = self.inner.borrow().class_protos_by_gtype.get(&gtype).cloned() {
-            return Ok(p);
+        if let Some(&h) = self.inner.borrow().class_protos_by_gtype.get(&gtype) {
+            return ctx.wrap_retained(h);
         }
         // Try finding GI info for this gtype and lazily building its prototype
         let mut ns_ptr: *mut c_char = std::ptr::null_mut();
@@ -433,20 +435,22 @@ impl GiContextState {
                 std::ptr::null_mut(),
             )?
         };
-        let proto = {
+        let proto_h = {
             let inner = self.inner.borrow();
             struct_key
-                .and_then(|k| inner.struct_protos_by_name.get(k).cloned())
+                .and_then(|k| inner.struct_protos_by_name.get(k).copied())
                 .or_else(|| {
                     if valid_gtype != 0 {
-                        inner.struct_protos_by_gtype.get(&valid_gtype).cloned()
+                        inner.struct_protos_by_gtype.get(&valid_gtype).copied()
                     } else {
                         None
                     }
                 })
         };
-        if let Some(p) = proto {
-            let _ = ctx.set_prototype(&obj, &p);
+        if let Some(ph) = proto_h {
+            if let Ok(p) = ctx.wrap_retained(ph) {
+                let _ = ctx.set_prototype(&obj, &p);
+            }
         }
         Ok(obj)
     }
@@ -503,10 +507,6 @@ impl GiContextState {
             }
             // If constructed with `new`, return the wrapped boxed object directly (JS constructor return override)
             let wrapped = gi.bridge_val_to_js(inv.ctx, &ret)?;
-            // Ownership transferred to wrapped object; prevent double free
-            if ret.tag == GiBridgeValTag::Boxed || ret.tag == GiBridgeValTag::GObject {
-                ret.owned = false;
-            }
             unsafe { gi_bridge_val_clear(&mut ret) };
             Ok(wrapped)
         })?;
@@ -517,14 +517,14 @@ impl GiContextState {
         self.inner
             .borrow_mut()
             .struct_protos_by_name
-            .insert(full_key, proto.clone());
+            .insert(full_key, proto.clone().into_raw());
         if gtype != 0 && gtype != gtype_none {
             let gt_val = ctx.make_f64(gtype as f64)?;
             ctor.set_property("$gtype", &gt_val)?;
             self.inner
                 .borrow_mut()
                 .struct_protos_by_gtype
-                .insert(gtype, proto.clone());
+                .insert(gtype, proto.clone().into_raw());
         }
 
         let mut methods: Vec<(String, bool, bool)> = Vec::new();
@@ -664,7 +664,7 @@ impl GiContextState {
                 let v = base_proto.get_property(&k)?;
                 proto.set_property(&k, &v)?;
             }
-            self.inner.borrow_mut().gobject_base_proto = Some(proto.clone());
+            self.inner.borrow_mut().gobject_base_proto = Some(proto.clone().into_raw());
         } else {
             ctx.set_prototype(&proto, &base_proto)?;
         }
@@ -675,7 +675,7 @@ impl GiContextState {
             self.inner
                 .borrow_mut()
                 .class_protos_by_gtype
-                .insert(gtype, proto.clone());
+                .insert(gtype, proto.clone().into_raw());
             self.install_gtype_property_accessors(ctx, &proto, gtype)?;
         }
 
@@ -793,10 +793,6 @@ impl GiContextState {
                             return Err(EngineError::Status(GjsStatus::ErrException, msg));
                         }
                         let jsv = gi_g.bridge_val_to_js(inv.ctx, &bval)?;
-                        if bval.tag == GiBridgeValTag::GObject || bval.tag == GiBridgeValTag::Boxed
-                        {
-                            bval.owned = false;
-                        }
                         unsafe { gi_bridge_val_clear(&mut bval) };
                         Ok(jsv)
                     })
@@ -915,18 +911,12 @@ impl GiContextState {
                 let mut idx = 0usize;
                 if has_ret {
                     let rv = gi.bridge_val_to_js(inv.ctx, &ret)?;
-                    if ret.tag == GiBridgeValTag::GObject || ret.tag == GiBridgeValTag::Boxed {
-                        ret.owned = false;
-                    }
                     unsafe { gi_bridge_val_clear(&mut ret) };
                     arr.array_set(idx, &rv)?;
                     idx += 1;
                 }
                 for ov in &mut out_vals[..out_count] {
                     let jv = gi.bridge_val_to_js(inv.ctx, ov)?;
-                    if ov.tag == GiBridgeValTag::GObject || ov.tag == GiBridgeValTag::Boxed {
-                        ov.owned = false;
-                    }
                     unsafe { gi_bridge_val_clear(ov) };
                     arr.array_set(idx, &jv)?;
                     idx += 1;
@@ -934,9 +924,6 @@ impl GiContextState {
                 Ok(arr)
             } else {
                 let rv = gi.bridge_val_to_js(inv.ctx, &ret)?;
-                if ret.tag == GiBridgeValTag::GObject || ret.tag == GiBridgeValTag::Boxed {
-                    ret.owned = false;
-                }
                 unsafe { gi_bridge_val_clear(&mut ret) };
                 Ok(rv)
             }
@@ -1300,7 +1287,7 @@ impl GiContextState {
                     .inner
                     .borrow_mut()
                     .class_protos_by_gtype
-                    .insert(gtype, proto.clone());
+                    .insert(gtype, proto.clone().into_raw());
                 gi_reg.install_gtype_property_accessors(inv.ctx, &proto, gtype)?;
             }
             Ok(klass)
@@ -1320,8 +1307,18 @@ impl GiContextState {
     ) -> EngineResult<u64> {
         struct SignalCbState {
             ctx_weak: WeakEngineContext,
-            gi: GiContextState,
-            cb_fn: JsValue,
+            gi_weak: std::rc::Weak<RefCell<GiContextInner>>,
+            cb_handle: gjs_engine_abi::raw::GjsValueHandle,
+        }
+
+        impl Drop for SignalCbState {
+            fn drop(&mut self) {
+                if let Some(ctx) = self.ctx_weak.upgrade() {
+                    unsafe {
+                        (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
+                    }
+                }
+            }
         }
 
         unsafe extern "C" fn sig_trampoline(
@@ -1334,6 +1331,13 @@ impl GiContextState {
             let Some(ctx) = state.ctx_weak.upgrade() else {
                 return;
             };
+            let Some(gi_inner) = state.gi_weak.upgrade() else {
+                return;
+            };
+            let gi = GiContextState { inner: gi_inner };
+            let Ok(cb_fn) = ctx.wrap_retained(state.cb_handle) else {
+                return;
+            };
             let slice = if params.is_null() || n_params == 0 {
                 &[]
             } else {
@@ -1341,16 +1345,16 @@ impl GiContextState {
             };
             let mut js_args = Vec::with_capacity(slice.len());
             for pv in slice {
-                if let Ok(jv) = state.gi.bridge_val_to_js(&ctx, pv) {
+                if let Ok(jv) = gi.bridge_val_to_js(&ctx, pv) {
                     js_args.push(jv);
                 }
             }
             let arg_refs: Vec<&JsValue> = js_args.iter().collect();
-            match ctx.call(&state.cb_fn, None, &arg_refs) {
+            match ctx.call(&cb_fn, None, &arg_refs) {
                 Ok(rv) => {
                     let _ = ctx.drain_microtasks();
                     if !out_ret.is_null() && !rv.is_undefined() {
-                        if let Ok((bv, _keep)) = state.gi.js_to_bridge_val(&rv) {
+                        if let Ok((bv, _keep)) = gi.js_to_bridge_val(&rv) {
                             *out_ret = bv;
                         }
                     }
@@ -1369,8 +1373,8 @@ impl GiContextState {
 
         let state = Box::new(SignalCbState {
             ctx_weak: ctx.downgrade(),
-            gi: self.clone(),
-            cb_fn,
+            gi_weak: Rc::downgrade(&self.inner),
+            cb_handle: cb_fn.into_raw(),
         });
         let raw_state = Box::into_raw(state) as *mut c_void;
         let c_sig = CString::new(signal_name).unwrap_or_default();
@@ -1424,8 +1428,8 @@ impl GiContextState {
                 }
             }
             GiBridgeValTag::GObject => {
-                // If bridge value is owned, adopt its reference directly (add_ref = !v.owned)
-                self.wrap_gobject(ctx, v.ptr_val, !v.owned)
+                // Always acquire a fresh ref for the JS wrapper; caller frees its own GiBridgeVal.
+                self.wrap_gobject(ctx, v.ptr_val, true)
             }
             GiBridgeValTag::Boxed => {
                 let skey = if !v.str_val.is_null() {
@@ -1433,7 +1437,14 @@ impl GiContextState {
                 } else {
                     None
                 };
-                self.wrap_boxed(ctx, v.gtype_val, skey.as_deref(), v.ptr_val, v.owned)
+                let gtype_none = unsafe { gi_bridge_gtype_none() };
+                let (ptr, owned) = if v.gtype_val != 0 && v.gtype_val != gtype_none && !v.ptr_val.is_null() {
+                    let copied = unsafe { gi_bridge_boxed_copy(v.gtype_val, v.ptr_val) };
+                    (copied, true)
+                } else {
+                    (v.ptr_val, false)
+                };
+                self.wrap_boxed(ctx, v.gtype_val, skey.as_deref(), ptr, owned)
             }
             GiBridgeValTag::Strv => {
                 if v.ptr_val.is_null() {
@@ -1577,7 +1588,17 @@ fn build_enum_object(ctx: &EngineContext, namespace: &str, name: &str) -> Engine
 
 struct SourceCbState {
     ctx_weak: WeakEngineContext,
-    cb_fn: JsValue,
+    cb_handle: gjs_engine_abi::raw::GjsValueHandle,
+}
+
+impl Drop for SourceCbState {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.ctx_weak.upgrade() {
+            unsafe {
+                (ctx.vt().value_release)(ctx.raw(), self.cb_handle);
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn source_cb_trampoline(ud: *mut c_void) -> bool {
@@ -1585,7 +1606,10 @@ unsafe extern "C" fn source_cb_trampoline(ud: *mut c_void) -> bool {
     let Some(ctx) = state.ctx_weak.upgrade() else {
         return false;
     };
-    match ctx.call(&state.cb_fn, None, &[]) {
+    let Ok(cb_fn) = ctx.wrap_retained(state.cb_handle) else {
+        return false;
+    };
+    match ctx.call(&cb_fn, None, &[]) {
         Ok(rv) => {
             let _ = ctx.drain_microtasks();
             if rv.is_null_or_undefined() {
@@ -1621,7 +1645,7 @@ pub fn schedule_timeout_js(
     }
     let state = Box::into_raw(Box::new(SourceCbState {
         ctx_weak: ctx.downgrade(),
-        cb_fn,
+        cb_handle: cb_fn.into_raw(),
     })) as *mut c_void;
     Ok(unsafe {
         gi_bridge_timeout_add(
@@ -1648,7 +1672,7 @@ pub fn schedule_timeout_seconds_js(
     }
     let state = Box::into_raw(Box::new(SourceCbState {
         ctx_weak: ctx.downgrade(),
-        cb_fn,
+        cb_handle: cb_fn.into_raw(),
     })) as *mut c_void;
     Ok(unsafe {
         gi_bridge_timeout_add_seconds(
@@ -1674,7 +1698,7 @@ pub fn schedule_idle_js(
     }
     let state = Box::into_raw(Box::new(SourceCbState {
         ctx_weak: ctx.downgrade(),
-        cb_fn,
+        cb_handle: cb_fn.into_raw(),
     })) as *mut c_void;
     Ok(unsafe { gi_bridge_idle_add(priority, source_cb_trampoline, state, source_cb_destroy) })
 }
