@@ -152,6 +152,42 @@ static GjsStatus test_module_resolver(GjsEngineContext* /*ctx*/, const char* /*r
     return GJS_ERR_MODULE_NOT_FOUND;
 }
 
+struct StackCaptureData {
+    const GjsEngineVTable* vt;
+    std::string captured_json;
+};
+
+static GjsStatus cb_capture_stack(const GjsCallbackArgs* args, GjsValueHandle* out_res) {
+    auto* d = static_cast<StackCaptureData*>(args->userdata);
+    GjsOwnedString json{};
+    GjsStatus st = d->vt->debugger_get_stack(args->ctx, &json);
+    if (st != GJS_OK) return st;
+    d->captured_json = gjs_engine::take_owned_string(d->vt, json);
+    return d->vt->value_make_string(args->ctx, d->captured_json.data(),
+                                    d->captured_json.size(), out_res);
+}
+
+static bool validate_json_in_js(const GjsEngineVTable* vt, GjsEngineContext* ctx,
+                                const std::string& json_str) {
+    GjsValueHandle glob = 0, s = 0, ok_h = 0;
+    if (vt->context_global(ctx, &glob) != GJS_OK) return false;
+    if (vt->value_make_string(ctx, json_str.data(), json_str.size(), &s) != GJS_OK) {
+        vt->value_release(ctx, glob);
+        return false;
+    }
+    vt->object_set_property(ctx, glob, "__test_json", s);
+    const char* check = "(() => { const v = JSON.parse(globalThis.__test_json); return v !== null && typeof v === 'object'; })()";
+    GjsStatus st = vt->eval_script(ctx, check, std::strlen(check), "json_check.js", &ok_h);
+    bool ok = false;
+    if (st == GJS_OK) {
+        vt->value_get_bool(ctx, ok_h, &ok);
+        vt->value_release(ctx, ok_h);
+    }
+    vt->value_release(ctx, s);
+    vt->value_release(ctx, glob);
+    return st == GJS_OK && ok;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "Usage: test_adapter_abi <path-to-adapter.so>" << std::endl;
@@ -187,14 +223,30 @@ int main(int argc, char** argv) {
 
     /* If adapter only has native GJS builtins (gjs-legacy), run legacy eval test and exit. */
     if ((info.caps & GJS_CAP_VALUE_API) == 0) {
+        CHECK((info.caps & GJS_CAP_PROFILER) == 0);
+        CHECK((info.caps & GJS_CAP_DEBUGGER) == 0);
+        CHECK((info.caps & GJS_CAP_TYPED_ARRAYS) == 0);
         gjs_engine::Context ctx(rt);
         CHECK(ctx.raw() != nullptr);
+        CHECK(vt->profiler_start(rt.raw(), "legacy") == GJS_ERR_UNSUPPORTED);
+        GjsOwnedString dummy_json{};
+        CHECK(vt->profiler_stop(rt.raw(), &dummy_json) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->debugger_eval_inspect(ctx.raw(), "1+1", 3, &dummy_json) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->debugger_get_stack(ctx.raw(), &dummy_json) == GJS_ERR_UNSUPPORTED);
+        GjsValueHandle dummy_h = 0;
+        CHECK(vt->value_make_uint8_array(ctx.raw(), nullptr, 0, &dummy_h) == GJS_ERR_UNSUPPORTED);
+        bool dummy_b = false;
+        CHECK(vt->value_instanceof(ctx.raw(), 0, 0, &dummy_b) == GJS_ERR_UNSUPPORTED);
         const char* code = "const GLib = imports.gi.GLib; if (GLib.MAJOR_VERSION < 2) throw new Error('bad');";
         GjsStatus st = vt->eval_script(ctx.raw(), code, std::strlen(code), "legacy_smoke.js", nullptr);
         CHECK(st == GJS_OK);
         std::cout << "PASS (legacy mode): " << info.engine_name << std::endl;
         return 0;
     }
+
+    CHECK((info.caps & GJS_CAP_PROFILER) != 0);
+    CHECK((info.caps & GJS_CAP_DEBUGGER) != 0);
+    CHECK((info.caps & GJS_CAP_TYPED_ARRAYS) != 0);
 
     gjs_engine::Context ctx(rt);
     CHECK(ctx.raw() != nullptr);
@@ -399,7 +451,179 @@ int main(int argc, char** argv) {
         vt->value_release(ctx2.raw(), h2);
     }
 
-    /* 8. Memory Stats & Stack Trace */
+    /* 8. ABI v2: Uint8Array */
+    {
+        const uint8_t payload[] = {0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF};
+        GjsValueHandle u8 = 0, empty_u8 = 0, sub_u8 = 0, plain_arr = 0;
+        CHECK(vt->value_make_uint8_array(ctx.raw(), payload, sizeof(payload), &u8) == GJS_OK);
+        CHECK(vt->value_typeof(ctx.raw(), u8) == GJS_VAL_UINT8_ARRAY);
+
+        GjsOwnedBytes ob{};
+        CHECK(vt->value_get_uint8_array(ctx.raw(), u8, &ob) == GJS_OK);
+        auto got = gjs_engine::take_owned_bytes(vt, ob);
+        CHECK(got.size() == sizeof(payload));
+        CHECK(std::memcmp(got.data(), payload, sizeof(payload)) == 0);
+
+        /* Empty Uint8Array */
+        CHECK(vt->value_make_uint8_array(ctx.raw(), nullptr, 0, &empty_u8) == GJS_OK);
+        CHECK(vt->value_typeof(ctx.raw(), empty_u8) == GJS_VAL_UINT8_ARRAY);
+        GjsOwnedBytes ob_empty{};
+        CHECK(vt->value_get_uint8_array(ctx.raw(), empty_u8, &ob_empty) == GJS_OK);
+        auto got_empty = gjs_engine::take_owned_bytes(vt, ob_empty);
+        CHECK(got_empty.empty());
+
+        /* Subarray with non-zero byteOffset */
+        const char* sub_sc = "new Uint8Array([10, 20, 30, 40, 50]).subarray(1, 4)";
+        CHECK(vt->eval_script(ctx.raw(), sub_sc, std::strlen(sub_sc), "u8_sub.js", &sub_u8) == GJS_OK);
+        CHECK(vt->value_typeof(ctx.raw(), sub_u8) == GJS_VAL_UINT8_ARRAY);
+        GjsOwnedBytes ob_sub{};
+        CHECK(vt->value_get_uint8_array(ctx.raw(), sub_u8, &ob_sub) == GJS_OK);
+        auto got_sub = gjs_engine::take_owned_bytes(vt, ob_sub);
+        CHECK(got_sub.size() == 3 && got_sub[0] == 20 && got_sub[1] == 30 && got_sub[2] == 40);
+
+        /* Non-Uint8Array must return GJS_ERR_TYPE */
+        CHECK(vt->value_make_array(ctx.raw(), 2, &plain_arr) == GJS_OK);
+        CHECK(vt->value_typeof(ctx.raw(), plain_arr) == GJS_VAL_ARRAY);
+        GjsOwnedBytes ob_bad{};
+        CHECK(vt->value_get_uint8_array(ctx.raw(), plain_arr, &ob_bad) == GJS_ERR_TYPE);
+
+        vt->value_release(ctx.raw(), plain_arr);
+        vt->value_release(ctx.raw(), sub_u8);
+        vt->value_release(ctx.raw(), empty_u8);
+        vt->value_release(ctx.raw(), u8);
+    }
+
+    /* 9. ABI v2: value_instanceof */
+    {
+        const char* cls_sc =
+            "globalThis.__Base = class Base {};\n"
+            "globalThis.__Sub = class Sub extends globalThis.__Base {};\n"
+            "globalThis.__subInst = new globalThis.__Sub();\n"
+            "globalThis.__plainInst = {};\n";
+        CHECK(vt->eval_script(ctx.raw(), cls_sc, std::strlen(cls_sc), "inst.js", nullptr) == GJS_OK);
+
+        GjsValueHandle glob = 0, base_c = 0, sub_c = 0, sub_i = 0, plain_i = 0, num_i = 0;
+        CHECK(vt->context_global(ctx.raw(), &glob) == GJS_OK);
+        CHECK(vt->object_get_property(ctx.raw(), glob, "__Base", &base_c) == GJS_OK);
+        CHECK(vt->object_get_property(ctx.raw(), glob, "__Sub", &sub_c) == GJS_OK);
+        CHECK(vt->object_get_property(ctx.raw(), glob, "__subInst", &sub_i) == GJS_OK);
+        CHECK(vt->object_get_property(ctx.raw(), glob, "__plainInst", &plain_i) == GJS_OK);
+        CHECK(vt->value_make_i32(ctx.raw(), 42, &num_i) == GJS_OK);
+
+        bool res = false;
+        CHECK(vt->value_instanceof(ctx.raw(), sub_i, sub_c, &res) == GJS_OK && res);
+        CHECK(vt->value_instanceof(ctx.raw(), sub_i, base_c, &res) == GJS_OK && res);
+        CHECK(vt->value_instanceof(ctx.raw(), plain_i, base_c, &res) == GJS_OK && !res);
+        CHECK(vt->value_instanceof(ctx.raw(), num_i, base_c, &res) == GJS_OK && !res);
+        CHECK(vt->value_instanceof(ctx.raw(), sub_i, num_i, &res) == GJS_ERR_TYPE);
+
+        vt->value_release(ctx.raw(), num_i);
+        vt->value_release(ctx.raw(), plain_i);
+        vt->value_release(ctx.raw(), sub_i);
+        vt->value_release(ctx.raw(), sub_c);
+        vt->value_release(ctx.raw(), base_c);
+        vt->value_release(ctx.raw(), glob);
+    }
+
+    /* 10. ABI v2: CPU Profiler */
+    {
+        CHECK(vt->profiler_start(rt.raw(), "abi-conformance-prof") == GJS_OK);
+        const char* work =
+            "function hotWork(n) { let acc = 0; for (let i = 0; i < n; ++i) acc = (acc + i) | 0; return acc; }\n"
+            "hotWork(250000);\n";
+        GjsValueHandle wres = 0;
+        CHECK(vt->eval_script(ctx.raw(), work, std::strlen(work), "prof_work.js", &wres) == GJS_OK);
+        vt->value_release(ctx.raw(), wres);
+
+        GjsOwnedString prof_json_raw{};
+        CHECK(vt->profiler_stop(rt.raw(), &prof_json_raw) == GJS_OK);
+        std::string prof_json = gjs_engine::take_owned_string(vt, prof_json_raw);
+        CHECK(prof_json.find("\"nodes\"") != std::string::npos);
+        CHECK(prof_json.find("\"startTime\"") != std::string::npos);
+        CHECK(prof_json.find("\"endTime\"") != std::string::npos);
+        CHECK(prof_json.find("\"samples\"") != std::string::npos);
+        CHECK(prof_json.find("\"timeDeltas\"") != std::string::npos);
+        CHECK(prof_json.find("\"callFrame\"") != std::string::npos);
+        CHECK(prof_json.find("\"functionName\"") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), prof_json));
+    }
+
+    /* 11. ABI v2: Debugger eval_inspect & get_stack */
+    {
+        const char* expr = "({ answer: 42, greeting: 'hello' })";
+        GjsOwnedString inspect_raw{};
+        CHECK(vt->debugger_eval_inspect(ctx.raw(), expr, std::strlen(expr), &inspect_raw) == GJS_OK);
+        std::string inspect_json = gjs_engine::take_owned_string(vt, inspect_raw);
+        CHECK(inspect_json.find("\"type\":\"object\"") != std::string::npos);
+        CHECK(inspect_json.find("\"answer\"") != std::string::npos);
+        CHECK(inspect_json.find("\"greeting\"") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), inspect_json));
+
+        StackCaptureData scd{vt, {}};
+        GjsValueHandle cap_fn = 0, glob = 0, res = 0;
+        CHECK(vt->value_make_function(ctx.raw(), "captureStack", cb_capture_stack, &scd, nullptr, &cap_fn) == GJS_OK);
+        CHECK(vt->context_global(ctx.raw(), &glob) == GJS_OK);
+        CHECK(vt->object_set_property(ctx.raw(), glob, "captureStack", cap_fn) == GJS_OK);
+
+        const char* stack_sc =
+            "function innerFrame() { return captureStack(); }\n"
+            "function outerFrame() { return innerFrame(); }\n"
+            "outerFrame();\n";
+        CHECK(vt->eval_script(ctx.raw(), stack_sc, std::strlen(stack_sc), "stack_test.js", &res) == GJS_OK);
+        CHECK(!scd.captured_json.empty());
+        CHECK(scd.captured_json.find("\"frames\"") != std::string::npos);
+        CHECK(scd.captured_json.find("innerFrame") != std::string::npos);
+        CHECK(scd.captured_json.find("outerFrame") != std::string::npos);
+        CHECK(validate_json_in_js(vt, ctx.raw(), scd.captured_json));
+
+        vt->value_release(ctx.raw(), res);
+        vt->value_release(ctx.raw(), glob);
+        vt->value_release(ctx.raw(), cap_fn);
+    }
+
+    /* 12. M3 Hot-Path Slab Reuse, Stale Handle Rejection & Zero Live Handles */
+    {
+        GjsValueHandle h1 = 0;
+        CHECK(vt->value_make_i32(ctx.raw(), 111, &h1) == GJS_OK);
+        vt->value_release(ctx.raw(), h1);
+
+        int32_t stale_val = 0;
+        CHECK(vt->value_get_i32(ctx.raw(), h1, &stale_val) == GJS_ERR_INVALID_ARG);
+        CHECK(vt->value_retain(ctx.raw(), h1) == GJS_ERR_INVALID_ARG);
+
+        /* Reallocate into the freed slot — generation MUST change so h1 stays invalid! */
+        GjsValueHandle h2 = 0;
+        CHECK(vt->value_make_i32(ctx.raw(), 222, &h2) == GJS_OK);
+        CHECK(h2 != h1);
+        CHECK(vt->value_get_i32(ctx.raw(), h1, &stale_val) == GJS_ERR_INVALID_ARG);
+        /* Stale release of h1 must NOT affect h2! */
+        vt->value_release(ctx.raw(), h1);
+        int32_t live_val = 0;
+        CHECK(vt->value_get_i32(ctx.raw(), h2, &live_val) == GJS_OK && live_val == 222);
+        vt->value_release(ctx.raw(), h2);
+
+        /* Stress slab allocation & free-list reuse across 2000 handles */
+        std::vector<GjsValueHandle> batch;
+        batch.reserve(512);
+        for (int round = 0; round < 4; ++round) {
+            batch.clear();
+            for (int k = 0; k < 512; ++k) {
+                GjsValueHandle h = 0;
+                CHECK(vt->value_make_i32(ctx.raw(), round * 1000 + k, &h) == GJS_OK);
+                batch.push_back(h);
+            }
+            for (int k = 0; k < 512; ++k) {
+                int32_t v = 0;
+                CHECK(vt->value_get_i32(ctx.raw(), batch[k], &v) == GJS_OK);
+                CHECK(v == round * 1000 + k);
+            }
+            for (GjsValueHandle h : batch) {
+                vt->value_release(ctx.raw(), h);
+            }
+        }
+    }
+
+    /* 13. Memory Stats & Stack Trace */
     {
         const char* err_sc = "function boom() { throw new TypeError('kaboom'); }\nboom();\n";
         CHECK(vt->eval_script(ctx.raw(), err_sc, std::strlen(err_sc), "boom.js", nullptr) == GJS_ERR_EXCEPTION);
@@ -410,6 +634,7 @@ int main(int argc, char** argv) {
         GjsMemoryStats stats{};
         CHECK(vt->runtime_memory_stats(rt.raw(), &stats) == GJS_OK);
         CHECK(stats.gc_count >= 1);
+        CHECK(stats.live_handles == 0);
         std::cout << "  Heap used: " << stats.used_heap_bytes
                   << " B, total: " << stats.total_heap_bytes
                   << " B, live handles: " << stats.live_handles << std::endl;

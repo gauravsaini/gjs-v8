@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
-pub const GJS_ENGINE_ABI_VERSION: u32 = 1;
+pub const GJS_ENGINE_ABI_VERSION: u32 = 2;
 pub const GJS_VALUE_HANDLE_INVALID: GjsValueHandle = 0;
 
 pub type GjsValueHandle = u64;
@@ -24,6 +24,9 @@ pub const GJS_CAP_SYNTHETIC_MODULES: u32 = 1 << 2;
 pub const GJS_CAP_PROMISES: u32 = 1 << 3;
 pub const GJS_CAP_NATIVE_GJS_BUILTINS: u32 = 1 << 4;
 pub const GJS_CAP_WEAK_FINALIZERS: u32 = 1 << 5;
+pub const GJS_CAP_PROFILER: u32 = 1 << 6;
+pub const GJS_CAP_DEBUGGER: u32 = 1 << 7;
+pub const GJS_CAP_TYPED_ARRAYS: u32 = 1 << 8;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,7 @@ pub enum GjsValueKind {
     Function = 9,
     Promise = 10,
     Error = 11,
+    Uint8Array = 12,
 }
 
 #[repr(u32)]
@@ -87,6 +91,13 @@ pub struct GjsEngineContext {
 #[derive(Debug, Clone, Copy)]
 pub struct GjsOwnedString {
     pub data: *mut c_char,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GjsOwnedBytes {
+    pub data: *mut u8,
     pub len: usize,
 }
 
@@ -403,6 +414,43 @@ pub struct GjsEngineVTable {
         ctx: *mut GjsEngineContext,
         cb: GjsUnhandledRejectionCallback,
         userdata: *mut c_void,
+    ) -> GjsStatus,
+
+    pub free_bytes: unsafe extern "C" fn(bytes: GjsOwnedBytes),
+    pub value_make_uint8_array: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        bytes: *const u8,
+        len: usize,
+        out: *mut GjsValueHandle,
+    ) -> GjsStatus,
+    pub value_get_uint8_array: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        h: GjsValueHandle,
+        out_buf: *mut GjsOwnedBytes,
+    ) -> GjsStatus,
+    pub value_instanceof: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        obj: GjsValueHandle,
+        ctor: GjsValueHandle,
+        out_bool: *mut bool,
+    ) -> GjsStatus,
+    pub profiler_start: unsafe extern "C" fn(
+        rt: *mut GjsEngineRuntime,
+        title: *const c_char,
+    ) -> GjsStatus,
+    pub profiler_stop: unsafe extern "C" fn(
+        rt: *mut GjsEngineRuntime,
+        out_json: *mut GjsOwnedString,
+    ) -> GjsStatus,
+    pub debugger_eval_inspect: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        expr: *const c_char,
+        len: usize,
+        out_json: *mut GjsOwnedString,
+    ) -> GjsStatus,
+    pub debugger_get_stack: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        out_json: *mut GjsOwnedString,
     ) -> GjsStatus,
 }
 

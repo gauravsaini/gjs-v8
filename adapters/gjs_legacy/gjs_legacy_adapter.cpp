@@ -53,6 +53,10 @@ void legacy_free_string(GjsOwnedString str) {
     if (str.data) std::free(str.data);
 }
 
+void legacy_free_bytes(GjsOwnedBytes bytes) {
+    if (bytes.data) std::free(bytes.data);
+}
+
 GjsStatus legacy_runtime_create(const GjsRuntimeConfig* config, GjsEngineRuntime** out_rt) {
     if (!out_rt) return GJS_ERR_INVALID_ARG;
     auto* rt = new LegacyRuntime();
@@ -233,6 +237,13 @@ GjsStatus unsup_ctor(GjsEngineContext*, GjsValueHandle, size_t, const GjsValueHa
 GjsStatus unsup_res(GjsEngineContext*, GjsModuleResolveCallback, void*) { return GJS_OK; }
 GjsStatus unsup_prom(GjsEngineContext*, GjsValueHandle*, GjsValueHandle*, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_rej(GjsEngineContext*, GjsUnhandledRejectionCallback, void*) { return GJS_OK; }
+GjsStatus unsup_make_u8(GjsEngineContext*, const uint8_t*, size_t, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_get_u8(GjsEngineContext*, GjsValueHandle, GjsOwnedBytes*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_instanceof(GjsEngineContext*, GjsValueHandle, GjsValueHandle, bool*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_prof_start(GjsEngineRuntime*, const char*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_prof_stop(GjsEngineRuntime*, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_dbg_eval(GjsEngineContext*, const char*, size_t, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_dbg_stack(GjsEngineContext*, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
 
 const GjsEngineVTable kLegacyVTable = {
     GJS_ENGINE_ABI_VERSION,
@@ -286,6 +297,14 @@ const GjsEngineVTable kLegacyVTable = {
     unsup_prom,
     legacy_drain_microtasks,
     unsup_rej,
+    legacy_free_bytes,
+    unsup_make_u8,
+    unsup_get_u8,
+    unsup_instanceof,
+    unsup_prof_start,
+    unsup_prof_stop,
+    unsup_dbg_eval,
+    unsup_dbg_stack,
 };
 
 }  // namespace

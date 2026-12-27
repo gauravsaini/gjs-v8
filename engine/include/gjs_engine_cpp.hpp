@@ -107,6 +107,17 @@ inline std::string take_owned_string(const GjsEngineVTable* vt, GjsOwnedString s
     return out;
 }
 
+inline std::vector<uint8_t> take_owned_bytes(const GjsEngineVTable* vt, GjsOwnedBytes b) {
+    std::vector<uint8_t> out;
+    if (b.data && b.len > 0) {
+        out.assign(b.data, b.data + b.len);
+    }
+    if (b.data) {
+        vt->free_bytes(b);
+    }
+    return out;
+}
+
 inline Exception take_exception(const GjsEngineVTable* vt, GjsEngineContext* ctx) {
     Exception ex;
     GjsExceptionInfo info{};
