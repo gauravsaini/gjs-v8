@@ -1,5 +1,5 @@
 {
-  "binary": "/mnt/sdc2/gjs-v8-wt/compat-packaging/target/release/gjs-v8",
+  "binary": "/mnt/sdc2/gjs-v8/target/release/gjs-v8",
   "summary": {
     "tests": 21,
     "parity_passed": 63,
@@ -19,25 +19,25 @@
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 29.15
+          "ms": 28.94
         },
         "v8": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 37.9
+          "ms": 38.25
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 17.18
+          "ms": 17.03
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
           "stderr": "",
-          "ms": 30.95
+          "ms": 30.93
         }
       },
       "parity": {
@@ -56,25 +56,25 @@
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 30.72
+          "ms": 31.29
         },
         "v8": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 39.26
+          "ms": 39.88
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 17.45
+          "ms": 17.53
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
           "stderr": "",
-          "ms": 32.72
+          "ms": 32.23
         }
       },
       "parity": {
@@ -93,25 +93,25 @@
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 32.44
+          "ms": 29.86
         },
         "v8": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 38.6
+          "ms": 38.86
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 17.48
+          "ms": 17.36
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
           "stderr": "",
-          "ms": 32.85
+          "ms": 30.91
         }
       },
       "parity": {
@@ -136,19 +136,19 @@
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 43.74
+          "ms": 43.17
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 22.49
+          "ms": 22.5
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
           "stderr": "",
-          "ms": 37.29
+          "ms": 37.04
         }
       },
       "parity": {
@@ -167,25 +167,25 @@
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 38.4
+          "ms": 39.18
         },
         "v8": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 39.27
+          "ms": 41.06
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 18.12
+          "ms": 20.32
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
           "stderr": "",
-          "ms": 39.62
+          "ms": 39.42
         }
       },
       "parity": {
@@ -204,25 +204,25 @@
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 38.92
+          "ms": 38.87
         },
         "v8": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 43.11
+          "ms": 43.35
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 22.77
+          "ms": 23.38
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
           "stderr": "",
-          "ms": 42.01
+          "ms": 40.07
         }
       },
       "parity": {
@@ -241,25 +241,25 @@
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 40.1
+          "ms": 38.17
         },
         "v8": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 40.55
+          "ms": 39.36
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 19.53
+          "ms": 18.03
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "signals=h1:true|h2|h2\n",
           "stderr": "",
-          "ms": 40.69
+          "ms": 41.34
         }
       },
       "parity": {
@@ -278,25 +278,25 @@
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 35.04
+          "ms": 33.77
         },
         "v8": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 41.85
+          "ms": 38.57
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 18.43
+          "ms": 18.68
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
           "stderr": "",
-          "ms": 38.39
+          "ms": 37.48
         }
       },
       "parity": {
@@ -315,25 +315,25 @@
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 42.63
+          "ms": 50.94
         },
         "v8": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 49.52
+          "ms": 53.46
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 27.93
+          "ms": 30.53
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
           "stderr": "",
-          "ms": 45.41
+          "ms": 44.9
         }
       },
       "parity": {
@@ -352,25 +352,25 @@
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 52.8
+          "ms": 52.3
         },
         "v8": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 62.11
+          "ms": 55.85
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 33.52
+          "ms": 33.0
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
           "stderr": "",
-          "ms": 61.47
+          "ms": 54.5
         }
       },
       "parity": {
@@ -389,25 +389,25 @@
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 54.27
+          "ms": 52.1
         },
         "v8": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 51.47
+          "ms": 51.4
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 27.02
+          "ms": 26.34
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gc_created=200\ngc_survived=true\n",
           "stderr": "",
-          "ms": 53.84
+          "ms": 43.54
         }
       },
       "parity": {
@@ -426,25 +426,25 @@
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 39.52
+          "ms": 38.69
         },
         "v8": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 44.76
+          "ms": 41.16
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 20.65
+          "ms": 17.83
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
           "stderr": "",
-          "ms": 37.8
+          "ms": 35.22
         }
       },
       "parity": {
@@ -463,25 +463,25 @@
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 69.84
+          "ms": 70.28
         },
         "v8": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 71.78
+          "ms": 70.36
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 44.84
+          "ms": 46.35
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
           "stderr": "",
-          "ms": 67.15
+          "ms": 69.25
         }
       },
       "parity": {
@@ -500,25 +500,25 @@
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 39.97
+          "ms": 40.25
         },
         "v8": {
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 41.92
+          "ms": 42.9
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 19.46
+          "ms": 19.93
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "primitives=hello,true,world,42\nstrv=gnome+shell\ntype=s,eq=true\ndeep=gjs-v8:7:true\nrecursive=gjs-v8:7:true\nstateful=init:false|change:true|after1:true|change:false|after2:false\n",
           "stderr": "",
-          "ms": 41.96
+          "ms": 41.81
         }
       },
       "parity": {
@@ -537,25 +537,25 @@
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 40.89
+          "ms": 44.23
         },
         "v8": {
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 47.99
+          "ms": 47.47
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 23.61
+          "ms": 25.33
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "async_ok=true,u8=true,nonempty=true,localhost=true,etag=true\n",
           "stderr": "",
-          "ms": 42.63
+          "ms": 52.3
         }
       },
       "parity": {
@@ -574,25 +574,25 @@
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 41.02
+          "ms": 48.86
         },
         "v8": {
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 41.1
+          "ms": 41.49
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 18.99
+          "ms": 18.83
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gi_instanceof=true,true\nsub_instanceof=true,true\ndefaults=240,true,default-panel,0.75\ncustom=320,false,dock,0.5\nsignal_connected=true,false,events=v1\n",
           "stderr": "",
-          "ms": 43.77
+          "ms": 43.45
         }
       },
       "parity": {
@@ -611,25 +611,25 @@
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 41.85
+          "ms": 40.52
         },
         "v8": {
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 45.58
+          "ms": 45.83
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 22.66
+          "ms": 22.67
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "cairo_surface=32x32,stride=128\ncairo_png=true,cleaned=true\n",
           "stderr": "",
-          "ms": 45.27
+          "ms": 43.13
         }
       },
       "parity": {
@@ -648,25 +648,25 @@
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 31.32
+          "ms": 31.6
         },
         "v8": {
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 40.26
+          "ms": 39.06
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 17.58
+          "ms": 17.91
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "ascii=true,12,104,56,true\nmulti=true,26,true\nrocket=\ud83d\ude80,bytes=240,159,154,128\n",
           "stderr": "",
-          "ms": 31.77
+          "ms": 31.95
         }
       },
       "parity": {
@@ -685,25 +685,25 @@
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 50.78
+          "ms": 52.38
         },
         "v8": {
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 54.35
+          "ms": 55.65
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 33.05
+          "ms": 31.89
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "gio_app=rc:0,activated:true\ngtk4=major:4,widget_gtype:true\n",
           "stderr": "",
-          "ms": 52.67
+          "ms": 54.76
         }
       },
       "parity": {
@@ -722,25 +722,25 @@
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 60.73
+          "ms": 61.85
         },
         "v8": {
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 73.63
+          "ms": 76.0
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 43.26
+          "ms": 44.65
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "cycles=c1:enable,c1:disable,c2:enable,c2:disable,c3:enable,c3:disable\nstress=ext-alpha:t=3,a=3,c=3,l=0|ext-beta:t=3,a=3,c=3,l=0|ext-gamma:t=3,a=3,c=3,l=0\n",
           "stderr": "",
-          "ms": 61.04
+          "ms": 61.14
         }
       },
       "parity": {
@@ -759,25 +759,25 @@
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 59.87
+          "ms": 59.91
         },
         "v8": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 62.35
+          "ms": 63.69
         },
         "spidermonkey": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 39.95
+          "ms": 39.39
         },
         "gjs_legacy": {
           "rc": 0,
           "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
           "stderr": "",
-          "ms": 72.96
+          "ms": 66.75
         }
       },
       "parity": {
@@ -792,14 +792,14 @@
       "id": "cli_v8_profile",
       "description": "CLI --profile=<file> emits valid non-empty V8 CPU profile JSON with nodes",
       "pass": true,
-      "ms": 68.02,
-      "detail": "valid JSON with 8 nodes (2257 bytes)"
+      "ms": 68.42,
+      "detail": "valid JSON with 8 nodes (2167 bytes)"
     },
     {
       "id": "cli_v8_repl",
       "description": "CLI stdin REPL evaluates '21 * 2' -> '42' and exits cleanly on '.quit'",
       "pass": true,
-      "ms": 41.64,
+      "ms": 37.11,
       "detail": "evaluated '21 * 2' -> 42 and exited cleanly on .quit"
     }
   ]

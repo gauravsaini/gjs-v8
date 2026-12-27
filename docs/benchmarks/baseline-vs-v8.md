@@ -10,36 +10,36 @@ Measured on Ubuntu 25.10 (`x86_64`), release builds (`cargo build --release`), c
 
 | Benchmark | Metric | System GJS 1.86 | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) | GJS-V8 (`gjs-legacy`) |
 |---|---|---:|---:|---:|---:|
-| `startup_esm` | Cold ESM Startup (`wall_median_ms`) | 29.31 ms | **38.6 ms** | 18.42 ms | 34.71 ms |
-| `gi_import_esm` | ESM GI Import `GLib+GObject+Gio` (`wall_median_ms`) | 39.84 ms | **40.09 ms** | 18.85 ms | 40.84 ms |
-| `js_compute_5m` | JS 5M Integer Compute Loop (in-engine) | 6.528 ms | **5.543 ms** | 6.736 ms | 6.584 ms |
-| `json_roundtrip_10k` | JSON Parse+Stringify x10,000 (in-engine) | 9.231 ms | **17.712 ms** | 9.825 ms | 9.448 ms |
-| `gi_fn_10k` | GI `GLib.get_monotonic_time()` x10,000 | 1.838 ms | **7.834 ms** | 6.835 ms | 1.789 ms |
-| `gobject_prop_10k` | GObject Property Get+Set x10,000 | 3.346 ms | **23.932 ms** | 24.893 ms | 3.323 ms |
-| `gobject_signal_5k` | GObject Signal Emit x5,000 | 9.181 ms | **26.019 ms** | 25.995 ms | 8.793 ms |
-| `event_loop_latency` | GLib 5ms Timer Median Jitter (30 samples) | 0.168 ms | **0.171 ms** | 0.168 ms | 0.168 ms |
+| `startup_esm` | Cold ESM Startup (`wall_median_ms`) | 29.25 ms | **38.28 ms** | 17.1 ms | 29.91 ms |
+| `gi_import_esm` | ESM GI Import `GLib+GObject+Gio` (`wall_median_ms`) | 39.73 ms | **40.2 ms** | 19.12 ms | 40.55 ms |
+| `js_compute_5m` | JS 5M Integer Compute Loop (in-engine) | 6.504 ms | **5.536 ms** | 6.739 ms | 6.616 ms |
+| `json_roundtrip_10k` | JSON Parse+Stringify x10,000 (in-engine) | 8.93 ms | **15.773 ms** | 9.454 ms | 9.142 ms |
+| `gi_fn_10k` | GI `GLib.get_monotonic_time()` x10,000 | 1.816 ms | **7.503 ms** | 6.741 ms | 1.768 ms |
+| `gobject_prop_10k` | GObject Property Get+Set x10,000 | 3.32 ms | **25.011 ms** | 26.366 ms | 3.501 ms |
+| `gobject_signal_5k` | GObject Signal Emit x5,000 | 9.183 ms | **26.159 ms** | 28.188 ms | 9.009 ms |
+| `event_loop_latency` | GLib 5ms Timer Median Jitter (30 samples) | 0.1 ms | **0.171 ms** | 0.171 ms | 0.168 ms |
 
 ## 2. Resident Memory Consumption (Median Max RSS, KB)
 
 | Workload | System GJS 1.86 | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) | GJS-V8 (`gjs-legacy`) |
 |---|---:|---:|---:|---:|
-| `startup_esm` | 29,784 KB | **38,048 KB** | 22,700 KB | 29,932 KB |
-| `gi_import_esm` | 31,672 KB | **39,120 KB** | 23,996 KB | 31,832 KB |
-| `js_compute_5m` | 30,380 KB | **42,540 KB** | 24,588 KB | 30,608 KB |
-| `gobject_prop_10k` | 31,788 KB | **43,692 KB** | 25,332 KB | 31,904 KB |
+| `startup_esm` | 29,672 KB | **38,044 KB** | 22,712 KB | 29,888 KB |
+| `gi_import_esm` | 31,648 KB | **39,212 KB** | 23,948 KB | 31,904 KB |
+| `js_compute_5m` | 30,380 KB | **42,476 KB** | 24,488 KB | 30,600 KB |
+| `gobject_prop_10k` | 31,788 KB | **43,740 KB** | 25,404 KB | 31,856 KB |
 
 ## 3. Isolate Overhead, GC Pauses & 50-Cycle Stability Stress Test
 
 | Metric | GJS-V8 (`v8`) | GJS-V8 (`spidermonkey`) |
 |---|---:|---:|
-| Isolate/Runtime Create Median | **1.913 ms** | 7.667 ms |
-| Isolate/Runtime Destroy Median | **0.098 ms** | 0.65 ms |
-| RSS Before -> After 10 Isolates | 25,028 -> 33,484 KB | 9,400 -> 20,944 KB |
-| GC Pause Median (50k objs + 500 GObjects) | **4.26 ms** | 2.587 ms |
-| GC Pause Max | **4.981 ms** | 4.514 ms |
-| Heap Before -> After GC | 7,139,872 -> 734,744 B | 3,325,952 -> 327,680 B |
-| 50-Cycle GI+Signal+MainLoop+GC Stress | **291.77 ms** (0 errors) | 455.36 ms (0 errors) |
-| Stress RSS Start -> End (50 cycles) | 41,976 -> 42,140 KB | 24,720 -> 24,872 KB |
+| Isolate/Runtime Create Median | **1.937 ms** | 7.595 ms |
+| Isolate/Runtime Destroy Median | **0.1 ms** | 0.597 ms |
+| RSS Before -> After 10 Isolates | 25,160 -> 33,616 KB | 9,448 -> 21,024 KB |
+| GC Pause Median (50k objs + 500 GObjects) | **3.787 ms** | 2.543 ms |
+| GC Pause Max | **4.498 ms** | 4.734 ms |
+| Heap Before -> After GC | 7,142,592 -> 734,744 B | 3,325,952 -> 327,680 B |
+| 50-Cycle GI+Signal+MainLoop+GC Stress | **295.18 ms** (0 errors) | 462.89 ms (0 errors) |
+| Stress RSS Start -> End (50 cycles) | 41,960 -> 42,160 KB | 24,996 -> 25,116 KB |
 
 ## 4. Key Engineering Findings
 
