@@ -805,6 +805,21 @@ bool gi_bridge_find_gtype_info(uint64_t gtype, char** out_ns, char** out_name) {
             gi_base_info_unref(info);
             return true;
         }
+        /* For non-introspected concrete implementations (e.g., GLocalFile implementing GFile),
+           check implemented GInterfaces before climbing up to GObject. */
+        guint n_ifaces = 0;
+        GType* ifaces = g_type_interfaces(cur, &n_ifaces);
+        for (guint i = 0; i < n_ifaces; ++i) {
+            GIBaseInfo* iinfo = gi_repository_find_by_gtype(get_repo(), ifaces[i]);
+            if (iinfo) {
+                if (out_ns) *out_ns = g_strdup(gi_base_info_get_namespace(iinfo));
+                if (out_name) *out_name = g_strdup(gi_base_info_get_name(iinfo));
+                gi_base_info_unref(iinfo);
+                g_free(ifaces);
+                return true;
+            }
+        }
+        g_free(ifaces);
         cur = g_type_parent(cur);
     }
     return false;

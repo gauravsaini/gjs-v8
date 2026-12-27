@@ -878,6 +878,34 @@ impl GiContextState {
             let mut ret = GiBridgeVal::default();
             let mut err: *mut c_char = std::ptr::null_mut();
 
+            if ns_s == "GLib" && owner_s.as_deref() == Some("MainLoop") && fn_s == "run" {
+                // Schedule a high-priority idle callback so pending Promise microtasks
+                // (e.g., `import(...).then(() => loop.quit())` or top-level `async` calls)
+                // drain as soon as the GLib MainLoop starts running, matching GJS's
+                // PromiseJobDispatcher GSource behavior.
+                struct DrainState {
+                    ctx_weak: WeakEngineContext,
+                }
+                unsafe extern "C" fn drain_trampoline(ud: *mut c_void) -> bool {
+                    let st = &*(ud as *const DrainState);
+                    if let Some(ctx) = st.ctx_weak.upgrade() {
+                        let _ = ctx.drain_microtasks();
+                    }
+                    false
+                }
+                unsafe extern "C" fn drain_destroy(ud: *mut c_void) {
+                    if !ud.is_null() {
+                        drop(Box::from_raw(ud as *mut DrainState));
+                    }
+                }
+                let ds = Box::into_raw(Box::new(DrainState {
+                    ctx_weak: inv.ctx.downgrade(),
+                })) as *mut c_void;
+                unsafe {
+                    gi_bridge_idle_add(-100, drain_trampoline, ds, drain_destroy);
+                }
+            }
+
             let ok = unsafe {
                 gi_bridge_invoke(
                     c_ns.as_ptr(),
