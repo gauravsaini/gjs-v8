@@ -11,6 +11,10 @@ pub enum ResolvedTarget {
     BuiltinSystem,
     BuiltinGettext,
     BuiltinCairo,
+    ResourceModule {
+        canonical_uri: String,
+        resource_path: String,
+    },
     FileModule {
         canonical_uri: String,
         path: PathBuf,
@@ -80,6 +84,17 @@ pub fn resolve_specifier(
     if specifier == "cairo" {
         return Ok(ResolvedTarget::BuiltinCairo);
     }
+    if let Some(res_path) = specifier.strip_prefix("resource://") {
+        let p = normalize_path(Path::new(res_path));
+        let mut norm = p.to_string_lossy().into_owned();
+        if !norm.starts_with('/') {
+            norm.insert(0, '/');
+        }
+        return Ok(ResolvedTarget::ResourceModule {
+            canonical_uri: format!("resource://{norm}"),
+            resource_path: norm,
+        });
+    }
     if let Some(file_path) = specifier.strip_prefix("file://") {
         let p = normalize_path(Path::new(file_path));
         return Ok(ResolvedTarget::FileModule {
@@ -88,6 +103,21 @@ pub fn resolve_specifier(
         });
     }
     if specifier.starts_with("./") || specifier.starts_with("../") {
+        if let Some(ref_res) = referrer.and_then(|r| r.strip_prefix("resource://")) {
+            let base_dir = Path::new(ref_res)
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let candidate = normalize_path(&base_dir.join(specifier));
+            let mut norm = candidate.to_string_lossy().into_owned();
+            if !norm.starts_with('/') {
+                norm.insert(0, '/');
+            }
+            return Ok(ResolvedTarget::ResourceModule {
+                canonical_uri: format!("resource://{norm}"),
+                resource_path: norm,
+            });
+        }
         let base_dir = referrer
             .map(|r| r.strip_prefix("file://").unwrap_or(r))
             .map(Path::new)
@@ -172,6 +202,54 @@ mod tests {
             ResolvedTarget::FileModule {
                 canonical_uri: "file:///app/src/util.mjs".into(),
                 path: PathBuf::from("/app/src/util.mjs"),
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_gresource_absolute_and_relative() {
+        let abs = resolve_specifier(
+            None,
+            "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            abs,
+            ResolvedTarget::ResourceModule {
+                canonical_uri: "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js"
+                    .into(),
+                resource_path: "/org/gnome/Shell/Extensions/js/extensions/prefs.js".into(),
+            }
+        );
+
+        let sibling = resolve_specifier(
+            Some("resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js"),
+            "./sharedInternals.js",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            sibling,
+            ResolvedTarget::ResourceModule {
+                canonical_uri:
+                    "resource:///org/gnome/Shell/Extensions/js/extensions/sharedInternals.js".into(),
+                resource_path: "/org/gnome/Shell/Extensions/js/extensions/sharedInternals.js"
+                    .into(),
+            }
+        );
+
+        let parent = resolve_specifier(
+            Some("resource:///org/gnome/Shell/Extensions/js/extensions/sharedInternals.js"),
+            "../misc/config.js",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            parent,
+            ResolvedTarget::ResourceModule {
+                canonical_uri: "resource:///org/gnome/Shell/Extensions/js/misc/config.js".into(),
+                resource_path: "/org/gnome/Shell/Extensions/js/misc/config.js".into(),
             }
         );
     }

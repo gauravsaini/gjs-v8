@@ -239,9 +239,15 @@ impl GjsRuntimeManager {
                             "default".into(),
                             "gettext".into(),
                             "dgettext".into(),
+                            "dcgettext".into(),
                             "ngettext".into(),
+                            "dngettext".into(),
+                            "pgettext".into(),
+                            "dpgettext".into(),
                             "bindtextdomain".into(),
                             "textdomain".into(),
+                            "setlocale".into(),
+                            "LocaleCategory".into(),
                         ],
                         evaluator: Box::new(move |ctx, _| {
                             let gt = build_gettext_module(ctx)?;
@@ -249,9 +255,15 @@ impl GjsRuntimeManager {
                                 ("default".into(), gt.clone()),
                                 ("gettext".into(), gt.get_property("gettext")?),
                                 ("dgettext".into(), gt.get_property("dgettext")?),
+                                ("dcgettext".into(), gt.get_property("dcgettext")?),
                                 ("ngettext".into(), gt.get_property("ngettext")?),
+                                ("dngettext".into(), gt.get_property("dngettext")?),
+                                ("pgettext".into(), gt.get_property("pgettext")?),
+                                ("dpgettext".into(), gt.get_property("dpgettext")?),
                                 ("bindtextdomain".into(), gt.get_property("bindtextdomain")?),
                                 ("textdomain".into(), gt.get_property("textdomain")?),
+                                ("setlocale".into(), gt.get_property("setlocale")?),
+                                ("LocaleCategory".into(), gt.get_property("LocaleCategory")?),
                             ])
                         }),
                     },
@@ -277,6 +289,16 @@ impl GjsRuntimeManager {
                                 ("Context".into(), cairo.get_property("Context")?),
                             ])
                         }),
+                    },
+                    Ok(ResolvedTarget::ResourceModule {
+                        canonical_uri,
+                        resource_path,
+                    }) => match gjs_gi::lookup_gresource_utf8(&resource_path) {
+                        Ok(source) => ResolvedModuleSpec::Source {
+                            canonical_specifier: canonical_uri,
+                            source,
+                        },
+                        Err(_) => ResolvedModuleSpec::NotFound,
                     },
                     Ok(ResolvedTarget::FileModule {
                         canonical_uri,

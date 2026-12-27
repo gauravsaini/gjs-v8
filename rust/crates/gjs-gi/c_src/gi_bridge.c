@@ -1682,8 +1682,12 @@ void gi_bridge_object_list_properties(uint64_t gtype, GiBridgePropVisitor cb, vo
 }
 
 bool gi_bridge_find_gtype_info(uint64_t gtype, char** out_ns, char** out_name) {
+    /* 1. First walk concrete ancestor classes up to (excluding) GObject, so internal
+          non-introspected subclasses (e.g., GtkGizmo -> GtkWidget) resolve to their
+          concrete introspected superclass rather than an implemented GInterface
+          such as GtkAccessible or GtkBuildable. */
     GType cur = (GType)gtype;
-    while (cur != G_TYPE_INVALID && cur != 0) {
+    while (cur != G_TYPE_INVALID && cur != 0 && cur != G_TYPE_OBJECT) {
         GIBaseInfo* info = gi_repository_find_by_gtype(get_repo(), cur);
         if (info) {
             if (out_ns) *out_ns = g_strdup(gi_base_info_get_namespace(info));
@@ -1691,8 +1695,12 @@ bool gi_bridge_find_gtype_info(uint64_t gtype, char** out_ns, char** out_name) {
             gi_base_info_unref(info);
             return true;
         }
-        /* For non-introspected concrete implementations (e.g., GLocalFile implementing GFile),
-           check implemented GInterfaces before climbing up to GObject. */
+        cur = g_type_parent(cur);
+    }
+    /* 2. For direct GObject subclasses with no concrete GI superclass (e.g.,
+          GLocalFile -> GObject implementing GFile), check implemented GInterfaces. */
+    cur = (GType)gtype;
+    while (cur != G_TYPE_INVALID && cur != 0) {
         guint n_ifaces = 0;
         GType* ifaces = g_type_interfaces(cur, &n_ifaces);
         for (guint i = 0; i < n_ifaces; ++i) {
@@ -1707,6 +1715,16 @@ bool gi_bridge_find_gtype_info(uint64_t gtype, char** out_ns, char** out_name) {
         }
         g_free(ifaces);
         cur = g_type_parent(cur);
+    }
+    /* 3. Finally fall back to GObject.Object if it is a GObject. */
+    if (g_type_is_a((GType)gtype, G_TYPE_OBJECT)) {
+        GIBaseInfo* info = gi_repository_find_by_gtype(get_repo(), G_TYPE_OBJECT);
+        if (info) {
+            if (out_ns) *out_ns = g_strdup(gi_base_info_get_namespace(info));
+            if (out_name) *out_name = g_strdup(gi_base_info_get_name(info));
+            gi_base_info_unref(info);
+            return true;
+        }
     }
     return false;
 }
@@ -3102,4 +3120,36 @@ bool gi_bridge_source_remove(uint32_t source_id) {
 
 bool gi_bridge_main_context_iteration(bool may_block) {
     return g_main_context_iteration(NULL, may_block ? TRUE : FALSE) != FALSE;
+}
+
+bool gi_bridge_resources_lookup_utf8(const char* resource_path,
+                                     char** out_utf8,
+                                     size_t* out_len,
+                                     char** out_err) {
+    if (!resource_path || !out_utf8) {
+        set_err(out_err, "invalid resource_path");
+        return false;
+    }
+    *out_utf8 = NULL;
+    if (out_len) *out_len = 0;
+
+    GError* gerr = NULL;
+    GBytes* bytes = g_resources_lookup_data(resource_path, G_RESOURCE_LOOKUP_FLAGS_NONE, &gerr);
+    if (!bytes) {
+        set_err(out_err, gerr ? gerr->message : "GResource lookup failed");
+        if (gerr) g_error_free(gerr);
+        return false;
+    }
+    gsize sz = 0;
+    const void* data = g_bytes_get_data(bytes, &sz);
+    char* buf = (char*)g_malloc(sz + 1);
+    if (sz > 0 && data) {
+        memcpy(buf, data, sz);
+    }
+    buf[sz] = '\0';
+    g_bytes_unref(bytes);
+
+    *out_utf8 = buf;
+    if (out_len) *out_len = (size_t)sz;
+    return true;
 }

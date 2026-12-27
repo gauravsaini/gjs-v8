@@ -299,6 +299,12 @@ bool gi_bridge_source_set_closure(void* source, GiBridgeSourceFn cb,
 bool gi_bridge_source_remove(uint32_t source_id);
 bool gi_bridge_main_context_iteration(bool may_block);
 
+/* GResource lookup for resource:/// ES module resolution */
+bool gi_bridge_resources_lookup_utf8(const char* resource_path,
+                                     char** out_utf8,
+                                     size_t* out_len,
+                                     char** out_err);
+
 #ifdef __cplusplus
 }
 #endif

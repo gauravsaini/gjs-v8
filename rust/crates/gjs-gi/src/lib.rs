@@ -59,6 +59,26 @@ pub fn gobject_unref(ptr: *mut c_void) {
     unsafe { gi_bridge_gobject_unref(ptr) };
 }
 
+/// Lookup a registered GLib GResource path and decode its bytes as UTF-8.
+pub fn lookup_gresource_utf8(resource_path: &str) -> Result<String, String> {
+    let c_path = CString::new(resource_path)
+        .map_err(|_| format!("Invalid GResource path containing NUL: {resource_path}"))?;
+    let mut out_ptr: *mut c_char = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let ok = unsafe {
+        gi_bridge_resources_lookup_utf8(c_path.as_ptr(), &mut out_ptr, &mut out_len, &mut err_ptr)
+    };
+    if !ok {
+        return Err(unsafe { take_c_err(err_ptr) });
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len) };
+    let text = String::from_utf8(slice.to_vec())
+        .map_err(|e| format!("GResource '{resource_path}' is not valid UTF-8: {e}"));
+    unsafe { gi_bridge_free_str(out_ptr) };
+    text
+}
+
 pub fn gobject_ref_count(ptr: *mut c_void) -> u32 {
     unsafe { gi_bridge_gobject_ref_count(ptr) }
 }
@@ -3259,6 +3279,67 @@ impl GiContextState {
         })?;
         gobj.set_property("registerClass", &reg_fn)?;
 
+        // Install GNOME 45–49 GObject helpers: GObject.NotImplementedError and static-symbol
+        // metadata keys (`[GObject.GTypeName]`, `[GObject.properties]`, `[GObject.signals]`,
+        // `[GObject.interfaces]`, `[GObject.requires]`, `[GObject.GTypeFlags]`).
+        let gobj_meta_fn = ctx.eval_script(
+            r#"(function(GObject, nativeRegisterClass) {
+                class NotImplementedError extends Error {
+                    constructor(message = 'Not implemented') {
+                        super(message);
+                        this.name = 'NotImplementedError';
+                    }
+                }
+                GObject.NotImplementedError = NotImplementedError;
+
+                const symGTypeName = Symbol('GTypeName');
+                const symGTypeFlags = Symbol('GTypeFlags');
+                const symProperties = Symbol('properties');
+                const symSignals = Symbol('signals');
+                const symInterfaces = Symbol('interfaces');
+                const symRequires = Symbol('requires');
+
+                GObject.GTypeName = symGTypeName;
+                GObject.GTypeFlags = symGTypeFlags;
+                GObject.properties = symProperties;
+                GObject.signals = symSignals;
+                GObject.interfaces = symInterfaces;
+                GObject.requires = symRequires;
+
+                GObject.registerClass = function registerClass(metaOrClass, maybeClass) {
+                    let meta = null;
+                    let klass = null;
+                    if (arguments.length >= 2) {
+                        meta = metaOrClass ? Object.assign({}, metaOrClass) : {};
+                        klass = maybeClass;
+                    } else {
+                        klass = metaOrClass;
+                    }
+                    if (klass && (typeof klass === 'function' || typeof klass === 'object')) {
+                        const hasSymMeta =
+                            klass[symGTypeName] !== undefined ||
+                            klass[symProperties] !== undefined ||
+                            klass[symSignals] !== undefined ||
+                            klass[symInterfaces] !== undefined;
+                        if (hasSymMeta) {
+                            if (!meta) meta = {};
+                            if (meta.GTypeName === undefined && klass[symGTypeName] !== undefined)
+                                meta.GTypeName = klass[symGTypeName];
+                            if (meta.Properties === undefined && klass[symProperties] !== undefined)
+                                meta.Properties = klass[symProperties];
+                            if (meta.Signals === undefined && klass[symSignals] !== undefined)
+                                meta.Signals = klass[symSignals];
+                            if (meta.Implements === undefined && klass[symInterfaces] !== undefined)
+                                meta.Implements = klass[symInterfaces];
+                        }
+                    }
+                    return meta ? nativeRegisterClass(meta, klass) : nativeRegisterClass(klass);
+                };
+            })"#,
+            "<gi-gobject-meta>",
+        )?;
+        let _ = ctx.call(&gobj_meta_fn, None, &[gobj, &reg_fn])?;
+
         Ok(())
     }
 
@@ -3667,6 +3748,15 @@ impl GiContextState {
                     };
                     bv.len = bytes.len();
                     Ok((bv, BridgeKeeper::Bytes(bytes)))
+                } else if let Ok(gt) = v.get_property("$gtype") {
+                    if matches!(gt.kind(), GjsValueKind::Int32 | GjsValueKind::Double) {
+                        bv.tag = GiBridgeValTag::Uint64;
+                        bv.u64_val = gt.as_f64()? as u64;
+                        Ok((bv, BridgeKeeper::None))
+                    } else {
+                        bv.tag = GiBridgeValTag::Null;
+                        Ok((bv, BridgeKeeper::None))
+                    }
                 } else {
                     bv.tag = GiBridgeValTag::Null;
                     Ok((bv, BridgeKeeper::None))

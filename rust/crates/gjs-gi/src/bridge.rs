@@ -440,6 +440,12 @@ extern "C" {
     ) -> bool;
     pub fn gi_bridge_source_remove(source_id: u32) -> bool;
     pub fn gi_bridge_main_context_iteration(may_block: bool) -> bool;
+    pub fn gi_bridge_resources_lookup_utf8(
+        resource_path: *const c_char,
+        out_utf8: *mut *mut c_char,
+        out_len: *mut usize,
+        out_err: *mut *mut c_char,
+    ) -> bool;
 }
 
 pub unsafe fn take_c_err(err_ptr: *mut c_char) -> String {
