@@ -1,0 +1,523 @@
+{
+  "binary": "/mnt/sdc2/gjs-v8/target/debug/gjs-v8",
+  "tests": [
+    {
+      "id": "01_core_js",
+      "file": "tests/compat/01_core_js.mjs",
+      "module": true,
+      "description": "Core ECMAScript & built-in types",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
+          "stderr": "",
+          "ms": 29.05
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
+          "stderr": "",
+          "ms": 30.33
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
+          "stderr": "",
+          "ms": 16.95
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "fib=0,1,1,2,3,5,8\nproxy=20,-1\nmap=mapped,42\nbig=12345678901234567900\nta=10\nre=v8:2026\njson={\"ok\":true,\"seq\":\"0,1,1,2,3,5,8\",\"big\":\"12345678901234567900\"}\n",
+          "stderr": "",
+          "ms": 33.8
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "02_esm_modules",
+      "file": "tests/compat/02_esm_modules.mjs",
+      "module": true,
+      "description": "ES module static, re-export, import.meta & dynamic import",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
+          "stderr": "",
+          "ms": 31.82
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
+          "stderr": "",
+          "ms": 46.5
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
+          "stderr": "",
+          "ms": 27.81
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "combine=A+B\nsingleton=1,2\nlabels=esm-helper,reexported\nmeta_ends_ok=true\ndyn_singleton=3,esm-helper\n",
+          "stderr": "",
+          "ms": 33.26
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "03_gi_glib_esm",
+      "file": "tests/compat/03_gi_glib_esm.mjs",
+      "module": true,
+      "description": "GI GLib versioned import, constants, enums, functions, boxed",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
+          "stderr": "",
+          "ms": 32.1
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
+          "stderr": "",
+          "ms": 45.92
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
+          "stderr": "",
+          "ms": 29.99
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "ver=2.86\nprio=0,-100\nsource_flags=true,false\nenum_io=1\nbasename=gjs-v8\ndirname=/usr/local/bin\nmono_ok=true\nuuid_len=36\nloop_running=false\n",
+          "stderr": "",
+          "ms": 38.7
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "03_legacy_script",
+      "file": "tests/m1/m1_legacy.js",
+      "module": false,
+      "description": "Legacy imports.gi.GLib script mode",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
+          "stderr": "",
+          "ms": 37.29
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
+          "stderr": "",
+          "ms": 51.37
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
+          "stderr": "",
+          "ms": 31.2
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "legacy_glib=2.86\nlegacy_timer=ok\nLEGACY_COMPLETE\n",
+          "stderr": "",
+          "ms": 40.71
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "04_gobject_properties",
+      "file": "tests/compat/04_gobject_properties.mjs",
+      "module": true,
+      "description": "GObject properties, constructor bag, notify::prop",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
+          "stderr": "",
+          "ms": 41.13
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
+          "stderr": "",
+          "ms": 103.82
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
+          "stderr": "",
+          "ms": 52.93
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "init=export-pdf,true\nfinal=false\nnotifies=false,true\n",
+          "stderr": "",
+          "ms": 40.84
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "05_gobject_methods_and_errors",
+      "file": "tests/compat/05_gobject_methods_and_errors.mjs",
+      "module": true,
+      "description": "GObject methods, static ctors, GError translation",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
+          "stderr": "",
+          "ms": 41.38
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
+          "stderr": "",
+          "ms": 113.76
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
+          "stderr": "",
+          "ms": 62.57
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "path=/etc/hosts\nbasename=hosts\nexists=true\nmissing_exists=false\ngerror_caught=true\n",
+          "stderr": "",
+          "ms": 39.71
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "06_gobject_signals",
+      "file": "tests/compat/06_gobject_signals.mjs",
+      "module": true,
+      "description": "GObject signal connect, emit, disconnect",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "signals=h1:true|h2|h2\n",
+          "stderr": "",
+          "ms": 39.53
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "signals=h1:true|h2|h2\n",
+          "stderr": "",
+          "ms": 84.72
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "signals=h1:true|h2|h2\n",
+          "stderr": "",
+          "ms": 48.72
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "signals=h1:true|h2|h2\n",
+          "stderr": "",
+          "ms": 39.15
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "07_gobject_subclassing",
+      "file": "tests/compat/07_gobject_subclassing.mjs",
+      "module": true,
+      "description": "GObject.registerClass custom GType, properties & signals",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
+          "stderr": "",
+          "ms": 34.84
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
+          "stderr": "",
+          "ms": 36.51
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
+          "stderr": "",
+          "ms": 20.2
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "state=active,12\ntrace=label:active|updated:7|updated:12\n",
+          "stderr": "",
+          "ms": 35.83
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "08_promises_and_async",
+      "file": "tests/compat/08_promises_and_async.mjs",
+      "module": true,
+      "description": "Promises, async/await & GLib microtask ordering",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
+          "stderr": "",
+          "ms": 43.26
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
+          "stderr": "",
+          "ms": 56.64
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
+          "stderr": "",
+          "ms": 38.64
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "async_order=start,micro1,timer:A,timer:B,all:A1+B2,caught:expected-reject\n",
+          "stderr": "",
+          "ms": 42.5
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "09_timers_and_mainloop",
+      "file": "tests/compat/09_timers_and_mainloop.mjs",
+      "module": true,
+      "description": "GLib timers, idle_add, source_remove, setTimeout/clearTimeout",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
+          "stderr": "",
+          "ms": 53.86
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
+          "stderr": "",
+          "ms": 60.93
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
+          "stderr": "",
+          "ms": 40.86
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "has_idle=true\nhas_setTimeout=true\nhas_repeats=true\nno_cancelled=true\n",
+          "stderr": "",
+          "ms": 51.37
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "10_gc_and_finalization",
+      "file": "tests/compat/10_gc_and_finalization.mjs",
+      "module": true,
+      "description": "GC & GObject wrapper finalization under allocation pressure",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "gc_created=200\ngc_survived=true\n",
+          "stderr": "",
+          "ms": 41.8
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "gc_created=200\ngc_survived=true\n",
+          "stderr": "",
+          "ms": 108.69
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "gc_created=200\ngc_survived=true\n",
+          "stderr": "",
+          "ms": 62.7
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "gc_created=200\ngc_survived=true\n",
+          "stderr": "",
+          "ms": 42.36
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "11_errors_and_stacktraces",
+      "file": "tests/compat/11_errors_and_stacktraces.mjs",
+      "module": true,
+      "description": "Error subclasses & stack trace frames",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
+          "stderr": "",
+          "ms": 28.52
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
+          "stderr": "",
+          "ms": 27.62
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
+          "stderr": "",
+          "ms": 15.97
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "error=TypeError:bad-argument\nframes=true,true\n",
+          "stderr": "",
+          "ms": 28.92
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "12_gnome_shell_extension_sim",
+      "file": "tests/compat/12_gnome_shell_extension_sim.mjs",
+      "module": true,
+      "description": "GNOME Shell 45+ ESM Extension lifecycle simulation",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
+          "stderr": "",
+          "ms": 66.98
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
+          "stderr": "",
+          "ms": 137.66
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
+          "stderr": "",
+          "ms": 92.43
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "shell_ext=enable:demo@gjs-v8.gnome.org|toggled:true|disable:demo@gjs-v8.gnome.org\n",
+          "stderr": "",
+          "ms": 66.58
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    },
+    {
+      "id": "m1_smoke",
+      "file": "tests/m1/m1_smoke.mjs",
+      "module": true,
+      "description": "Initial Milestone M1 end-to-end smoke test",
+      "runs": {
+        "system_gjs": {
+          "rc": 0,
+          "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
+          "stderr": "",
+          "ms": 61.47
+        },
+        "v8": {
+          "rc": 0,
+          "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
+          "stderr": "",
+          "ms": 122.01
+        },
+        "spidermonkey": {
+          "rc": 0,
+          "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
+          "stderr": "",
+          "ms": 80.08
+        },
+        "gjs_legacy": {
+          "rc": 0,
+          "stdout": "Hello GJS-V8 M1 (GLib 2.86)\nsignal:notify::enabled -> false\nnotified_count=1\ncallback:idle_add\ncallback:timeout_add tick=1\ncallback:timeout_add tick=2\nM1_COMPLETE\n",
+          "stderr": "",
+          "ms": 62.27
+        }
+      },
+      "parity": {
+        "v8": true,
+        "spidermonkey": true,
+        "gjs_legacy": true
+      }
+    }
+  ]
+}
