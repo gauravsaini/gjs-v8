@@ -1,6 +1,6 @@
 # GJS-V8 Live GNOME Shell 49 Readiness Validation Report
 
-Generated: `2026-12-27 17:07:52 AEDT`
+Generated: `2026-12-27 17:16:33 AEDT`
 
 ## 1. Reference Environment
 
@@ -20,10 +20,10 @@ All tests run non-destructively with `GSETTINGS_BACKEND=memory`, `GDK_BACKEND=x1
 
 | Check | Description | `/usr/bin/gjs` 1.86 | `gjs-v8` (V8) | `gjs-v8` (SpiderMonkey) | Notes |
 |---|---|---|---|---|---|
-| `Shell-1a` | Meta/Clutter/Cogl/Mtk/Shell/St-17 typelibs, enums, classes & subclasses | **PASS** (118.3 ms) | **FAIL** (178.2 ms) | **FAIL** (139.9 ms) | v8: `line 13: expected 'MTK_RECT_DICT=10,20,300,400' got 'MTK_RECT_DICT=0,0,0,0'`; spidermonkey: `line 13: expected 'MTK_RECT_DICT=10,20,300,400' got 'MTK_RECT_DICT=0,0,0,0'` |
-| `Shell-1b` | Headless Mutter 17 MetaContext + real St.Label & St.BoxLayout | **PASS** (196.3 ms) | **PASS** (236.0 ms) | **PASS** (221.9 ms) | Exact oracle parity |
-| `Shell-2a` | Real org.gnome.Extensions.{src,data}.gresource & GTK4 ExtensionRow | **PASS** (251.7 ms) | **PASS** (276.5 ms) | **PASS** (243.0 ms) | Exact oracle parity |
-| `Shell-2b` | Real libshell-17.so core JS (params, signalTracker, extensionUtils, Extension) | **PASS** (45.8 ms) | **PASS** (52.8 ms) | **PASS** (30.8 ms) | Exact oracle parity |
+| `Shell-1a` | Meta/Clutter/Cogl/Mtk/Shell/St-17 typelibs, enums, classes & subclasses | **PASS** (120.8 ms) | **FAIL** (184.5 ms) | **FAIL** (129.5 ms) | v8: `line 13: expected 'MTK_RECT_DICT=10,20,300,400' got 'MTK_RECT_DICT=0,0,0,0'`; spidermonkey: `line 13: expected 'MTK_RECT_DICT=10,20,300,400' got 'MTK_RECT_DICT=0,0,0,0'` |
+| `Shell-1b` | Headless Mutter 17 MetaContext + real St.Label & St.BoxLayout | **PASS** (192.7 ms) | **PASS** (228.1 ms) | **PASS** (194.3 ms) | Exact oracle parity |
+| `Shell-2a` | Real org.gnome.Extensions.{src,data}.gresource & GTK4 ExtensionRow | **PASS** (252.8 ms) | **PASS** (288.1 ms) | **PASS** (253.0 ms) | Exact oracle parity |
+| `Shell-2b` | Real libshell-17.so core JS (params, signalTracker, extensionUtils, Extension) | **PASS** (54.8 ms) | **PASS** (59.5 ms) | **PASS** (30.7 ms) | Exact oracle parity |
 
 ## 3. Shell-3 — All 20 Real Installed GNOME 49 `extension.js` Files
 
@@ -41,18 +41,18 @@ All tests run non-destructively with `GSETTINGS_BACKEND=memory`, `GDK_BACKEND=x1
 | `blur-my-shell@aunetx` | user | **LOAD_ONLY** | **FAIL** | **FAIL** | V8: `Uncaught exception: TypeError: Cannot read properties of undefined (reading 'tweener')`; SM: `Uncaught exception: file:///home/gsai/.local/share/gnome-shell/extensions/blur-my-shell@aunetx/components/appfolders.js:9: can't access property "twee` |
 | `caffeine@patapon.info` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 | `clipboard-indicator@tudmotu.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
-| `compiz-alike-magic-lamp-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (137.0ms) |
-| `compiz-windows-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (143.0ms) |
+| `compiz-alike-magic-lamp-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (148.4ms) |
+| `compiz-windows-effect@hermes83.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (150.6ms) |
 | `dash2dock-lite@icedman.github.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot set properties of undefined (setting 'reactive')) |
 | `focused-window-dbus@flexagoon.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGSEGV (rc=139)) |
 | `freon@UshakovVasilii_Github.yahoo.com` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (loaded; enable() SIGABRT (rc=134)) |
 | `gnome-ui-tune@itstime.tech` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of null (reading 'ease')) |
 | `just-perfection-desktop@just-perfection` | user | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: bannerBin.get_y_align is not a function) |
 | `keylightd-control@jmylchreest.github.io` | user | **FAIL** | **LOAD_ONLY** | **LOAD_ONLY** | V8: `loaded; enable() SIGSEGV (rc=139)`; SM: `loaded; enable() SIGSEGV (rc=139)` |
-| `notification-configurator@exposedcat` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (142.5ms) |
+| `notification-configurator@exposedcat` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (149.9ms) |
 | `space-bar@luchrioh` | user | **FAIL** | **LOAD_ONLY** | **LOAD_ONLY** | V8: `loaded; enable() SIGSEGV (rc=139)`; SM: `loaded; enable() SIGSEGV (rc=139)` |
-| `super-key@tommimon.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (131.2ms) |
-| `user-theme@gnome-shell-extensions.gcampax.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (132.6ms) |
+| `super-key@tommimon.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (152.4ms) |
+| `user-theme@gnome-shell-extensions.gcampax.github.com` | user | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | **LIFECYCLE_PASS** | Parity (137.5ms) |
 | `snapd-prompting@canonical.com` | system | **LOAD_ONLY** | **LOAD_ONLY** | **LOAD_ONLY** | Parity (TypeError: Cannot read properties of undefined (reading 'gobject_prototype_symbol')) |
 
 ## 4. Shell-4 — Real Ubuntu GNOME Shell 49 `nm -D -u` `gjs_*` Symbol Audit
