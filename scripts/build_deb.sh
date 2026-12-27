@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.2.0"
+VERSION="0.3.0"
 DEB_REV="1"
 ARCH="$(dpkg --print-architecture)"
 STAGE="${ROOT}/dist-stage"
@@ -15,6 +15,7 @@ DEV_DEB="${STAGE}/gjs-v8-dev_${VERSION}_${ARCH}.deb"
 REQUIRED_FILES=(
     "${ROOT}/target/release/gjs-v8"
     "${ROOT}/target/release/libgjs_v8_embed.so"
+    "${ROOT}/build/adapters/libgjs_v8_compat.so"
     "${ROOT}/build/adapters/libgjs_adapter_v8.so"
     "${ROOT}/build/adapters/libgjs_adapter_spidermonkey.so"
     "${ROOT}/build/adapters/libgjs_adapter_gjs_legacy.so"
@@ -27,7 +28,7 @@ REQUIRED_FILES=(
 for f in "${REQUIRED_FILES[@]}"; do
     if [[ ! -f "${f}" ]]; then
         echo "ERROR: Missing build artifact: ${f}" >&2
-        echo "Build C++ adapters (cmake --build build) and Rust release (cargo build --release --workspace) first." >&2
+        echo "Build C++ adapters (cmake --build build), Rust release (cargo build --release --workspace), and compat shim (bash adapters/gjs_compat_shim/build_shim.sh) first." >&2
         exit 1
     fi
 done
@@ -46,6 +47,7 @@ install -d -m 0755 "${RUNTIME_PKG_DIR}" \
 
 install -m 0755 "${ROOT}/target/release/gjs-v8" "${RUNTIME_PKG_DIR}/usr/bin/gjs-v8"
 install -m 0755 "${ROOT}/target/release/libgjs_v8_embed.so" "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/libgjs_v8_embed.so"
+install -m 0755 "${ROOT}/build/adapters/libgjs_v8_compat.so" "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/libgjs_v8_compat.so"
 install -m 0755 "${ROOT}/build/adapters/libgjs_adapter_v8.so" "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/adapters/"
 install -m 0755 "${ROOT}/build/adapters/libgjs_adapter_spidermonkey.so" "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/adapters/"
 install -m 0755 "${ROOT}/build/adapters/libgjs_adapter_gjs_legacy.so" "${RUNTIME_PKG_DIR}/usr/lib/gjs-v8/adapters/"
@@ -64,8 +66,10 @@ Homepage: https://github.com/gauravsaini/gjs-v8
 Description: Engine-neutral GNOME GJS runtime with pluggable V8 and SpiderMonkey backends
  Incremental compatibility layer enabling GNOME JavaScript applications and
  GNOME Shell extensions to execute on Google V8 while retaining SpiderMonkey
- and legacy libgjs adapters as runtime fallbacks. Includes the gjs-v8 CLI,
- pluggable engine adapters, and libgjs_v8_embed.so.
+ and legacy libgjs adapters as runtime fallbacks. Includes the gjs-v8 CLI
+ (ABI v3 V8 Fast API, Chrome DevTools JSON and Sysprof .syscap profiling,
+ CDP --inspect/--inspect-stdio, and REPL), pluggable engine adapters,
+ libgjs_v8_embed.so, and drop-in GjsContext shim libgjs_v8_compat.so.
 EOF
 
 # 2. Development package: gjs-v8-dev
@@ -95,7 +99,7 @@ Depends: gjs-v8 (= ${VERSION}-${DEB_REV})
 Maintainer: GJS-V8 Maintainers <dev@gjs-v8.local>
 Homepage: https://github.com/gauravsaini/gjs-v8
 Description: Development headers and pkg-config metadata for gjs-v8 and libgjs_v8_embed
- Contains the engine-neutral C11 ABI header (gjs_engine_abi.h), C++17 RAII
+ Contains the engine-neutral C11 ABI v3 header (gjs_engine_abi.h), C++17 RAII
  wrapper (gjs_engine_cpp.hpp), C11 embedder API header (gjs_v8_embed.h), and
  pkg-config metadata for embedding gjs-v8 or building custom JS engine adapters.
 EOF

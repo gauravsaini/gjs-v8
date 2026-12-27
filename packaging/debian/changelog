@@ -1,3 +1,21 @@
+gjs-v8 (0.3.0-1) unstable; urgency=medium
+
+  * Upgrade engine C11 ABI to v3 with V8 Fast API (v8::CFunction) JIT inlining,
+    zero-handle primitive property/method fast paths, and real v8_inspector
+    Chrome DevTools Protocol (CDP) integration.
+  * Add live GTK 4 widget support (GInitiallyUnowned floating ref handling,
+    Gtk.Box/Label/Button subclassing), real Gio.DBus.session/system RPC,
+    GObject.bind_property, connectObject/disconnectObject, and legacy
+    imports.signals/mainloop/lang/package compatibility modules.
+  * Add real binary Sysprof .syscap capture output (--profile=*.syscap via
+    sysprof-capture-4), CDP inspector CLI modes (--inspect-stdio, --inspect),
+    and the drop-in GjsContext C/GObject shim library (libgjs_v8_compat.so).
+  * Expand cross-engine compatibility suite to 25 tests (75 parity checks +
+    4 CLI smoke checks) and add real unmodified upstream GNOME GJS 1.86.0
+    Jasmine test suite runner.
+
+ -- GJS-V8 Maintainers <dev@gjs-v8.local>  Sun, 27 Dec 2026 16:00:00 +1100
+
 gjs-v8 (0.2.0-1) unstable; urgency=medium
 
   * Upgrade engine C11 ABI to v2 (Uint8Array, instanceof, CPU profiler,

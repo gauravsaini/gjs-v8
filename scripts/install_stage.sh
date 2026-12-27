@@ -17,6 +17,7 @@ install -d "${PREFIX}/bin" \
 
 install -m 0755 "${ROOT}/target/release/gjs-v8" "${PREFIX}/bin/gjs-v8"
 install -m 0755 "${ROOT}/target/release/libgjs_v8_embed.so" "${PREFIX}/lib/gjs-v8/libgjs_v8_embed.so"
+install -m 0755 "${ROOT}/build/adapters/libgjs_v8_compat.so" "${PREFIX}/lib/gjs-v8/libgjs_v8_compat.so"
 install -m 0755 "${ROOT}/build/adapters/libgjs_adapter_v8.so" "${PREFIX}/lib/gjs-v8/adapters/"
 install -m 0755 "${ROOT}/build/adapters/libgjs_adapter_spidermonkey.so" "${PREFIX}/lib/gjs-v8/adapters/"
 install -m 0755 "${ROOT}/build/adapters/libgjs_adapter_gjs_legacy.so" "${PREFIX}/lib/gjs-v8/adapters/"
