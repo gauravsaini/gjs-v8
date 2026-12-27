@@ -1,0 +1,1437 @@
+//! Safe, engine-neutral Rust bindings over `engine/include/gjs_engine_abi.h`.
+//!
+//! Dynamically loads C++ engine adapters (`libgjs_adapter_v8.so`,
+//! `libgjs_adapter_spidermonkey.so`, `libgjs_adapter_gjs_legacy.so`) via
+//! `dlopen(..., RTLD_NOW | RTLD_LOCAL)` so engines remain strictly isolated.
+
+pub mod raw;
+
+use raw::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr, CString};
+use std::fmt;
+use std::os::raw::{c_char, c_int};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::{Mutex, OnceLock};
+
+const RTLD_NOW: c_int = 0x00002;
+const RTLD_LOCAL: c_int = 0x00000;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineInfo {
+    pub abi_version: u32,
+    pub kind: GjsEngineKind,
+    pub caps: u32,
+    pub engine_name: String,
+    pub engine_version: String,
+}
+
+impl EngineInfo {
+    pub fn has_value_api(&self) -> bool {
+        (self.caps & GJS_CAP_VALUE_API) != 0
+    }
+    pub fn has_native_gjs_builtins(&self) -> bool {
+        (self.caps & GJS_CAP_NATIVE_GJS_BUILTINS) != 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JsException {
+    pub message: String,
+    pub stack: String,
+    pub filename: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl fmt::Display for JsException {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.filename.is_empty() && self.line > 0 {
+            write!(f, "{}:{}: {}", self.filename, self.line, self.message)?;
+        } else {
+            write!(f, "{}", self.message)?;
+        }
+        if !self.stack.is_empty() {
+            write!(f, "\n{}", self.stack)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineError {
+    AdapterLoad(String),
+    AbiMismatch { expected: u32, found: u32 },
+    Status(GjsStatus, String),
+    CrossEngine(String),
+    Exception(JsException),
+    Unsupported(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::AdapterLoad(s) => write!(f, "adapter load error: {s}"),
+            EngineError::AbiMismatch { expected, found } => {
+                write!(f, "ABI version mismatch: expected {expected}, found {found}")
+            }
+            EngineError::Status(st, msg) => write!(f, "engine status {:?}: {msg}", st),
+            EngineError::CrossEngine(msg) => write!(f, "cross-engine boundary violation: {msg}"),
+            EngineError::Exception(ex) => write!(f, "{ex}"),
+            EngineError::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+pub type EngineResult<T> = Result<T, EngineError>;
+
+/// Loaded engine adapter vtable cached for process lifetime (never `dlclose`d so
+/// V8 platform / SpiderMonkey atexit hooks remain valid).
+pub struct AdapterLibrary {
+    _dl_handle: *mut c_void,
+    vtable: &'static GjsEngineVTable,
+    path: PathBuf,
+}
+
+unsafe impl Send for AdapterLibrary {}
+unsafe impl Sync for AdapterLibrary {}
+
+static ADAPTER_CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static AdapterLibrary>>> = OnceLock::new();
+
+impl AdapterLibrary {
+    pub fn load(path: impl AsRef<Path>) -> EngineResult<&'static AdapterLibrary> {
+        let canonical = std::fs::canonicalize(path.as_ref())
+            .unwrap_or_else(|_| path.as_ref().to_path_buf());
+        let cache = ADAPTER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap();
+        if let Some(&existing) = guard.get(&canonical) {
+            return Ok(existing);
+        }
+
+        let c_path = CString::new(canonical.to_string_lossy().as_bytes())
+            .map_err(|_| EngineError::AdapterLoad("invalid adapter path".into()))?;
+        let dl_handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if dl_handle.is_null() {
+            let err = unsafe {
+                let p = dlerror();
+                if p.is_null() {
+                    "unknown dlopen error".to_string()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            return Err(EngineError::AdapterLoad(format!(
+                "dlopen({}) failed: {}",
+                canonical.display(),
+                err
+            )));
+        }
+
+        let sym_name = CString::new("gjs_engine_adapter_vtable").unwrap();
+        let sym = unsafe { dlsym(dl_handle, sym_name.as_ptr()) };
+        if sym.is_null() {
+            return Err(EngineError::AdapterLoad(format!(
+                "symbol gjs_engine_adapter_vtable missing in {}",
+                canonical.display()
+            )));
+        }
+
+        let entry: GjsEngineAdapterEntryFn = unsafe { std::mem::transmute(sym) };
+        let vtable_ptr = unsafe { entry() };
+        if vtable_ptr.is_null() {
+            return Err(EngineError::AdapterLoad("adapter returned null vtable".into()));
+        }
+        let vtable: &'static GjsEngineVTable = unsafe { &*vtable_ptr };
+        if vtable.abi_version != GJS_ENGINE_ABI_VERSION {
+            return Err(EngineError::AbiMismatch {
+                expected: GJS_ENGINE_ABI_VERSION,
+                found: vtable.abi_version,
+            });
+        }
+
+        let leaked: &'static AdapterLibrary = Box::leak(Box::new(AdapterLibrary {
+            _dl_handle: dl_handle,
+            vtable,
+            path: canonical.clone(),
+        }));
+        guard.insert(canonical, leaked);
+        Ok(leaked)
+    }
+
+    pub fn vtable(&self) -> &'static GjsEngineVTable {
+        self.vtable
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn info(&self) -> EngineInfo {
+        let mut raw_info = GjsEngineInfo {
+            abi_version: 0,
+            kind: GjsEngineKind::Unknown,
+            caps: 0,
+            engine_name: std::ptr::null(),
+            engine_version: std::ptr::null(),
+        };
+        unsafe { (self.vtable.get_engine_info)(&mut raw_info) };
+        let name = if raw_info.engine_name.is_null() {
+            "unknown".into()
+        } else {
+            unsafe { CStr::from_ptr(raw_info.engine_name).to_string_lossy().into_owned() }
+        };
+        let version = if raw_info.engine_version.is_null() {
+            "unknown".into()
+        } else {
+            unsafe { CStr::from_ptr(raw_info.engine_version).to_string_lossy().into_owned() }
+        };
+        EngineInfo {
+            abi_version: raw_info.abi_version,
+            kind: raw_info.kind,
+            caps: raw_info.caps,
+            engine_name: name,
+            engine_version: version,
+        }
+    }
+}
+
+struct RuntimeInner {
+    adapter: &'static AdapterLibrary,
+    raw: *mut GjsEngineRuntime,
+}
+
+impl Drop for RuntimeInner {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { (self.adapter.vtable().runtime_destroy)(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct EngineRuntime {
+    inner: Rc<RuntimeInner>,
+}
+
+impl EngineRuntime {
+    pub fn new(
+        adapter: &'static AdapterLibrary,
+        max_heap_bytes: usize,
+        enable_diagnostics: bool,
+    ) -> EngineResult<Self> {
+        let cfg = GjsRuntimeConfig {
+            max_heap_bytes,
+            enable_diagnostics,
+        };
+        let mut raw_rt: *mut GjsEngineRuntime = std::ptr::null_mut();
+        let st = unsafe { (adapter.vtable().runtime_create)(&cfg, &mut raw_rt) };
+        if st != GjsStatus::Ok || raw_rt.is_null() {
+            return Err(EngineError::Status(st, "runtime_create failed".into()));
+        }
+        Ok(Self {
+            inner: Rc::new(RuntimeInner {
+                adapter,
+                raw: raw_rt,
+            }),
+        })
+    }
+
+    pub fn info(&self) -> EngineInfo {
+        self.inner.adapter.info()
+    }
+
+    pub fn adapter(&self) -> &'static AdapterLibrary {
+        self.inner.adapter
+    }
+
+    pub fn gc(&self, full: bool) -> EngineResult<()> {
+        let st = unsafe { (self.inner.adapter.vtable().runtime_gc)(self.inner.raw, full) };
+        if st != GjsStatus::Ok {
+            return Err(EngineError::Status(st, "runtime_gc failed".into()));
+        }
+        Ok(())
+    }
+
+    pub fn memory_stats(&self) -> EngineResult<GjsMemoryStats> {
+        let mut stats = GjsMemoryStats::default();
+        let st =
+            unsafe { (self.inner.adapter.vtable().runtime_memory_stats)(self.inner.raw, &mut stats) };
+        if st != GjsStatus::Ok {
+            return Err(EngineError::Status(st, "runtime_memory_stats failed".into()));
+        }
+        Ok(stats)
+    }
+
+    pub fn create_context(&self) -> EngineResult<EngineContext> {
+        let mut raw_ctx: *mut GjsEngineContext = std::ptr::null_mut();
+        let st = unsafe {
+            (self.inner.adapter.vtable().context_create)(self.inner.raw, &mut raw_ctx)
+        };
+        if st != GjsStatus::Ok || raw_ctx.is_null() {
+            return Err(EngineError::Status(st, "context_create failed".into()));
+        }
+        let inner = Rc::new(ContextInner {
+            runtime: self.inner.clone(),
+            raw: raw_ctx,
+            alive: Cell::new(true),
+            resolver_box: RefCell::new(None),
+            rejection_box: RefCell::new(None),
+        });
+        Ok(EngineContext { inner })
+    }
+}
+
+pub enum ResolvedModuleSpec {
+    NotFound,
+    Source {
+        canonical_specifier: String,
+        source: String,
+    },
+    Synthetic {
+        canonical_specifier: String,
+        export_names: Vec<String>,
+        evaluator: Box<dyn Fn(&EngineContext, &str) -> EngineResult<Vec<(String, JsValue)>>>,
+    },
+}
+
+type ModuleResolverFn = Box<dyn Fn(&EngineContext, Option<&str>, &str) -> ResolvedModuleSpec>;
+type RejectionHookFn = Box<dyn Fn(&EngineContext, JsValue, JsValue, bool)>;
+
+struct ModuleResolverState {
+    ctx_weak: Weak<ContextInner>,
+    resolver: ModuleResolverFn,
+    synthetic_evaluators: RefCell<Vec<Box<SyntheticEvalState>>>,
+}
+
+struct SyntheticEvalState {
+    ctx_weak: Weak<ContextInner>,
+    evaluator: Box<dyn Fn(&EngineContext, &str) -> EngineResult<Vec<(String, JsValue)>>>,
+}
+
+struct RejectionHookState {
+    ctx_weak: Weak<ContextInner>,
+    hook: RejectionHookFn,
+}
+
+struct ContextInner {
+    runtime: Rc<RuntimeInner>,
+    raw: *mut GjsEngineContext,
+    alive: Cell<bool>,
+    resolver_box: RefCell<Option<Box<ModuleResolverState>>>,
+    rejection_box: RefCell<Option<Box<RejectionHookState>>>,
+}
+
+impl Drop for ContextInner {
+    fn drop(&mut self) {
+        self.alive.set(false);
+        if !self.raw.is_null() {
+            unsafe { (self.runtime.adapter.vtable().context_destroy)(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+        self.resolver_box.borrow_mut().take();
+        self.rejection_box.borrow_mut().take();
+    }
+}
+
+#[derive(Clone)]
+pub struct EngineContext {
+    inner: Rc<ContextInner>,
+}
+
+#[derive(Clone)]
+pub struct WeakEngineContext {
+    inner: Weak<ContextInner>,
+}
+
+impl WeakEngineContext {
+    pub fn upgrade(&self) -> Option<EngineContext> {
+        self.inner.upgrade().map(|inner| EngineContext { inner })
+    }
+}
+
+fn take_owned_string(vt: &GjsEngineVTable, s: GjsOwnedString) -> String {
+    if s.data.is_null() {
+        return String::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(s.data as *const u8, s.len) };
+    let out = String::from_utf8_lossy(slice).into_owned();
+    unsafe { (vt.free_string)(s) };
+    out
+}
+
+pub struct CallbackInvocation<'a> {
+    pub ctx: &'a EngineContext,
+    pub this_val: JsValue,
+    pub args: Vec<JsValue>,
+    pub is_construct: bool,
+}
+
+struct RustCallbackState {
+    ctx_weak: Weak<ContextInner>,
+    func: Box<dyn Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue>>,
+}
+
+unsafe extern "C" fn rust_callback_trampoline(
+    args_ptr: *const GjsCallbackArgs,
+    out_result: *mut GjsValueHandle,
+) -> GjsStatus {
+    if args_ptr.is_null() {
+        return GjsStatus::ErrInvalidArg;
+    }
+    let args = &*args_ptr;
+    let state = &*(args.userdata as *const RustCallbackState);
+    let Some(inner) = state.ctx_weak.upgrade() else {
+        return GjsStatus::ErrInternal;
+    };
+    let ctx = EngineContext { inner };
+
+    // Retain borrowed handles so JsValue Drop releases our retain cleanly.
+    let this_val = if args.this_val != GJS_VALUE_HANDLE_INVALID {
+        let _ = (ctx.vt().value_retain)(ctx.raw(), args.this_val);
+        JsValue {
+            ctx: ctx.inner.clone(),
+            handle: args.this_val,
+        }
+    } else {
+        ctx.undefined().unwrap_or(JsValue {
+            ctx: ctx.inner.clone(),
+            handle: GJS_VALUE_HANDLE_INVALID,
+        })
+    };
+
+    let mut rust_args = Vec::with_capacity(args.argc);
+    if !args.argv.is_null() {
+        let slice = std::slice::from_raw_parts(args.argv, args.argc);
+        for &h in slice {
+            let _ = (ctx.vt().value_retain)(ctx.raw(), h);
+            rust_args.push(JsValue {
+                ctx: ctx.inner.clone(),
+                handle: h,
+            });
+        }
+    }
+
+    let inv = CallbackInvocation {
+        ctx: &ctx,
+        this_val,
+        args: rust_args,
+        is_construct: args.is_construct,
+    };
+
+    match (state.func)(&inv) {
+        Ok(val) => {
+            if !out_result.is_null() {
+                *out_result = val.into_raw();
+            }
+            GjsStatus::Ok
+        }
+        Err(err) => {
+            let msg = match &err {
+                EngineError::Exception(ex) => ex.message.clone(),
+                other => other.to_string(),
+            };
+            ctx.throw_error(GjsErrorKind::Generic, &msg);
+            GjsStatus::ErrException
+        }
+    }
+}
+
+unsafe extern "C" fn rust_callback_drop(ptr: *mut c_void, _ud: *mut c_void) {
+    if !ptr.is_null() {
+        drop(Box::from_raw(ptr as *mut RustCallbackState));
+    }
+}
+
+unsafe extern "C" fn release_rust_resolved_module(m: *mut GjsResolvedModule) {
+    if m.is_null() {
+        return;
+    }
+    let rm = &mut *m;
+    if !rm.canonical_specifier.is_null() {
+        drop(CString::from_raw(rm.canonical_specifier));
+        rm.canonical_specifier = std::ptr::null_mut();
+    }
+    if !rm.source_utf8.is_null() {
+        drop(CString::from_raw(rm.source_utf8));
+        rm.source_utf8 = std::ptr::null_mut();
+    }
+    if !rm.export_names.is_null() {
+        let slice = std::slice::from_raw_parts_mut(rm.export_names, rm.export_count);
+        for p in slice.iter_mut() {
+            if !p.is_null() {
+                drop(CString::from_raw(*p));
+                *p = std::ptr::null_mut();
+            }
+        }
+        drop(Vec::from_raw_parts(
+            rm.export_names,
+            rm.export_count,
+            rm.export_count,
+        ));
+        rm.export_names = std::ptr::null_mut();
+        rm.export_count = 0;
+    }
+}
+
+unsafe extern "C" fn synthetic_eval_trampoline(
+    _ctx: *mut GjsEngineContext,
+    canonical: *const c_char,
+    set_export: GjsSyntheticExportSetter,
+    setter_ctx: *mut c_void,
+    userdata: *mut c_void,
+) -> GjsStatus {
+    let state = &*(userdata as *const SyntheticEvalState);
+    let Some(inner) = state.ctx_weak.upgrade() else {
+        return GjsStatus::ErrInternal;
+    };
+    let ctx = EngineContext { inner };
+    let canon_str = if canonical.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(canonical).to_str().unwrap_or("")
+    };
+    let Some(setter) = set_export else {
+        return GjsStatus::ErrInvalidArg;
+    };
+
+    match (state.evaluator)(&ctx, canon_str) {
+        Ok(exports) => {
+            for (name, val) in exports {
+                let Ok(cname) = CString::new(name) else {
+                    return GjsStatus::ErrInvalidArg;
+                };
+                let st = setter(ctx.raw(), cname.as_ptr(), val.raw(), setter_ctx);
+                if st != GjsStatus::Ok {
+                    return st;
+                }
+            }
+            GjsStatus::Ok
+        }
+        Err(err) => {
+            ctx.throw_error(GjsErrorKind::Generic, &err.to_string());
+            GjsStatus::ErrException
+        }
+    }
+}
+
+unsafe extern "C" fn module_resolve_trampoline(
+    _ctx: *mut GjsEngineContext,
+    referrer: *const c_char,
+    specifier: *const c_char,
+    out: *mut GjsResolvedModule,
+    userdata: *mut c_void,
+) -> GjsStatus {
+    if out.is_null() || userdata.is_null() {
+        return GjsStatus::ErrInvalidArg;
+    }
+    let state = &*(userdata as *const ModuleResolverState);
+    let Some(inner) = state.ctx_weak.upgrade() else {
+        return GjsStatus::ErrInternal;
+    };
+    let ctx = EngineContext { inner };
+
+    let ref_str = if referrer.is_null() {
+        None
+    } else {
+        CStr::from_ptr(referrer).to_str().ok()
+    };
+    let spec_str = if specifier.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(specifier).to_str().unwrap_or("")
+    };
+
+    match (state.resolver)(&ctx, ref_str, spec_str) {
+        ResolvedModuleSpec::NotFound => {
+            (*out).kind = GjsModuleResolutionKind::NotFound;
+            GjsStatus::ErrModuleNotFound
+        }
+        ResolvedModuleSpec::Source {
+            canonical_specifier,
+            source,
+        } => {
+            let c_canon = CString::new(canonical_specifier).unwrap_or_default();
+            let src_len = source.len();
+            let c_src = CString::new(source).unwrap_or_default();
+            (*out).kind = GjsModuleResolutionKind::Source;
+            (*out).canonical_specifier = c_canon.into_raw();
+            (*out).source_utf8 = c_src.into_raw();
+            (*out).source_len = src_len;
+            (*out).export_names = std::ptr::null_mut();
+            (*out).export_count = 0;
+            (*out).synthetic_eval = None;
+            (*out).synthetic_userdata = std::ptr::null_mut();
+            (*out).release_fn = Some(release_rust_resolved_module);
+            GjsStatus::Ok
+        }
+        ResolvedModuleSpec::Synthetic {
+            canonical_specifier,
+            export_names,
+            evaluator,
+        } => {
+            let c_canon = CString::new(canonical_specifier).unwrap_or_default();
+            let mut ptrs: Vec<*mut c_char> = export_names
+                .into_iter()
+                .map(|n| CString::new(n).unwrap_or_default().into_raw())
+                .collect();
+            ptrs.shrink_to_fit();
+            let count = ptrs.len();
+            let raw_ptrs = ptrs.as_mut_ptr();
+            std::mem::forget(ptrs);
+
+            let eval_box = Box::new(SyntheticEvalState {
+                ctx_weak: state.ctx_weak.clone(),
+                evaluator,
+            });
+            let eval_ptr = (&*eval_box as *const SyntheticEvalState) as *mut c_void;
+            state.synthetic_evaluators.borrow_mut().push(eval_box);
+
+            (*out).kind = GjsModuleResolutionKind::Synthetic;
+            (*out).canonical_specifier = c_canon.into_raw();
+            (*out).source_utf8 = std::ptr::null_mut();
+            (*out).source_len = 0;
+            (*out).export_names = raw_ptrs;
+            (*out).export_count = count;
+            (*out).synthetic_eval = Some(synthetic_eval_trampoline);
+            (*out).synthetic_userdata = eval_ptr;
+            (*out).release_fn = Some(release_rust_resolved_module);
+            GjsStatus::Ok
+        }
+    }
+}
+
+unsafe extern "C" fn rejection_hook_trampoline(
+    _ctx: *mut GjsEngineContext,
+    promise: GjsValueHandle,
+    reason: GjsValueHandle,
+    is_handled: bool,
+    userdata: *mut c_void,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    let state = &*(userdata as *const RejectionHookState);
+    let Some(inner) = state.ctx_weak.upgrade() else {
+        return;
+    };
+    let ctx = EngineContext { inner };
+    let _ = (ctx.vt().value_retain)(ctx.raw(), promise);
+    let _ = (ctx.vt().value_retain)(ctx.raw(), reason);
+    let pv = JsValue {
+        ctx: ctx.inner.clone(),
+        handle: promise,
+    };
+    let rv = JsValue {
+        ctx: ctx.inner.clone(),
+        handle: reason,
+    };
+    (state.hook)(&ctx, pv, rv, is_handled);
+}
+
+impl EngineContext {
+    #[inline]
+    pub fn raw(&self) -> *mut GjsEngineContext {
+        self.inner.raw
+    }
+
+    #[inline]
+    pub fn vt(&self) -> &'static GjsEngineVTable {
+        self.inner.runtime.adapter.vtable()
+    }
+
+    pub fn downgrade(&self) -> WeakEngineContext {
+        WeakEngineContext {
+            inner: Rc::downgrade(&self.inner),
+        }
+    }
+
+    pub fn info(&self) -> EngineInfo {
+        self.inner.runtime.adapter.info()
+    }
+
+    pub fn runtime(&self) -> EngineRuntime {
+        EngineRuntime {
+            inner: self.inner.runtime.clone(),
+        }
+    }
+
+    pub fn gc(&self, full: bool) -> EngineResult<()> {
+        self.runtime().gc(full)
+    }
+
+    pub fn memory_stats(&self) -> EngineResult<GjsMemoryStats> {
+        self.runtime().memory_stats()
+    }
+
+    fn check_status(&self, st: GjsStatus, op: &str) -> EngineResult<()> {
+        match st {
+            GjsStatus::Ok => Ok(()),
+            GjsStatus::ErrException => {
+                if let Some(ex) = self.take_exception() {
+                    Err(EngineError::Exception(ex))
+                } else {
+                    Err(EngineError::Status(st, op.into()))
+                }
+            }
+            GjsStatus::ErrCrossEngine => Err(EngineError::CrossEngine(op.into())),
+            GjsStatus::ErrUnsupported => Err(EngineError::Unsupported(op.into())),
+            other => Err(EngineError::Status(other, op.into())),
+        }
+    }
+
+    fn wrap(&self, h: GjsValueHandle) -> JsValue {
+        JsValue {
+            ctx: self.inner.clone(),
+            handle: h,
+        }
+    }
+
+    pub fn wrap_retained(&self, h: GjsValueHandle) -> EngineResult<JsValue> {
+        let st = unsafe { (self.vt().value_retain)(self.raw(), h) };
+        self.check_status(st, "value_retain")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn global(&self) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().context_global)(self.raw(), &mut h) };
+        self.check_status(st, "context_global")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn undefined(&self) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_undefined)(self.raw(), &mut h) };
+        self.check_status(st, "value_make_undefined")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn null(&self) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_null)(self.raw(), &mut h) };
+        self.check_status(st, "value_make_null")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn make_bool(&self, v: bool) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_bool)(self.raw(), v, &mut h) };
+        self.check_status(st, "value_make_bool")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn make_i32(&self, v: i32) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_i32)(self.raw(), v, &mut h) };
+        self.check_status(st, "value_make_i32")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn make_f64(&self, v: f64) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_f64)(self.raw(), v, &mut h) };
+        self.check_status(st, "value_make_f64")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn make_string(&self, s: &str) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().value_make_string)(self.raw(), s.as_ptr() as *const c_char, s.len(), &mut h)
+        };
+        self.check_status(st, "value_make_string")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn make_object(&self) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_object)(self.raw(), &mut h) };
+        self.check_status(st, "value_make_object")?;
+        Ok(self.wrap(h))
+    }
+
+    pub unsafe fn make_native_object(
+        &self,
+        class_tag: u64,
+        native_ptr: *mut c_void,
+        finalizer: GjsFinalizerCallback,
+        finalizer_userdata: *mut c_void,
+    ) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = (self.vt().value_make_native_object)(
+            self.raw(),
+            class_tag,
+            native_ptr,
+            finalizer,
+            finalizer_userdata,
+            &mut h,
+        );
+        self.check_status(st, "value_make_native_object")?;
+        Ok(self.wrap(h))
+    }
+
+    pub unsafe fn set_native_ptr(
+        &self,
+        obj: &JsValue,
+        class_tag: u64,
+        native_ptr: *mut c_void,
+        finalizer: GjsFinalizerCallback,
+        finalizer_userdata: *mut c_void,
+    ) -> EngineResult<()> {
+        let st = (self.vt().value_set_native_ptr)(
+            self.raw(),
+            obj.raw(),
+            class_tag,
+            native_ptr,
+            finalizer,
+            finalizer_userdata,
+        );
+        self.check_status(st, "value_set_native_ptr")
+    }
+
+    pub fn get_native_ptr(&self, obj: &JsValue, expected_class_tag: u64) -> EngineResult<*mut c_void> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let st = unsafe {
+            (self.vt().value_get_native_ptr)(self.raw(), obj.raw(), expected_class_tag, &mut ptr)
+        };
+        self.check_status(st, "value_get_native_ptr")?;
+        Ok(ptr)
+    }
+
+    pub fn make_array(&self, len: usize) -> EngineResult<JsValue> {
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().value_make_array)(self.raw(), len, &mut h) };
+        self.check_status(st, "value_make_array")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn make_function<F>(&self, name: &str, f: F) -> EngineResult<JsValue>
+    where
+        F: Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue> + 'static,
+    {
+        let c_name = CString::new(name).unwrap_or_default();
+        let state = Box::new(RustCallbackState {
+            ctx_weak: Rc::downgrade(&self.inner),
+            func: Box::new(f),
+        });
+        let raw_state = Box::into_raw(state) as *mut c_void;
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().value_make_function)(
+                self.raw(),
+                c_name.as_ptr(),
+                Some(rust_callback_trampoline),
+                raw_state,
+                Some(rust_callback_drop),
+                &mut h,
+            )
+        };
+        if st != GjsStatus::Ok {
+            unsafe { drop(Box::from_raw(raw_state as *mut RustCallbackState)) };
+            self.check_status(st, "value_make_function")?;
+        }
+        Ok(self.wrap(h))
+    }
+
+    pub fn define_accessor<G, S>(
+        &self,
+        obj: &JsValue,
+        key: &str,
+        getter: Option<G>,
+        setter: Option<S>,
+    ) -> EngineResult<()>
+    where
+        G: Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue> + 'static,
+        S: Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue> + 'static,
+    {
+        // Wrap getter/setter cleanly using Object.defineProperty or direct adapter accessor
+        // Since adapter takes one userdata for both getter & setter, compose into one struct!
+        struct AccessorPair {
+            ctx_weak: Weak<ContextInner>,
+            getter: Option<Box<dyn Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue>>>,
+            setter: Option<Box<dyn Fn(&CallbackInvocation<'_>) -> EngineResult<JsValue>>>,
+        }
+        unsafe extern "C" fn get_trampoline(
+            args_ptr: *const GjsCallbackArgs,
+            out_result: *mut GjsValueHandle,
+        ) -> GjsStatus {
+            let args = &*args_ptr;
+            let pair = &*(args.userdata as *const AccessorPair);
+            let Some(ref g) = pair.getter else {
+                return GjsStatus::Ok;
+            };
+            let Some(inner) = pair.ctx_weak.upgrade() else {
+                return GjsStatus::ErrInternal;
+            };
+            let ctx = EngineContext { inner };
+            let _ = (ctx.vt().value_retain)(ctx.raw(), args.this_val);
+            let inv = CallbackInvocation {
+                ctx: &ctx,
+                this_val: JsValue {
+                    ctx: ctx.inner.clone(),
+                    handle: args.this_val,
+                },
+                args: Vec::new(),
+                is_construct: false,
+            };
+            match g(&inv) {
+                Ok(v) => {
+                    if !out_result.is_null() {
+                        *out_result = v.into_raw();
+                    }
+                    GjsStatus::Ok
+                }
+                Err(e) => {
+                    ctx.throw_error(GjsErrorKind::Generic, &e.to_string());
+                    GjsStatus::ErrException
+                }
+            }
+        }
+        unsafe extern "C" fn set_trampoline(
+            args_ptr: *const GjsCallbackArgs,
+            _out_result: *mut GjsValueHandle,
+        ) -> GjsStatus {
+            let args = &*args_ptr;
+            let pair = &*(args.userdata as *const AccessorPair);
+            let Some(ref s) = pair.setter else {
+                return GjsStatus::Ok;
+            };
+            let Some(inner) = pair.ctx_weak.upgrade() else {
+                return GjsStatus::ErrInternal;
+            };
+            let ctx = EngineContext { inner };
+            let _ = (ctx.vt().value_retain)(ctx.raw(), args.this_val);
+            let mut rust_args = Vec::with_capacity(args.argc);
+            if !args.argv.is_null() {
+                for &h in std::slice::from_raw_parts(args.argv, args.argc) {
+                    let _ = (ctx.vt().value_retain)(ctx.raw(), h);
+                    rust_args.push(JsValue {
+                        ctx: ctx.inner.clone(),
+                        handle: h,
+                    });
+                }
+            }
+            let inv = CallbackInvocation {
+                ctx: &ctx,
+                this_val: JsValue {
+                    ctx: ctx.inner.clone(),
+                    handle: args.this_val,
+                },
+                args: rust_args,
+                is_construct: false,
+            };
+            match s(&inv) {
+                Ok(_) => GjsStatus::Ok,
+                Err(e) => {
+                    ctx.throw_error(GjsErrorKind::Generic, &e.to_string());
+                    GjsStatus::ErrException
+                }
+            }
+        }
+        unsafe extern "C" fn pair_drop(ptr: *mut c_void, _ud: *mut c_void) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr as *mut AccessorPair));
+            }
+        }
+
+        let has_g = getter.is_some();
+        let has_s = setter.is_some();
+        let pair = Box::new(AccessorPair {
+            ctx_weak: Rc::downgrade(&self.inner),
+            getter: getter.map(|f| Box::new(f) as _),
+            setter: setter.map(|f| Box::new(f) as _),
+        });
+        let raw_pair = Box::into_raw(pair) as *mut c_void;
+        let c_key = CString::new(key).unwrap_or_default();
+        let st = unsafe {
+            (self.vt().object_define_accessor)(
+                self.raw(),
+                obj.raw(),
+                c_key.as_ptr(),
+                if has_g { Some(get_trampoline) } else { None },
+                if has_s { Some(set_trampoline) } else { None },
+                raw_pair,
+                Some(pair_drop),
+            )
+        };
+        if st != GjsStatus::Ok {
+            unsafe { drop(Box::from_raw(raw_pair as *mut AccessorPair)) };
+            self.check_status(st, "object_define_accessor")?;
+        }
+        Ok(())
+    }
+
+    pub fn eval_script(&self, source: &str, filename: &str) -> EngineResult<JsValue> {
+        let c_file = CString::new(filename).unwrap_or_default();
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().eval_script)(
+                self.raw(),
+                source.as_ptr() as *const c_char,
+                source.len(),
+                c_file.as_ptr(),
+                if self.info().has_value_api() {
+                    &mut h
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        self.check_status(st, "eval_script")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn set_module_resolver<F>(&self, resolver: F) -> EngineResult<()>
+    where
+        F: Fn(&EngineContext, Option<&str>, &str) -> ResolvedModuleSpec + 'static,
+    {
+        let boxed = Box::new(ModuleResolverState {
+            ctx_weak: Rc::downgrade(&self.inner),
+            resolver: Box::new(resolver),
+            synthetic_evaluators: RefCell::new(Vec::new()),
+        });
+        let raw_ptr = (&*boxed as *const ModuleResolverState) as *mut c_void;
+        *self.inner.resolver_box.borrow_mut() = Some(boxed);
+        let st = unsafe {
+            (self.vt().set_module_resolver)(self.raw(), Some(module_resolve_trampoline), raw_ptr)
+        };
+        self.check_status(st, "set_module_resolver")
+    }
+
+    pub fn eval_module(&self, source: &str, specifier: &str) -> EngineResult<JsValue> {
+        let c_spec = CString::new(specifier).unwrap_or_default();
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().eval_module)(
+                self.raw(),
+                source.as_ptr() as *const c_char,
+                source.len(),
+                c_spec.as_ptr(),
+                if self.info().has_value_api() {
+                    &mut h
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        self.check_status(st, "eval_module")?;
+        Ok(self.wrap(h))
+    }
+
+    pub fn promise_new(&self) -> EngineResult<(JsValue, JsValue, JsValue)> {
+        let (mut p, mut res, mut rej) = (0, 0, 0);
+        let st = unsafe { (self.vt().promise_new)(self.raw(), &mut p, &mut res, &mut rej) };
+        self.check_status(st, "promise_new")?;
+        Ok((self.wrap(p), self.wrap(res), self.wrap(rej)))
+    }
+
+    pub fn drain_microtasks(&self) -> EngineResult<()> {
+        let st = unsafe { (self.vt().drain_microtasks)(self.raw()) };
+        self.check_status(st, "drain_microtasks")
+    }
+
+    pub fn set_unhandled_rejection_hook<F>(&self, hook: F) -> EngineResult<()>
+    where
+        F: Fn(&EngineContext, JsValue, JsValue, bool) + 'static,
+    {
+        let boxed = Box::new(RejectionHookState {
+            ctx_weak: Rc::downgrade(&self.inner),
+            hook: Box::new(hook),
+        });
+        let raw_ptr = (&*boxed as *const RejectionHookState) as *mut c_void;
+        *self.inner.rejection_box.borrow_mut() = Some(boxed);
+        let st = unsafe {
+            (self.vt().set_unhandled_rejection_hook)(
+                self.raw(),
+                Some(rejection_hook_trampoline),
+                raw_ptr,
+            )
+        };
+        self.check_status(st, "set_unhandled_rejection_hook")
+    }
+
+    pub fn has_exception(&self) -> bool {
+        unsafe { (self.vt().has_exception)(self.raw()) }
+    }
+
+    pub fn take_exception(&self) -> Option<JsException> {
+        if !self.has_exception() {
+            return None;
+        }
+        let mut info = GjsExceptionInfo {
+            message: GjsOwnedString {
+                data: std::ptr::null_mut(),
+                len: 0,
+            },
+            stack: GjsOwnedString {
+                data: std::ptr::null_mut(),
+                len: 0,
+            },
+            filename: GjsOwnedString {
+                data: std::ptr::null_mut(),
+                len: 0,
+            },
+            line: 0,
+            column: 0,
+        };
+        let st = unsafe { (self.vt().take_exception)(self.raw(), &mut info) };
+        if st != GjsStatus::Ok {
+            return None;
+        }
+        let vt = self.vt();
+        Some(JsException {
+            message: take_owned_string(vt, info.message),
+            stack: take_owned_string(vt, info.stack),
+            filename: take_owned_string(vt, info.filename),
+            line: info.line,
+            column: info.column,
+        })
+    }
+
+    pub fn throw_error(&self, kind: GjsErrorKind, message: &str) {
+        let c_msg = CString::new(message).unwrap_or_default();
+        unsafe { (self.vt().throw_error)(self.raw(), kind, c_msg.as_ptr()) };
+    }
+
+    pub fn call(
+        &self,
+        func: &JsValue,
+        recv: Option<&JsValue>,
+        args: &[&JsValue],
+    ) -> EngineResult<JsValue> {
+        let raw_args: Vec<GjsValueHandle> = args.iter().map(|v| v.raw()).collect();
+        let recv_h = recv.map(|r| r.raw()).unwrap_or(GJS_VALUE_HANDLE_INVALID);
+        let mut out_h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().value_call)(
+                self.raw(),
+                func.raw(),
+                recv_h,
+                raw_args.len(),
+                if raw_args.is_empty() {
+                    std::ptr::null()
+                } else {
+                    raw_args.as_ptr()
+                },
+                &mut out_h,
+            )
+        };
+        self.check_status(st, "value_call")?;
+        Ok(self.wrap(out_h))
+    }
+
+    pub fn construct(&self, ctor: &JsValue, args: &[&JsValue]) -> EngineResult<JsValue> {
+        let raw_args: Vec<GjsValueHandle> = args.iter().map(|v| v.raw()).collect();
+        let mut out_h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().value_construct)(
+                self.raw(),
+                ctor.raw(),
+                raw_args.len(),
+                if raw_args.is_empty() {
+                    std::ptr::null()
+                } else {
+                    raw_args.as_ptr()
+                },
+                &mut out_h,
+            )
+        };
+        self.check_status(st, "value_construct")?;
+        Ok(self.wrap(out_h))
+    }
+
+    pub fn get_property(&self, obj: &JsValue, key: &str) -> EngineResult<JsValue> {
+        let c_key = CString::new(key).unwrap_or_default();
+        let mut out_h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe {
+            (self.vt().object_get_property)(self.raw(), obj.raw(), c_key.as_ptr(), &mut out_h)
+        };
+        self.check_status(st, "object_get_property")?;
+        Ok(self.wrap(out_h))
+    }
+
+    pub fn set_property(&self, obj: &JsValue, key: &str, val: &JsValue) -> EngineResult<()> {
+        let c_key = CString::new(key).unwrap_or_default();
+        let st = unsafe {
+            (self.vt().object_set_property)(self.raw(), obj.raw(), c_key.as_ptr(), val.raw())
+        };
+        self.check_status(st, "object_set_property")
+    }
+
+    pub fn has_property(&self, obj: &JsValue, key: &str) -> EngineResult<bool> {
+        let c_key = CString::new(key).unwrap_or_default();
+        let mut out = false;
+        let st = unsafe {
+            (self.vt().object_has_property)(self.raw(), obj.raw(), c_key.as_ptr(), &mut out)
+        };
+        self.check_status(st, "object_has_property")?;
+        Ok(out)
+    }
+
+    pub fn own_keys(&self, obj: &JsValue) -> EngineResult<Vec<String>> {
+        let mut arr_h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().object_get_own_keys)(self.raw(), obj.raw(), &mut arr_h) };
+        self.check_status(st, "object_get_own_keys")?;
+        let arr = self.wrap(arr_h);
+        let len = arr.array_length()?;
+        let mut keys = Vec::with_capacity(len);
+        for i in 0..len {
+            let k = arr.array_get(i)?;
+            keys.push(k.to_js_string()?);
+        }
+        Ok(keys)
+    }
+
+    pub fn set_prototype(&self, obj: &JsValue, proto: &JsValue) -> EngineResult<()> {
+        let st = unsafe { (self.vt().object_set_prototype)(self.raw(), obj.raw(), proto.raw()) };
+        self.check_status(st, "object_set_prototype")
+    }
+
+    pub fn get_prototype(&self, obj: &JsValue) -> EngineResult<JsValue> {
+        let mut out_h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (self.vt().object_get_prototype)(self.raw(), obj.raw(), &mut out_h) };
+        self.check_status(st, "object_get_prototype")?;
+        Ok(self.wrap(out_h))
+    }
+}
+
+pub struct JsValue {
+    ctx: Rc<ContextInner>,
+    handle: GjsValueHandle,
+}
+
+impl Clone for JsValue {
+    fn clone(&self) -> Self {
+        if self.ctx.alive.get() && self.handle != GJS_VALUE_HANDLE_INVALID {
+            unsafe {
+                let _ = (self.ctx.runtime.adapter.vtable().value_retain)(self.ctx.raw, self.handle);
+            }
+        }
+        Self {
+            ctx: self.ctx.clone(),
+            handle: self.handle,
+        }
+    }
+}
+
+impl Drop for JsValue {
+    fn drop(&mut self) {
+        if self.ctx.alive.get() && self.handle != GJS_VALUE_HANDLE_INVALID {
+            unsafe {
+                (self.ctx.runtime.adapter.vtable().value_release)(self.ctx.raw, self.handle);
+            }
+        }
+        self.handle = GJS_VALUE_HANDLE_INVALID;
+    }
+}
+
+impl JsValue {
+    #[inline]
+    pub fn raw(&self) -> GjsValueHandle {
+        self.handle
+    }
+
+    pub fn into_raw(mut self) -> GjsValueHandle {
+        let h = self.handle;
+        self.handle = GJS_VALUE_HANDLE_INVALID;
+        h
+    }
+
+    pub fn context(&self) -> EngineContext {
+        EngineContext {
+            inner: self.ctx.clone(),
+        }
+    }
+
+    pub fn kind(&self) -> GjsValueKind {
+        if !self.ctx.alive.get() || self.handle == GJS_VALUE_HANDLE_INVALID {
+            return GjsValueKind::Invalid;
+        }
+        unsafe { (self.ctx.runtime.adapter.vtable().value_typeof)(self.ctx.raw, self.handle) }
+    }
+
+    pub fn is_undefined(&self) -> bool {
+        self.kind() == GjsValueKind::Undefined
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.kind() == GjsValueKind::Null
+    }
+
+    pub fn is_null_or_undefined(&self) -> bool {
+        matches!(self.kind(), GjsValueKind::Undefined | GjsValueKind::Null)
+    }
+
+    pub fn as_bool(&self) -> EngineResult<bool> {
+        let ctx = self.context();
+        let mut out = false;
+        let st = unsafe { (ctx.vt().value_get_bool)(ctx.raw(), self.handle, &mut out) };
+        ctx.check_status(st, "value_get_bool")?;
+        Ok(out)
+    }
+
+    pub fn as_i32(&self) -> EngineResult<i32> {
+        let ctx = self.context();
+        let mut out = 0;
+        let st = unsafe { (ctx.vt().value_get_i32)(ctx.raw(), self.handle, &mut out) };
+        ctx.check_status(st, "value_get_i32")?;
+        Ok(out)
+    }
+
+    pub fn as_f64(&self) -> EngineResult<f64> {
+        let ctx = self.context();
+        let mut out = 0.0;
+        let st = unsafe { (ctx.vt().value_get_f64)(ctx.raw(), self.handle, &mut out) };
+        ctx.check_status(st, "value_get_f64")?;
+        Ok(out)
+    }
+
+    pub fn as_string(&self) -> EngineResult<String> {
+        let ctx = self.context();
+        let mut out = GjsOwnedString {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st = unsafe { (ctx.vt().value_get_string)(ctx.raw(), self.handle, &mut out) };
+        ctx.check_status(st, "value_get_string")?;
+        Ok(take_owned_string(ctx.vt(), out))
+    }
+
+    pub fn to_js_string(&self) -> EngineResult<String> {
+        let ctx = self.context();
+        let mut out = GjsOwnedString {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+        let st = unsafe { (ctx.vt().value_to_string)(ctx.raw(), self.handle, &mut out) };
+        ctx.check_status(st, "value_to_string")?;
+        Ok(take_owned_string(ctx.vt(), out))
+    }
+
+    pub fn array_length(&self) -> EngineResult<usize> {
+        let ctx = self.context();
+        let mut len = 0;
+        let st = unsafe { (ctx.vt().array_length)(ctx.raw(), self.handle, &mut len) };
+        ctx.check_status(st, "array_length")?;
+        Ok(len)
+    }
+
+    pub fn array_get(&self, idx: usize) -> EngineResult<JsValue> {
+        let ctx = self.context();
+        let mut h = GJS_VALUE_HANDLE_INVALID;
+        let st = unsafe { (ctx.vt().array_get)(ctx.raw(), self.handle, idx, &mut h) };
+        ctx.check_status(st, "array_get")?;
+        Ok(ctx.wrap(h))
+    }
+
+    pub fn array_set(&self, idx: usize, val: &JsValue) -> EngineResult<()> {
+        let ctx = self.context();
+        let st = unsafe { (ctx.vt().array_set)(ctx.raw(), self.handle, idx, val.raw()) };
+        ctx.check_status(st, "array_set")
+    }
+
+    pub fn get_property(&self, key: &str) -> EngineResult<JsValue> {
+        self.context().get_property(self, key)
+    }
+
+    pub fn set_property(&self, key: &str, val: &JsValue) -> EngineResult<()> {
+        self.context().set_property(self, key, val)
+    }
+
+    pub fn has_property(&self, key: &str) -> EngineResult<bool> {
+        self.context().has_property(self, key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../build/adapters")
+            .join(name)
+    }
+
+    fn run_smoke_on(so_name: &str) {
+        let lib = AdapterLibrary::load(adapter_path(so_name)).expect("load adapter");
+        let rt = EngineRuntime::new(lib, 0, true).expect("create runtime");
+        let ctx = rt.create_context().expect("create context");
+
+        let glob = ctx.global().expect("global");
+        let mul = ctx
+            .make_function("mul", |inv| {
+                let a = inv.args[0].as_i32()?;
+                let b = inv.args[1].as_i32()?;
+                inv.ctx.make_i32(a * b)
+            })
+            .expect("make_function");
+        glob.set_property("mul", &mul).expect("set mul");
+
+        let res = ctx.eval_script("mul(6, 7)", "smoke.js").expect("eval");
+        assert_eq!(res.as_i32().expect("i32"), 42);
+
+        ctx.set_module_resolver(|_ctx, _ref, spec| {
+            if spec == "gi://Demo" {
+                ResolvedModuleSpec::Synthetic {
+                    canonical_specifier: "gi://Demo".into(),
+                    export_names: vec!["default".into()],
+                    evaluator: Box::new(|ctx, _| {
+                        let o = ctx.make_object()?;
+                        let v = ctx.make_i32(99)?;
+                        o.set_property("magic", &v)?;
+                        Ok(vec![("default".into(), o)])
+                    }),
+                }
+            } else {
+                ResolvedModuleSpec::NotFound
+            }
+        })
+        .expect("set_module_resolver");
+
+        ctx.eval_module(
+            "import Demo from 'gi://Demo'; globalThis.got = Demo.magic;",
+            "file:///test.mjs",
+        )
+        .expect("eval_module");
+        let got = ctx.eval_script("globalThis.got", "check.js").expect("check");
+        assert_eq!(got.as_i32().unwrap(), 99);
+    }
+
+    #[test]
+    fn rust_abi_v8_smoke() {
+        run_smoke_on("libgjs_adapter_v8.so");
+    }
+
+    #[test]
+    fn rust_abi_spidermonkey_smoke() {
+        run_smoke_on("libgjs_adapter_spidermonkey.so");
+    }
+
+    #[test]
+    fn rust_abi_cross_engine_handle_rejected() {
+        let v8 = AdapterLibrary::load(adapter_path("libgjs_adapter_v8.so")).unwrap();
+        let sm = AdapterLibrary::load(adapter_path("libgjs_adapter_spidermonkey.so")).unwrap();
+        let rt_v8 = EngineRuntime::new(v8, 0, false).unwrap();
+        let rt_sm = EngineRuntime::new(sm, 0, false).unwrap();
+        let ctx_v8 = rt_v8.create_context().unwrap();
+        let ctx_sm = rt_sm.create_context().unwrap();
+
+        let v8_val = ctx_v8.make_i32(123).unwrap();
+        let err = ctx_sm
+            .get_property(&ctx_sm.global().unwrap(), "x")
+            .and_then(|_| ctx_sm.set_property(&ctx_sm.global().unwrap(), "x", &v8_val));
+        assert!(matches!(err, Err(EngineError::CrossEngine(_))));
+    }
+}

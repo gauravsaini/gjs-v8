@@ -1,0 +1,15 @@
+[package]
+name = "gjs-runtime"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["default-v8"]
+default-v8 = []
+default-spidermonkey = []
+default-gjs-legacy = []
+
+[dependencies]
+gjs-engine-abi = { path = "../gjs-engine-abi" }
+gjs-gi = { path = "../gjs-gi" }
+gjs-interop = { path = "../gjs-interop" }

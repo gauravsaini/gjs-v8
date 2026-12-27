@@ -1,0 +1,7 @@
+[package]
+name = "gjs-gi"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gjs-engine-abi = { path = "../gjs-engine-abi" }

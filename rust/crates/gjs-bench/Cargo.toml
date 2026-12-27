@@ -1,0 +1,9 @@
+[package]
+name = "gjs-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gjs-engine-abi = { path = "../gjs-engine-abi" }
+gjs-gi = { path = "../gjs-gi" }
+gjs-runtime = { path = "../gjs-runtime" }

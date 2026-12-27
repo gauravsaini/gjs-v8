@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/crates/gjs-engine-abi",
+    "rust/crates/gjs-gi",
+    "rust/crates/gjs-interop",
+    "rust/crates/gjs-runtime",
+    "rust/crates/gjs-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-or-later"
+repository = "https://github.com/gauravsaini/gjs-v8"

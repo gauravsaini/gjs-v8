@@ -1,0 +1,6 @@
+[package]
+name = "gjs-engine-abi"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
