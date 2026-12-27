@@ -95,14 +95,15 @@ pub fn install_gjs_globals(
     }
     global.set_property("ARGV", &argv_arr)?;
 
-    // setTimeout / clearTimeout / setInterval / clearInterval / queueMicrotask backed by GLib
+    // Native timer primitives wrapped below in strict-mode JS for WebIDL spec compliance
+    // (`this` checks, `.length`, distinct `clearTimeout`/`clearInterval`, `globalThis` receiver)
     let timer_map: Rc<RefCell<HashMap<u32, u32>>> = Rc::new(RefCell::new(HashMap::new()));
     let next_tid = Rc::new(RefCell::new(1u32));
 
     {
         let tm = timer_map.clone();
         let nt = next_tid.clone();
-        let f_st = ctx.make_function("setTimeout", move |inv| {
+        let f_st = ctx.make_function("__gjs_set_timeout", move |inv| {
             if inv.args.is_empty() {
                 return inv.ctx.make_i32(0);
             }
@@ -128,20 +129,21 @@ pub fn install_gjs_globals(
             let wrapped = inv.ctx.make_function("__timeout_once", move |winv| {
                 tm_inner.borrow_mut().remove(&tid);
                 let refs: Vec<&JsValue> = extra_args.iter().collect();
-                let _ = winv.ctx.call(&cb, None, &refs);
+                let global_recv = winv.ctx.global().ok();
+                let _ = winv.ctx.call(&cb, global_recv.as_ref(), &refs);
                 winv.ctx.make_bool(false) // SOURCE_REMOVE
             })?;
             let src_id = schedule_timeout_js(inv.ctx, 0, delay, wrapped)?;
             tm.borrow_mut().insert(tid, src_id);
             inv.ctx.make_i32(tid as i32)
         })?;
-        global.set_property("setTimeout", &f_st)?;
+        global.set_property("__gjs_set_timeout", &f_st)?;
     }
 
     {
         let tm = timer_map.clone();
         let nt = next_tid.clone();
-        let f_si = ctx.make_function("setInterval", move |inv| {
+        let f_si = ctx.make_function("__gjs_set_interval", move |inv| {
             if inv.args.is_empty() {
                 return inv.ctx.make_i32(0);
             }
@@ -152,6 +154,11 @@ pub fn install_gjs_globals(
                 .and_then(|v| v.as_f64().ok())
                 .unwrap_or(0.0)
                 .max(1.0) as u32;
+            let extra_args: Vec<JsValue> = if inv.args.len() > 2 {
+                inv.args[2..].to_vec()
+            } else {
+                Vec::new()
+            };
             let tid = {
                 let mut n = nt.borrow_mut();
                 let id = *n;
@@ -159,30 +166,33 @@ pub fn install_gjs_globals(
                 id
             };
             let wrapped = inv.ctx.make_function("__interval_tick", move |winv| {
-                let _ = winv.ctx.call(&cb, None, &[]);
+                let refs: Vec<&JsValue> = extra_args.iter().collect();
+                let global_recv = winv.ctx.global().ok();
+                let _ = winv.ctx.call(&cb, global_recv.as_ref(), &refs);
                 winv.ctx.make_bool(true) // SOURCE_CONTINUE
             })?;
             let src_id = schedule_timeout_js(inv.ctx, 0, delay, wrapped)?;
             tm.borrow_mut().insert(tid, src_id);
             inv.ctx.make_i32(tid as i32)
         })?;
-        global.set_property("setInterval", &f_si)?;
+        global.set_property("__gjs_set_interval", &f_si)?;
     }
 
     {
         let tm = timer_map.clone();
-        let f_clear = ctx.make_function("clearTimeout", move |inv| {
+        let f_clear = ctx.make_function("__gjs_clear_timer", move |inv| {
             if let Some(a) = inv.args.first() {
                 if let Ok(tid) = a.as_f64() {
-                    if let Some(src_id) = tm.borrow_mut().remove(&(tid as u32)) {
-                        source_remove(src_id);
+                    if tid.is_finite() && tid > 0.0 && tid <= u32::MAX as f64 {
+                        if let Some(src_id) = tm.borrow_mut().remove(&(tid as u32)) {
+                            source_remove(src_id);
+                        }
                     }
                 }
             }
             inv.ctx.undefined()
         })?;
-        global.set_property("clearTimeout", &f_clear)?;
-        global.set_property("clearInterval", &f_clear)?;
+        global.set_property("__gjs_clear_timer", &f_clear)?;
     }
 
     let f_qmt = ctx.make_function("queueMicrotask", |inv| {
@@ -605,8 +615,60 @@ fn install_legacy_imports(
     ctx.eval_script(
         r#"
         (function() {
+            'use strict';
             // Ensure globalThis.window === globalThis
             globalThis.window = globalThis;
+
+            // --- Spec-compliant timers (setTimeout/clearTimeout/setInterval/clearInterval) ---
+            const _nativeSetTimeout = globalThis.__gjs_set_timeout;
+            const _nativeSetInterval = globalThis.__gjs_set_interval;
+            const _nativeClearTimer = globalThis.__gjs_clear_timer;
+            delete globalThis.__gjs_set_timeout;
+            delete globalThis.__gjs_set_interval;
+            delete globalThis.__gjs_clear_timer;
+
+            function _checkTimerThis(receiver) {
+                if (receiver !== undefined && receiver !== null && receiver !== globalThis) {
+                    throw new TypeError('Illegal invocation');
+                }
+            }
+
+            function setTimeout(callback, timeout = 0, ...args) {
+                _checkTimerThis(this);
+                if (typeof callback !== 'function') {
+                    throw new TypeError('Callback must be a function');
+                }
+                const delay = Number(timeout) || 0;
+                return _nativeSetTimeout(() => callback.apply(globalThis, args), delay);
+            }
+
+            function setInterval(callback, timeout = 0, ...args) {
+                _checkTimerThis(this);
+                if (typeof callback !== 'function') {
+                    throw new TypeError('Callback must be a function');
+                }
+                const delay = Number(timeout) || 0;
+                return _nativeSetInterval(() => callback.apply(globalThis, args), delay);
+            }
+
+            function clearTimeout(id = undefined) {
+                _checkTimerThis(this);
+                if (id !== undefined && id !== null) {
+                    _nativeClearTimer(Number(id));
+                }
+            }
+
+            function clearInterval(id = undefined) {
+                _checkTimerThis(this);
+                if (id !== undefined && id !== null) {
+                    _nativeClearTimer(Number(id));
+                }
+            }
+
+            globalThis.setTimeout = setTimeout;
+            globalThis.setInterval = setInterval;
+            globalThis.clearTimeout = clearTimeout;
+            globalThis.clearInterval = clearInterval;
 
             // --- Console (GJS / WHATWG compatible) ---
             const _consoleOut = globalThis.__gjs_console_out;
@@ -791,7 +853,13 @@ fn install_legacy_imports(
                         return target[prop];
                     }
                     if (!(prop in cache)) {
-                        cache[prop] = globalThis.__gjs_internal_load_gi(prop, versions[prop]);
+                        const loaded = globalThis.__gjs_internal_load_gi(prop, versions[prop]);
+                        if (prop === 'cairo' && loaded && imports.cairo) {
+                            for (const k of Object.keys(imports.cairo)) {
+                                loaded[k] = imports.cairo[k];
+                            }
+                        }
+                        cache[prop] = loaded;
                     }
                     return cache[prop];
                 }
@@ -912,7 +980,10 @@ fn install_legacy_imports(
                 const iface = function () {
                     throw new TypeError(`Cannot instantiate interface ${params.Name || 'Anonymous'}`);
                 };
-                iface.name = params.Name || 'Interface';
+                Object.defineProperty(iface, 'name', {
+                    value: params.Name || 'Interface',
+                    configurable: true,
+                });
                 iface.$gtype = null;
                 iface._interfaceMethods = Object.create(null);
                 for (const key of Object.keys(params)) {

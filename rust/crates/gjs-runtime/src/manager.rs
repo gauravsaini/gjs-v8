@@ -182,6 +182,22 @@ impl GjsRuntimeManager {
                             export_names: vec!["default".into()],
                             evaluator: Box::new(move |ctx, _| {
                                 let ns_obj = gi_eval.load_namespace(ctx, &name, version.as_deref())?;
+                                if name == "cairo" {
+                                    // Match upstream GJS `overrides/cairo.js`: merge built-in
+                                    // cairo bindings (`ImageSurface`, `Context`, `Format`, ...)
+                                    // onto the `gi://cairo` GIR namespace object.
+                                    if let Ok(cairo_mod) = ctx
+                                        .global()
+                                        .and_then(|g| g.get_property("imports"))
+                                        .and_then(|imp| imp.get_property("cairo"))
+                                    {
+                                        for key in ["Format", "ImageSurface", "Context"] {
+                                            if let Ok(val) = cairo_mod.get_property(key) {
+                                                let _ = ns_obj.set_property(key, &val);
+                                            }
+                                        }
+                                    }
+                                }
                                 Ok(vec![("default".into(), ns_obj)])
                             }),
                         }
