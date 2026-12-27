@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define GJS_ENGINE_ABI_VERSION 4u
+#define GJS_ENGINE_ABI_VERSION 5u
 
 typedef enum GjsEngineKind {
     GJS_ENGINE_UNKNOWN = 0,
@@ -39,7 +39,8 @@ typedef enum GjsEngineCaps {
     GJS_CAP_DEBUGGER = 1u << 7,
     GJS_CAP_TYPED_ARRAYS = 1u << 8,
     GJS_CAP_FAST_API = 1u << 9,
-    GJS_CAP_CDP_INSPECTOR = 1u << 10
+    GJS_CAP_CDP_INSPECTOR = 1u << 10,
+    GJS_CAP_LIVE_CDP_INSPECTOR = 1u << 11
 } GjsEngineCaps;
 
 typedef enum GjsStatus {
@@ -203,6 +204,27 @@ typedef void (*GjsUnhandledRejectionCallback)(GjsEngineContext* ctx,
                                               const char* reason_utf8,
                                               const char* stack_utf8,
                                               void* userdata);
+
+/* ABI v5: Live bidirectional Chrome DevTools Protocol (CDP) Inspector host callbacks. */
+typedef void (*GjsInspectorSendCallback)(const char* message_json,
+                                         size_t len,
+                                         void* userdata);
+
+typedef bool (*GjsInspectorWaitMessageCallback)(const char** out_msg,
+                                                size_t* out_len,
+                                                void* userdata);
+
+typedef void (*GjsInspectorRunIfWaitingCallback)(void* userdata);
+
+typedef void (*GjsInspectorInterruptCallback)(GjsEngineContext* ctx,
+                                              void* userdata);
+
+typedef struct GjsInspectorCallbacks {
+    GjsInspectorSendCallback send_message;
+    GjsInspectorWaitMessageCallback wait_for_message;
+    GjsInspectorRunIfWaitingCallback run_if_waiting_for_debugger;
+    void* userdata;
+} GjsInspectorCallbacks;
 
 /* ABI v3: Zero-handle fast native call & primitive property accessor signatures. */
 typedef int64_t (*GjsFastI64Fn0)(void);
@@ -433,6 +455,23 @@ typedef struct GjsEngineVTable {
         GjsEngineContext* ctx,
         GjsUnhandledRejectionCallback cb,
         void* userdata);
+
+    /* ABI v5: Live bidirectional CDP Inspector (breakpoints, stepping, notifications,
+     * `--inspect-brk`, and thread-safe interrupt wakeup) */
+    GjsStatus (*inspector_attach)(GjsEngineContext* ctx,
+                                  const GjsInspectorCallbacks* callbacks,
+                                  bool wait_for_debugger);
+    void (*inspector_detach)(GjsEngineContext* ctx);
+    GjsStatus (*inspector_dispatch_message)(GjsEngineContext* ctx,
+                                            const char* message_json,
+                                            size_t len);
+    GjsStatus (*inspector_reset_session)(GjsEngineContext* ctx,
+                                         bool wait_for_debugger);
+    GjsStatus (*inspector_schedule_pause)(GjsEngineContext* ctx,
+                                          const char* reason_utf8);
+    GjsStatus (*inspector_request_interrupt)(GjsEngineContext* ctx,
+                                             GjsInspectorInterruptCallback cb,
+                                             void* userdata);
 } GjsEngineVTable;
 
 /* Symbol exported by every dynamically loadable C++ engine adapter (.so). */

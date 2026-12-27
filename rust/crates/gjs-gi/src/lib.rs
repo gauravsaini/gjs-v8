@@ -848,6 +848,32 @@ pub fn main_context_iteration(may_block: bool) -> bool {
     unsafe { gi_bridge_main_context_iteration(may_block) }
 }
 
+/// Thread-safely schedule a one-shot callback on GLib's default `GMainContext`
+/// at `G_PRIORITY_HIGH`, waking a sleeping `GLib.MainLoop` immediately.
+/// Leak-free: the boxed closure is always destroyed by GLib even if the main loop exits first.
+pub fn invoke_on_main_context<F: FnOnce() + Send + 'static>(f: F) {
+    type BoxedTask = Option<Box<dyn FnOnce() + Send + 'static>>;
+    unsafe extern "C" fn trampoline(ud: *mut c_void) {
+        if ud.is_null() {
+            return;
+        }
+        let slot = &mut *(ud as *mut BoxedTask);
+        if let Some(task) = slot.take() {
+            task();
+        }
+    }
+    unsafe extern "C" fn destroy_task(ud: *mut c_void) {
+        if !ud.is_null() {
+            drop(Box::from_raw(ud as *mut BoxedTask));
+        }
+    }
+    let raw = Box::into_raw(Box::new(Some(Box::new(f) as Box<dyn FnOnce() + Send + 'static>)))
+        as *mut c_void;
+    unsafe {
+        gi_bridge_main_context_invoke_full(Some(trampoline), raw, destroy_task);
+    }
+}
+
 /// Emit a GLib `G_LOG_LEVEL_WARNING` message in the `"Gjs"` log domain
 /// (used e.g. for unhandled promise rejections matching upstream `testPromise.js`).
 pub fn emit_gjs_warning(msg: &str) {

@@ -83,8 +83,12 @@ pub fn install_gjs_globals(
         let _ = err.flush();
         inv.ctx.undefined()
     })?;
+    let inspector_active = ctx.make_function("__gjs_inspector_active", |inv| {
+        inv.ctx.make_bool(inv.ctx.is_inspector_attached())
+    })?;
     global.set_property("__gjs_console_out", &console_out)?;
     global.set_property("__gjs_console_err", &console_err)?;
+    global.set_property("__gjs_inspector_active", &inspector_active)?;
     global.set_property("window", &global)?;
 
     // ARGV
@@ -298,10 +302,26 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 };
             }
 
+            const _nativeConsole = (typeof globalThis.console === 'object' && globalThis.console !== null)
+                ? globalThis.console
+                : null;
             const _consoleOut = globalThis.__gjs_console_out;
             const _consoleErr = globalThis.__gjs_console_err;
+            const _isInspectorActive = globalThis.__gjs_inspector_active;
             delete globalThis.__gjs_console_out;
             delete globalThis.__gjs_console_err;
+            delete globalThis.__gjs_inspector_active;
+
+            function _emitInspectorConsole(method, args) {
+                if (_nativeConsole && typeof _isInspectorActive === 'function' && _isInspectorActive()) {
+                    const fn = _nativeConsole[method];
+                    if (typeof fn === 'function') {
+                        try {
+                            fn.apply(_nativeConsole, args);
+                        } catch (_e) {}
+                    }
+                }
+            }
 
             const DEFAULT_LOG_DOMAIN = 'Gjs-Console';
 
@@ -382,6 +402,8 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                     if (condition)
                         return;
 
+                    _emitInspectorConsole('assert', [false, ...data]);
+
                     const message = 'Assertion failed';
 
                     if (data.length === 0) {
@@ -396,6 +418,7 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 clear() {
+                    _emitInspectorConsole('clear', []);
                     this.#groupIndentation = '';
                     try {
                         const GjsPrivate = globalThis.imports && globalThis.imports.gi && globalThis.imports.gi.GjsPrivate;
@@ -408,18 +431,22 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 debug(...data) {
+                    _emitInspectorConsole('debug', data);
                     this.#logger('debug', data);
                 }
 
                 error(...data) {
+                    _emitInspectorConsole('error', data);
                     this.#logger('error', data);
                 }
 
                 info(...data) {
+                    _emitInspectorConsole('info', data);
                     this.#logger('info', data);
                 }
 
                 log(...data) {
+                    _emitInspectorConsole('log', data);
                     this.#logger('log', data);
                 }
 
@@ -428,16 +455,19 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 trace(...data) {
+                    _emitInspectorConsole('trace', data);
                     if (data.length === 0)
                         data = ['Trace'];
                     this.#logger('trace', data);
                 }
 
                 warn(...data) {
+                    _emitInspectorConsole('warn', data);
                     this.#logger('warn', data);
                 }
 
                 dir(item, options) {
+                    _emitInspectorConsole('dir', [item]);
                     const object = formatGenerically(item);
                     this.#printer('dir', [object], options);
                 }
@@ -447,6 +477,7 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 count(label = 'default') {
+                    _emitInspectorConsole('count', [label]);
                     const key = String(label);
                     this.#countLabels[key] = (this.#countLabels[key] ?? 0) + 1;
                     const concat = `${key}: ${this.#countLabels[key]}`;
@@ -454,6 +485,7 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 countReset(label = 'default') {
+                    _emitInspectorConsole('countReset', [label]);
                     const key = String(label);
                     const count = this.#countLabels[key];
                     if (typeof count !== 'number') {
@@ -464,6 +496,7 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 group(...data) {
+                    _emitInspectorConsole('group', data);
                     this.#logger('group', data);
                     this.#groupIndentation += '  ';
                 }
@@ -473,15 +506,18 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 groupEnd() {
+                    _emitInspectorConsole('groupEnd', []);
                     this.#groupIndentation = this.#groupIndentation.slice(0, -2);
                 }
 
                 time(label = 'default') {
+                    _emitInspectorConsole('time', [label]);
                     const key = String(label);
                     this.#timeLabels[key] = _nowMicros();
                 }
 
                 timeLog(label = 'default', ...data) {
+                    _emitInspectorConsole('timeLog', [label, ...data]);
                     const key = String(label);
                     const startTime = this.#timeLabels[key];
                     if (typeof startTime !== 'number') {
@@ -497,6 +533,7 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
                 }
 
                 timeEnd(label = 'default') {
+                    _emitInspectorConsole('timeEnd', [label]);
                     const key = String(label);
                     const startTime = this.#timeLabels[key];
                     if (typeof startTime !== 'number') {

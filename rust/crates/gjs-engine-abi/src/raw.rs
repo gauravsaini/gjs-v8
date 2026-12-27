@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
-pub const GJS_ENGINE_ABI_VERSION: u32 = 4;
+pub const GJS_ENGINE_ABI_VERSION: u32 = 5;
 pub const GJS_VALUE_HANDLE_INVALID: GjsValueHandle = 0;
 
 pub type GjsValueHandle = u64;
@@ -29,6 +29,7 @@ pub const GJS_CAP_DEBUGGER: u32 = 1 << 7;
 pub const GJS_CAP_TYPED_ARRAYS: u32 = 1 << 8;
 pub const GJS_CAP_FAST_API: u32 = 1 << 9;
 pub const GJS_CAP_CDP_INSPECTOR: u32 = 1 << 10;
+pub const GJS_CAP_LIVE_CDP_INSPECTOR: u32 = 1 << 11;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,32 @@ pub type GjsUnhandledRejectionCallback = Option<
         userdata: *mut c_void,
     ),
 >;
+
+pub type GjsInspectorSendCallback = Option<
+    unsafe extern "C" fn(message_json: *const c_char, len: usize, userdata: *mut c_void),
+>;
+
+pub type GjsInspectorWaitMessageCallback = Option<
+    unsafe extern "C" fn(
+        out_msg: *mut *const c_char,
+        out_len: *mut usize,
+        userdata: *mut c_void,
+    ) -> bool,
+>;
+
+pub type GjsInspectorRunIfWaitingCallback = Option<unsafe extern "C" fn(userdata: *mut c_void)>;
+
+pub type GjsInspectorInterruptCallback =
+    Option<unsafe extern "C" fn(ctx: *mut GjsEngineContext, userdata: *mut c_void)>;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GjsInspectorCallbacks {
+    pub send_message: GjsInspectorSendCallback,
+    pub wait_for_message: GjsInspectorWaitMessageCallback,
+    pub run_if_waiting_for_debugger: GjsInspectorRunIfWaitingCallback,
+    pub userdata: *mut c_void,
+}
 
 pub type GjsFastI64Fn0 = Option<unsafe extern "C" fn() -> i64>;
 pub type GjsFastBoolGetter =
@@ -519,6 +546,30 @@ pub struct GjsEngineVTable {
     pub context_set_unhandled_rejection_callback: unsafe extern "C" fn(
         ctx: *mut GjsEngineContext,
         cb: GjsUnhandledRejectionCallback,
+        userdata: *mut c_void,
+    ) -> GjsStatus,
+    pub inspector_attach: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        callbacks: *const GjsInspectorCallbacks,
+        wait_for_debugger: bool,
+    ) -> GjsStatus,
+    pub inspector_detach: unsafe extern "C" fn(ctx: *mut GjsEngineContext),
+    pub inspector_dispatch_message: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        message_json: *const c_char,
+        len: usize,
+    ) -> GjsStatus,
+    pub inspector_reset_session: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        wait_for_debugger: bool,
+    ) -> GjsStatus,
+    pub inspector_schedule_pause: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        reason_utf8: *const c_char,
+    ) -> GjsStatus,
+    pub inspector_request_interrupt: unsafe extern "C" fn(
+        ctx: *mut GjsEngineContext,
+        cb: GjsInspectorInterruptCallback,
         userdata: *mut c_void,
     ) -> GjsStatus,
 }

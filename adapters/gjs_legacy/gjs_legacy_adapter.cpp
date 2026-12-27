@@ -250,6 +250,12 @@ GjsStatus unsup_fast_i32_acc(GjsEngineContext*, GjsValueHandle, const char*, uin
 GjsStatus unsup_fast_f64_acc(GjsEngineContext*, GjsValueHandle, const char*, uint64_t, GjsFastF64Getter, GjsFastF64Setter, void*, GjsFinalizerCallback) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_fast_void_method(GjsEngineContext*, const char*, uint64_t, GjsFastVoidMethod, void*, GjsFinalizerCallback, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_cdp_dispatch(GjsEngineContext*, const char*, size_t, GjsOwnedString*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_insp_attach(GjsEngineContext*, const GjsInspectorCallbacks*, bool) { return GJS_ERR_UNSUPPORTED; }
+void unsup_insp_detach(GjsEngineContext*) {}
+GjsStatus unsup_insp_dispatch(GjsEngineContext*, const char*, size_t) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_insp_reset(GjsEngineContext*, bool) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_insp_sched_pause(GjsEngineContext*, const char*) { return GJS_ERR_UNSUPPORTED; }
+GjsStatus unsup_insp_req_int(GjsEngineContext*, GjsInspectorInterruptCallback, void*) { return GJS_ERR_UNSUPPORTED; }
 
 const GjsEngineVTable kLegacyVTable = {
     GJS_ENGINE_ABI_VERSION,
@@ -317,6 +323,12 @@ const GjsEngineVTable kLegacyVTable = {
     unsup_fast_void_method,
     unsup_cdp_dispatch,
     unsup_rej,
+    unsup_insp_attach,
+    unsup_insp_detach,
+    unsup_insp_dispatch,
+    unsup_insp_reset,
+    unsup_insp_sched_pause,
+    unsup_insp_req_int,
 };
 
 }  // namespace

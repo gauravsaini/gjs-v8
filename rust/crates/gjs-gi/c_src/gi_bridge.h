@@ -639,6 +639,12 @@ bool gi_bridge_resources_lookup_utf8(const char* resource_path,
                                      size_t* out_len,
                                      char** out_err);
 
+/* Thread-safe high-priority GLib default GMainContext wakeup (e.g. live CDP attach). */
+typedef void (*GiBridgeMainContextInvokeCb)(void* userdata);
+void gi_bridge_main_context_invoke_full(GiBridgeMainContextInvokeCb cb,
+                                        void* userdata,
+                                        GiBridgeDestroyFn destroy_cb);
+
 #ifdef __cplusplus
 }
 #endif

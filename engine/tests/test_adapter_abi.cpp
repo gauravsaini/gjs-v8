@@ -377,6 +377,13 @@ int main(int argc, char** argv) {
         const char* cdp_req = "{\"id\":1,\"method\":\"Runtime.enable\"}";
         CHECK(vt->inspector_cdp_dispatch(ctx.raw(), cdp_req, std::strlen(cdp_req), &dummy_json) == GJS_ERR_UNSUPPORTED);
         CHECK(vt->context_set_unhandled_rejection_callback(ctx.raw(), cb_unhandled_rejection, nullptr) == GJS_ERR_UNSUPPORTED);
+        GjsInspectorCallbacks dummy_cbs{};
+        CHECK((info.caps & GJS_CAP_LIVE_CDP_INSPECTOR) == 0);
+        CHECK(vt->inspector_attach(ctx.raw(), &dummy_cbs, false) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->inspector_dispatch_message(ctx.raw(), cdp_req, std::strlen(cdp_req)) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->inspector_reset_session(ctx.raw(), false) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->inspector_schedule_pause(ctx.raw(), "test") == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->inspector_request_interrupt(ctx.raw(), nullptr, nullptr) == GJS_ERR_UNSUPPORTED);
         const char* code = "const GLib = imports.gi.GLib; if (GLib.MAJOR_VERSION < 2) throw new Error('bad');";
         GjsStatus st = vt->eval_script(ctx.raw(), code, std::strlen(code), "legacy_smoke.js", nullptr);
         CHECK(st == GJS_OK);
@@ -961,6 +968,85 @@ int main(int argc, char** argv) {
 
         /* Clearing callback with NULL must succeed */
         CHECK(vt->context_set_unhandled_rejection_callback(ctx.raw(), nullptr, nullptr) == GJS_OK);
+    }
+
+    /* 14b. ABI v5: Live Bidirectional CDP Inspector (notifications, pause, step, resume) */
+    if ((info.caps & GJS_CAP_LIVE_CDP_INSPECTOR) != 0) {
+        struct LiveCdpTestState {
+            std::vector<std::string> sent;
+            std::vector<std::string> scripted_pause_cmds;
+            size_t cmd_idx = 0;
+            std::string current_buf;
+            bool ran_if_waiting = false;
+        };
+        LiveCdpTestState lstate{};
+        lstate.scripted_pause_cmds.push_back("{\"id\":101,\"method\":\"Debugger.stepOver\"}");
+        lstate.scripted_pause_cmds.push_back("{\"id\":102,\"method\":\"Debugger.resume\"}");
+
+        auto send_cb = [](const char* msg, size_t len, void* ud) {
+            auto* st = static_cast<LiveCdpTestState*>(ud);
+            st->sent.emplace_back(msg, len);
+        };
+        auto wait_cb = [](const char** out_msg, size_t* out_len, void* ud) -> bool {
+            auto* st = static_cast<LiveCdpTestState*>(ud);
+            if (st->cmd_idx >= st->scripted_pause_cmds.size()) {
+                *out_msg = nullptr;
+                *out_len = 0;
+                return false;
+            }
+            st->current_buf = st->scripted_pause_cmds[st->cmd_idx++];
+            *out_msg = st->current_buf.data();
+            *out_len = st->current_buf.size();
+            return true;
+        };
+        auto run_if_waiting_cb = [](void* ud) {
+            static_cast<LiveCdpTestState*>(ud)->ran_if_waiting = true;
+        };
+
+        GjsInspectorCallbacks cbs{};
+        cbs.send_message = send_cb;
+        cbs.wait_for_message = wait_cb;
+        cbs.run_if_waiting_for_debugger = run_if_waiting_cb;
+        cbs.userdata = &lstate;
+
+        CHECK(vt->inspector_attach(ctx.raw(), &cbs, /*wait_for_debugger=*/true) == GJS_OK);
+        const char* m_rt = "{\"id\":10,\"method\":\"Runtime.enable\"}";
+        const char* m_dbg = "{\"id\":11,\"method\":\"Debugger.enable\"}";
+        const char* m_run = "{\"id\":12,\"method\":\"Runtime.runIfWaitingForDebugger\"}";
+        CHECK(vt->inspector_dispatch_message(ctx.raw(), m_rt, std::strlen(m_rt)) == GJS_OK);
+        CHECK(vt->inspector_dispatch_message(ctx.raw(), m_dbg, std::strlen(m_dbg)) == GJS_OK);
+        CHECK(vt->inspector_dispatch_message(ctx.raw(), m_run, std::strlen(m_run)) == GJS_OK);
+        CHECK(lstate.ran_if_waiting);
+
+        const char* dbg_sc = "let a = 20;\nlet b = a + 22;\nb;\n";
+        GjsValueHandle dbg_res = 0;
+        CHECK(vt->eval_script(ctx.raw(), dbg_sc, std::strlen(dbg_sc), "live_cdp_abi_v5.js", &dbg_res) == GJS_OK);
+        int32_t dbg_val = 0;
+        CHECK(vt->value_get_i32(ctx.raw(), dbg_res, &dbg_val) == GJS_OK && dbg_val == 42);
+        vt->value_release(ctx.raw(), dbg_res);
+
+        bool saw_ctx_created = false;
+        bool saw_script_parsed = false;
+        int paused_count = 0;
+        int resumed_count = 0;
+        for (const auto& frame : lstate.sent) {
+            if (frame.find("Runtime.executionContextCreated") != std::string::npos) saw_ctx_created = true;
+            if (frame.find("Debugger.scriptParsed") != std::string::npos &&
+                frame.find("live_cdp_abi_v5.js") != std::string::npos) saw_script_parsed = true;
+            if (frame.find("Debugger.paused") != std::string::npos) paused_count++;
+            if (frame.find("Debugger.resumed") != std::string::npos) resumed_count++;
+        }
+        CHECK(saw_ctx_created);
+        CHECK(saw_script_parsed);
+        CHECK(paused_count >= 2); /* initial break + post-stepOver pause */
+        CHECK(resumed_count >= 2);
+        CHECK(lstate.cmd_idx == 2);
+
+        CHECK(vt->inspector_reset_session(ctx.raw(), false) == GJS_OK);
+        vt->inspector_detach(ctx.raw());
+    } else {
+        GjsInspectorCallbacks dummy_cbs{};
+        CHECK(vt->inspector_attach(ctx.raw(), &dummy_cbs, false) == GJS_ERR_UNSUPPORTED);
     }
 
     /* 15. Memory Stats & Stack Trace */

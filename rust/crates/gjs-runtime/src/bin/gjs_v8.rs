@@ -25,7 +25,8 @@ fn print_usage() {
            -I, --include-path=DIR       Add DIR to module search paths\n\
            -d, --debugger               Start interactive debugger / REPL inspection mode\n\
            --inspect-stdio              Run Chrome DevTools Protocol (CDP) JSON-RPC over stdin/stdout\n\
-           --inspect[=HOST:PORT]        Start HTTP + WebSocket CDP inspector server (default: 127.0.0.1:9229)\n\
+           --inspect[=HOST:PORT]        Start live HTTP + WebSocket CDP inspector server (default: 127.0.0.1:9229)\n\
+           --inspect-brk[=HOST:PORT]    Start live CDP inspector and break on first statement of target script\n\
            --profile[=FILE]             Record engine CPU profile (.syscap Sysprof capture or Chrome JSON; default: gjs-v8-profile.json)\n\
            --engine=BACKEND             Select engine backend: v8 | spidermonkey | gjs-legacy\n\
            --diagnostics                Print runtime backend diagnostics to stderr\n\
@@ -158,6 +159,7 @@ fn main() -> ExitCode {
     let mut debugger_mode = false;
     let mut inspect_stdio = false;
     let mut inspect_addr: Option<String> = None;
+    let mut inspect_brk = false;
     let mut profile_output: Option<PathBuf> = None;
     let mut command_code: Option<String> = None;
     let mut engine_override: Option<String> = None;
@@ -193,6 +195,10 @@ fn main() -> ExitCode {
             "-d" | "--debugger" => debugger_mode = true,
             "--inspect-stdio" => inspect_stdio = true,
             "--inspect" => inspect_addr = Some("127.0.0.1:9229".into()),
+            "--inspect-brk" => {
+                inspect_addr = Some("127.0.0.1:9229".into());
+                inspect_brk = true;
+            }
             "--profile" => profile_output = Some(PathBuf::from("gjs-v8-profile.json")),
             "--diagnostics" => show_diagnostics = true,
             "--version" => show_version = true,
@@ -229,14 +235,10 @@ fn main() -> ExitCode {
                 } else if let Some(val) = other.strip_prefix("--include-path=") {
                     search_paths.push(PathBuf::from(val));
                 } else if let Some(val) = other.strip_prefix("--inspect=") {
-                    let target = if val.is_empty() {
-                        "127.0.0.1:9229".to_string()
-                    } else if !val.contains(':') {
-                        format!("127.0.0.1:{val}")
-                    } else {
-                        val.to_string()
-                    };
-                    inspect_addr = Some(target);
+                    inspect_addr = Some(gjs_runtime::cdp_server::parse_inspect_addr(val));
+                } else if let Some(val) = other.strip_prefix("--inspect-brk=") {
+                    inspect_addr = Some(gjs_runtime::cdp_server::parse_inspect_addr(val));
+                    inspect_brk = true;
                 } else if let Some(val) = other.strip_prefix("--profile=") {
                     let target = if val.is_empty() {
                         "gjs-v8-profile.json"
@@ -325,10 +327,10 @@ fn main() -> ExitCode {
         false
     };
 
-    let run_inspector_mode = |mgr: &GjsRuntimeManager| -> ExitCode {
+    let run_legacy_inspector_mode = |mgr: &GjsRuntimeManager| -> ExitCode {
         if !mgr.info().has_cdp_inspector() {
             eprintln!(
-                "gjs-v8: selected engine '{}' does not support ABI v3 CDP inspector",
+                "gjs-v8: selected engine '{}' does not support CDP inspector",
                 mgr.selected_engine().as_str()
             );
             return ExitCode::from(1);
@@ -362,6 +364,58 @@ fn main() -> ExitCode {
         }
     };
 
+    let use_live_inspector = inspect_addr.is_some() && !inspect_stdio;
+    let live_inspector = if use_live_inspector {
+        let addr = inspect_addr.as_deref().unwrap_or("127.0.0.1:9229");
+        if mgr.info().has_live_cdp_inspector() {
+            let target_title = script_file
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(if command_code.is_some() {
+                    "<command-line>"
+                } else {
+                    "gjs-v8"
+                })
+                .to_string();
+            let target_url = if let Some(ref p) = script_file {
+                let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                format!("file://{}", abs.display())
+            } else {
+                "file:///gjs-v8".to_string()
+            };
+            match gjs_runtime::cdp_server::LiveCdpServer::start(
+                &mgr,
+                addr,
+                inspect_brk,
+                &target_title,
+                &target_url,
+            ) {
+                Ok(srv) => Some(srv),
+                Err(e) => {
+                    eprintln!("gjs-v8: failed to start live CDP inspector on {addr}: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else if inspect_brk {
+            eprintln!(
+                "gjs-v8: --inspect-brk requires a backend with live CDP inspector support (use --engine=v8)"
+            );
+            return ExitCode::from(1);
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let has_target = command_code.is_some() || script_file.is_some();
+    if inspect_brk && has_target {
+        if let Some(ref srv) = live_inspector {
+            srv.wait_for_debugger_start();
+        }
+    }
+
     let mut exit_code = if let Some(code) = command_code {
         let res = if as_module {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -371,8 +425,11 @@ fn main() -> ExitCode {
         };
         match res {
             Ok(()) => {
-                if inspect_stdio || inspect_addr.is_some() {
-                    run_inspector_mode(&mgr)
+                if let Some(ref srv) = live_inspector {
+                    srv.wait_for_disconnect_if_connected();
+                    ExitCode::SUCCESS
+                } else if inspect_stdio || inspect_addr.is_some() {
+                    run_legacy_inspector_mode(&mgr)
                 } else if debugger_mode {
                     run_repl(&mgr, true)
                 } else {
@@ -381,14 +438,20 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("Uncaught exception: {err}");
+                if let Some(ref srv) = live_inspector {
+                    srv.wait_for_disconnect_if_connected();
+                }
                 ExitCode::from(1)
             }
         }
     } else if let Some(path) = script_file {
         match mgr.eval_file(&path, as_module) {
             Ok(()) => {
-                if inspect_stdio || inspect_addr.is_some() {
-                    run_inspector_mode(&mgr)
+                if let Some(ref srv) = live_inspector {
+                    srv.wait_for_disconnect_if_connected();
+                    ExitCode::SUCCESS
+                } else if inspect_stdio || inspect_addr.is_some() {
+                    run_legacy_inspector_mode(&mgr)
                 } else if debugger_mode {
                     run_repl(&mgr, true)
                 } else {
@@ -397,14 +460,24 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("Uncaught exception: {err}");
+                if let Some(ref srv) = live_inspector {
+                    srv.wait_for_disconnect_if_connected();
+                }
                 ExitCode::from(1)
             }
         }
+    } else if let Some(ref srv) = live_inspector {
+        srv.run_forever();
+        ExitCode::SUCCESS
     } else if inspect_stdio || inspect_addr.is_some() {
-        run_inspector_mode(&mgr)
+        run_legacy_inspector_mode(&mgr)
     } else {
         run_repl(&mgr, debugger_mode)
     };
+
+    if let Some(srv) = live_inspector {
+        srv.shutdown();
+    }
 
     if profiling_active {
         if let Some(ref prof_path) = profile_output {

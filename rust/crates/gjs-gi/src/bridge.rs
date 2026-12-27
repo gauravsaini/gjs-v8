@@ -972,6 +972,12 @@ extern "C" {
         out_len: *mut usize,
         out_err: *mut *mut c_char,
     ) -> bool;
+
+    pub fn gi_bridge_main_context_invoke_full(
+        cb: Option<unsafe extern "C" fn(*mut c_void)>,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    );
 }
 
 pub unsafe fn take_c_err(err_ptr: *mut c_char) -> String {

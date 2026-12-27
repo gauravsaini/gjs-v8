@@ -3021,6 +3021,23 @@ GjsStatus sm_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_jso
     return GJS_OK;
 }
 
+GjsStatus sm_inspector_attach(GjsEngineContext*, const GjsInspectorCallbacks*, bool) {
+    return GJS_ERR_UNSUPPORTED;
+}
+void sm_inspector_detach(GjsEngineContext*) {}
+GjsStatus sm_inspector_dispatch_message(GjsEngineContext*, const char*, size_t) {
+    return GJS_ERR_UNSUPPORTED;
+}
+GjsStatus sm_inspector_reset_session(GjsEngineContext*, bool) {
+    return GJS_ERR_UNSUPPORTED;
+}
+GjsStatus sm_inspector_schedule_pause(GjsEngineContext*, const char*) {
+    return GJS_ERR_UNSUPPORTED;
+}
+GjsStatus sm_inspector_request_interrupt(GjsEngineContext*, GjsInspectorInterruptCallback, void*) {
+    return GJS_ERR_UNSUPPORTED;
+}
+
 const GjsEngineVTable kSmVTable = {
     GJS_ENGINE_ABI_VERSION,
     sm_get_engine_info,
@@ -3087,6 +3104,12 @@ const GjsEngineVTable kSmVTable = {
     sm_value_make_fast_void_method,
     sm_inspector_cdp_dispatch,
     sm_context_set_unhandled_rejection_callback,
+    sm_inspector_attach,
+    sm_inspector_detach,
+    sm_inspector_dispatch_message,
+    sm_inspector_reset_session,
+    sm_inspector_schedule_pause,
+    sm_inspector_request_interrupt,
 };
 
 }  // namespace

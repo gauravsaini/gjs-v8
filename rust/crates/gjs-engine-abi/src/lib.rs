@@ -56,6 +56,9 @@ impl EngineInfo {
     pub fn has_cdp_inspector(&self) -> bool {
         (self.caps & GJS_CAP_CDP_INSPECTOR) != 0
     }
+    pub fn has_live_cdp_inspector(&self) -> bool {
+        (self.caps & GJS_CAP_LIVE_CDP_INSPECTOR) != 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +349,7 @@ impl EngineRuntime {
             runtime: self.inner.clone(),
             raw: raw_ctx,
             alive: Cell::new(true),
+            inspector_attached: Cell::new(false),
             resolver_box: RefCell::new(None),
             rejection_box: RefCell::new(None),
         });
@@ -388,6 +392,7 @@ struct ContextInner {
     runtime: Rc<RuntimeInner>,
     raw: *mut GjsEngineContext,
     alive: Cell<bool>,
+    inspector_attached: Cell<bool>,
     resolver_box: RefCell<Option<Box<ModuleResolverState>>>,
     rejection_box: RefCell<Option<Box<RejectionHandlerState>>>,
 }
@@ -395,12 +400,38 @@ struct ContextInner {
 impl Drop for ContextInner {
     fn drop(&mut self) {
         self.alive.set(false);
+        self.inspector_attached.set(false);
         if !self.raw.is_null() {
             unsafe { (self.runtime.adapter.vtable().context_destroy)(self.raw) };
             self.raw = std::ptr::null_mut();
         }
         self.resolver_box.borrow_mut().take();
         self.rejection_box.borrow_mut().take();
+    }
+}
+
+/// Thread-safe handle allowing a background thread (e.g. WebSocket reader) to
+/// request a V8 isolate interrupt on the owning context.
+///
+/// SAFETY CONTRACT: Caller must invalidate and drop all uses (and join any
+/// background threads using this handle) BEFORE calling `inspector_detach` or
+/// dropping the owning `EngineContext`.
+#[derive(Clone, Copy)]
+pub struct RawInspectorInterruptHandle {
+    vtable: &'static GjsEngineVTable,
+    raw_ctx: *mut GjsEngineContext,
+}
+
+unsafe impl Send for RawInspectorInterruptHandle {}
+unsafe impl Sync for RawInspectorInterruptHandle {}
+
+impl RawInspectorInterruptHandle {
+    pub unsafe fn request_interrupt(
+        &self,
+        cb: GjsInspectorInterruptCallback,
+        userdata: *mut c_void,
+    ) -> GjsStatus {
+        (self.vtable.inspector_request_interrupt)(self.raw_ctx, cb, userdata)
     }
 }
 
@@ -1220,6 +1251,57 @@ impl EngineContext {
         };
         self.check_status(st, "inspector_cdp_dispatch")?;
         Ok(take_owned_string(self.vt(), out))
+    }
+
+    pub fn is_inspector_attached(&self) -> bool {
+        self.inner.inspector_attached.get()
+    }
+
+    pub fn inspector_attach_raw(
+        &self,
+        callbacks: &GjsInspectorCallbacks,
+        wait_for_debugger: bool,
+    ) -> EngineResult<()> {
+        let st = unsafe {
+            (self.vt().inspector_attach)(self.raw(), callbacks as *const _, wait_for_debugger)
+        };
+        self.check_status(st, "inspector_attach")?;
+        self.inner.inspector_attached.set(true);
+        Ok(())
+    }
+
+    pub fn inspector_detach(&self) {
+        self.inner.inspector_attached.set(false);
+        unsafe { (self.vt().inspector_detach)(self.raw()) };
+    }
+
+    pub fn inspector_dispatch_message(&self, message_json: &str) -> EngineResult<()> {
+        let st = unsafe {
+            (self.vt().inspector_dispatch_message)(
+                self.raw(),
+                message_json.as_ptr() as *const c_char,
+                message_json.len(),
+            )
+        };
+        self.check_status(st, "inspector_dispatch_message")
+    }
+
+    pub fn inspector_reset_session(&self, wait_for_debugger: bool) -> EngineResult<()> {
+        let st = unsafe { (self.vt().inspector_reset_session)(self.raw(), wait_for_debugger) };
+        self.check_status(st, "inspector_reset_session")
+    }
+
+    pub fn inspector_schedule_pause(&self, reason: &str) -> EngineResult<()> {
+        let c_reason = CString::new(reason).unwrap_or_default();
+        let st = unsafe { (self.vt().inspector_schedule_pause)(self.raw(), c_reason.as_ptr()) };
+        self.check_status(st, "inspector_schedule_pause")
+    }
+
+    pub fn inspector_raw_interrupt_handle(&self) -> RawInspectorInterruptHandle {
+        RawInspectorInterruptHandle {
+            vtable: self.inner.runtime.adapter.vtable(),
+            raw_ctx: self.raw(),
+        }
     }
 
     pub fn make_function<F>(&self, name: &str, f: F) -> EngineResult<JsValue>

@@ -434,6 +434,7 @@ struct V8Context {
     std::unordered_set<DynamicImportState*> live_dynamic_imports;
 
     uint32_t js_call_depth = 0;
+    uint32_t inspector_reentry_depth = 0;
     bool draining_microtasks = false;
 
     GjsUnhandledRejectionCallback unhandled_rejection_cb = nullptr;
@@ -694,12 +695,38 @@ GjsStatus synthetic_export_setter(GjsEngineContext* c, const char* export_name,
     return GJS_OK;
 }
 
+void inspector_enter_internal_script(V8Context* ctx);
+void inspector_leave_internal_script(V8Context* ctx);
+bool inspector_in_internal_script(V8Context* ctx);
+bool inspector_arm_start_breakpoint_if_needed(V8Context* ctx, const char* url);
+void inspector_clear_start_breakpoint_if_set(V8Context* ctx);
+
+inline bool is_internal_runtime_script(const char* filename) {
+    return filename && (std::strncmp(filename, "<gjs-", 5) == 0 ||
+                        std::strncmp(filename, "<gi-", 4) == 0);
+}
+
+struct InternalScriptPauseGuard {
+    V8Context* ctx = nullptr;
+    bool active = false;
+    InternalScriptPauseGuard(V8Context* c, bool should_guard)
+        : ctx(c), active(c && should_guard) {
+        if (active) inspector_enter_internal_script(ctx);
+    }
+    ~InternalScriptPauseGuard() {
+        if (active) inspector_leave_internal_script(ctx);
+    }
+    InternalScriptPauseGuard(const InternalScriptPauseGuard&) = delete;
+    InternalScriptPauseGuard& operator=(const InternalScriptPauseGuard&) = delete;
+};
+
 v8::MaybeLocal<v8::Value> v8_synthetic_eval_cb(v8::Local<v8::Context> lctx,
                                                v8::Local<v8::Module> mod) {
     v8::Isolate* iso = v8_current_isolate(lctx);
     auto* ctx = static_cast<V8Context*>(lctx->GetAlignedPointerFromEmbedderData(1));
     if (!ctx) return v8::MaybeLocal<v8::Value>();
     DepthGuard jg(ctx->js_call_depth);
+    InternalScriptPauseGuard pause_guard(ctx, true);
 
     auto it = ctx->synthetic_by_mod_hash.find(mod->GetIdentityHash());
     if (it == ctx->synthetic_by_mod_hash.end() || !it->second.eval_cb) {
@@ -1154,7 +1181,11 @@ void v8_get_engine_info(GjsEngineInfo* out_info) {
     out_info->caps = GJS_CAP_VALUE_API | GJS_CAP_ESM | GJS_CAP_SYNTHETIC_MODULES |
                      GJS_CAP_PROMISES | GJS_CAP_WEAK_FINALIZERS |
                      GJS_CAP_PROFILER | GJS_CAP_DEBUGGER | GJS_CAP_TYPED_ARRAYS |
-                     GJS_CAP_FAST_API | GJS_CAP_CDP_INSPECTOR;
+                     GJS_CAP_FAST_API | GJS_CAP_CDP_INSPECTOR
+#if GJS_V8_HAS_INSPECTOR
+                     | GJS_CAP_LIVE_CDP_INSPECTOR
+#endif
+                     ;
     out_info->engine_name = "Google V8";
     out_info->engine_version = v8::V8::GetVersion();
 }
@@ -2058,22 +2089,32 @@ GjsStatus v8_eval_script(GjsEngineContext* c, const char* source, size_t len,
     v8::Isolate* iso = ctx->rt->isolate;
 
     v8::TryCatch tc(iso);
+    const char* effective_fname = filename ? filename : "<eval>";
     v8::Local<v8::String> src = utf8_to_v8(iso, source, len);
-    v8::Local<v8::String> fname = cstr_to_v8(iso, filename ? filename : "<eval>");
+    v8::Local<v8::String> fname = cstr_to_v8(iso, effective_fname);
     v8::ScriptOrigin origin = make_script_origin(iso, fname);
+
+    bool is_internal = is_internal_runtime_script(filename) || inspector_in_internal_script(ctx);
+    bool armed_start_bp = !is_internal && inspector_arm_start_breakpoint_if_needed(ctx, effective_fname);
 
     v8::Local<v8::Script> script;
     if (!v8::Script::Compile(scope.local_ctx, src, &origin).ToLocal(&script)) {
+        if (armed_start_bp) inspector_clear_start_breakpoint_if_set(ctx);
         if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
         return GJS_ERR_EXCEPTION;
     }
     v8::Local<v8::Value> res;
     {
         DepthGuard jg(ctx->js_call_depth);
+        InternalScriptPauseGuard pause_guard(ctx, is_internal);
         if (!script->Run(scope.local_ctx).ToLocal(&res)) {
+            if (armed_start_bp) inspector_clear_start_breakpoint_if_set(ctx);
             if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
             return GJS_ERR_EXCEPTION;
         }
+    }
+    if (armed_start_bp) {
+        inspector_clear_start_breakpoint_if_set(ctx);
     }
     if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
         v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
@@ -2106,8 +2147,10 @@ GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
     v8::ScriptOrigin origin = make_module_origin(iso, name_str);
     v8::ScriptCompiler::Source v8_src(src_str, origin);
 
+    bool armed_start_bp = inspector_arm_start_breakpoint_if_needed(ctx, spec.c_str());
     v8::Local<v8::Module> mod;
     if (!v8::ScriptCompiler::CompileModule(iso, &v8_src).ToLocal(&mod)) {
+        if (armed_start_bp) inspector_clear_start_breakpoint_if_set(ctx);
         if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
         return GJS_ERR_EXCEPTION;
     }
@@ -2115,6 +2158,7 @@ GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
     ctx->spec_by_mod_hash[mod->GetIdentityHash()] = spec;
 
     if (mod->InstantiateModule(scope.local_ctx, v8_resolve_module_cb).IsNothing()) {
+        if (armed_start_bp) inspector_clear_start_breakpoint_if_set(ctx);
         if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
         return GJS_ERR_EXCEPTION;
     }
@@ -2123,6 +2167,7 @@ GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
     {
         DepthGuard jg(ctx->js_call_depth);
         if (!mod->Evaluate(scope.local_ctx).ToLocal(&eval_res)) {
+            if (armed_start_bp) inspector_clear_start_breakpoint_if_set(ctx);
             if (tc.HasCaught()) capture_try_catch(ctx, scope.local_ctx, tc);
             return GJS_ERR_EXCEPTION;
         }
@@ -2134,6 +2179,9 @@ GjsStatus v8_eval_module(GjsEngineContext* c, const char* source, size_t len,
     bool should_drain = (ctx->js_call_depth == 0 && !ctx->draining_microtasks);
     if (should_drain) {
         v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/false);
+    }
+    if (armed_start_bp) {
+        inspector_clear_start_breakpoint_if_set(ctx);
     }
 
     if (eval_res->IsPromise()) {
@@ -3101,6 +3149,135 @@ std::vector<uint16_t> utf8_to_utf16(const char* src, size_t len) {
     return out;
 }
 
+void dispatch_protocol_utf8(v8_inspector::V8InspectorSession* session,
+                            const char* data, size_t len) {
+    if (!session || !data || len == 0) return;
+    bool is_ascii = true;
+    for (size_t i = 0; i < len; ++i) {
+        if (static_cast<unsigned char>(data[i]) >= 0x80) {
+            is_ascii = false;
+            break;
+        }
+    }
+    if (is_ascii) {
+        v8_inspector::StringView msg(reinterpret_cast<const uint8_t*>(data), len);
+        session->dispatchProtocolMessage(msg);
+    } else {
+        std::vector<uint16_t> u16 = utf8_to_utf16(data, len);
+        v8_inspector::StringView msg(u16.data(), u16.size());
+        session->dispatchProtocolMessage(msg);
+    }
+}
+
+constexpr int kInternalSetBpCallId = 2147483001;
+constexpr int kInternalRemoveBpCallId = 2147483002;
+
+std::string extract_json_string_field(const std::string& json, const char* key) {
+    std::string needle = std::string("\"") + key + "\":\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return {};
+    pos += needle.size();
+    std::string out;
+    while (pos < json.size()) {
+        char ch = json[pos++];
+        if (ch == '\\' && pos < json.size()) {
+            out.push_back(json[pos++]);
+            continue;
+        }
+        if (ch == '"') break;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string json_escape_for_cdp(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+class GjsV8InspectorClient;
+class GjsV8InspectorChannel;
+
+struct V8InspectorState {
+    GjsInspectorCallbacks callbacks{};
+    bool live_attached = false;
+    bool paused = false;
+    bool break_on_next_user_statement = false;
+    bool disconnected_skip_pauses = false;
+    uint32_t internal_script_depth = 0;
+    std::string pending_break_reason;
+    std::string start_breakpoint_id;
+    std::unique_ptr<GjsV8InspectorClient> client;
+    std::unique_ptr<GjsV8InspectorChannel> channel;
+    std::unique_ptr<v8_inspector::V8Inspector> inspector;
+    std::unique_ptr<v8_inspector::V8InspectorSession> session;
+};
+
+class GjsV8InspectorChannel final : public v8_inspector::V8Inspector::Channel {
+  public:
+    explicit GjsV8InspectorChannel(V8InspectorState* state) : state_(state) {}
+
+    void sendResponse(int callId,
+                      std::unique_ptr<v8_inspector::StringBuffer> message) override {
+        if (!message) return;
+        std::string utf8 = inspector_string_view_to_utf8(message->string());
+        if (callId == kInternalSetBpCallId) {
+            if (state_) {
+                state_->start_breakpoint_id = extract_json_string_field(utf8, "breakpointId");
+            }
+            return;
+        }
+        if (callId == kInternalRemoveBpCallId) {
+            return;
+        }
+        last_response = utf8;
+        has_response = true;
+        if (state_ && state_->live_attached && state_->callbacks.send_message) {
+            state_->callbacks.send_message(utf8.data(), utf8.size(), state_->callbacks.userdata);
+        }
+    }
+
+    void sendNotification(std::unique_ptr<v8_inspector::StringBuffer> message) override {
+        if (!message) return;
+        std::string utf8 = inspector_string_view_to_utf8(message->string());
+        if (state_ && !state_->start_breakpoint_id.empty() &&
+            utf8.find("\"method\":\"Debugger.breakpointResolved\"") != std::string::npos &&
+            extract_json_string_field(utf8, "breakpointId") == state_->start_breakpoint_id) {
+            return;
+        }
+        if (state_ && state_->live_attached && state_->callbacks.send_message) {
+            state_->callbacks.send_message(utf8.data(), utf8.size(), state_->callbacks.userdata);
+        } else {
+            notifications.push_back(std::move(utf8));
+        }
+    }
+
+    void flushProtocolNotifications() override {}
+
+    V8InspectorState* state_ = nullptr;
+    std::string last_response;
+    bool has_response = false;
+    std::vector<std::string> notifications;
+};
+
 class GjsV8InspectorClient final : public v8_inspector::V8InspectorClient {
   public:
     explicit GjsV8InspectorClient(V8Context* ctx) : ctx_(ctx) {}
@@ -3112,46 +3289,135 @@ class GjsV8InspectorClient final : public v8_inspector::V8InspectorClient {
     double currentTimeMS() override {
         using namespace std::chrono;
         return static_cast<double>(
-            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+            duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+    }
+
+    void consoleAPIMessage(int /*contextGroupId*/,
+                           v8::Isolate::MessageErrorLevel /*level*/,
+                           const v8_inspector::StringView& /*message*/,
+                           const v8_inspector::StringView& /*url*/,
+                           unsigned /*lineNumber*/,
+                           unsigned /*columnNumber*/,
+                           v8_inspector::V8StackTrace* /*stack*/) override {
+        /* GJS WHATWG console in builtins.rs already writes to GLib / stdout;
+         * V8Inspector emits Runtime.consoleAPICalled through sendNotification. */
+    }
+
+    void runIfWaitingForDebugger(int /*contextGroupId*/) override {
+        if (!ctx_ || !ctx_->inspector_state) return;
+        auto* st = ctx_->inspector_state.get();
+        if (st->live_attached && st->callbacks.run_if_waiting_for_debugger) {
+            st->callbacks.run_if_waiting_for_debugger(st->callbacks.userdata);
+        }
+    }
+
+    void runMessageLoopOnPause(int /*contextGroupId*/) override {
+        if (!ctx_ || !ctx_->inspector_state) return;
+        auto* st = ctx_->inspector_state.get();
+        if (st->paused) return;
+        st->paused = true;
+        st->break_on_next_user_statement = false;
+        DepthGuard rg(ctx_->inspector_reentry_depth);
+        v8::Isolate* iso = ctx_->rt->isolate;
+        {
+            v8::HandleScope hs(iso);
+            inspector_clear_start_breakpoint_if_set(ctx_);
+        }
+
+        while (st->paused) {
+            if (!st->live_attached || !st->callbacks.wait_for_message || !st->session) {
+                st->paused = false;
+                if (st->session) {
+                    st->session->setSkipAllPauses(true);
+                    st->session->resume(false);
+                }
+                break;
+            }
+            const char* msg = nullptr;
+            size_t len = 0;
+            bool ok = st->callbacks.wait_for_message(&msg, &len, st->callbacks.userdata);
+            if (!ok) {
+                st->disconnected_skip_pauses = true;
+                st->paused = false;
+                if (st->session) {
+                    st->session->setSkipAllPauses(true);
+                    st->session->resume(false);
+                }
+                break;
+            }
+            if (msg && len > 0 && st->session) {
+                v8::HandleScope hs(iso);
+                dispatch_protocol_utf8(st->session.get(), msg, len);
+            }
+        }
+    }
+
+    void quitMessageLoopOnPause() override {
+        if (!ctx_ || !ctx_->inspector_state) return;
+        ctx_->inspector_state->paused = false;
     }
 
   private:
     V8Context* ctx_;
 };
 
-class GjsV8InspectorChannel final : public v8_inspector::V8Inspector::Channel {
-  public:
-    void sendResponse(int /*callId*/,
-                      std::unique_ptr<v8_inspector::StringBuffer> message) override {
-        if (message) {
-            last_response = inspector_string_view_to_utf8(message->string());
-            has_response = true;
-        }
+void inspector_enter_internal_script(V8Context* ctx) {
+    if (!ctx || !ctx->inspector_state || !ctx->inspector_state->session) return;
+    auto* st = ctx->inspector_state.get();
+    if (st->paused) return;
+    if (st->internal_script_depth++ == 0) {
+        st->session->setSkipAllPauses(true);
     }
+}
 
-    void sendNotification(std::unique_ptr<v8_inspector::StringBuffer> message) override {
-        if (message) {
-            notifications.push_back(inspector_string_view_to_utf8(message->string()));
-        }
+void inspector_leave_internal_script(V8Context* ctx) {
+    if (!ctx || !ctx->inspector_state || !ctx->inspector_state->session) return;
+    auto* st = ctx->inspector_state.get();
+    if (st->internal_script_depth == 0) return;
+    if (--st->internal_script_depth == 0) {
+        st->session->setSkipAllPauses(st->disconnected_skip_pauses);
     }
+}
 
-    void flushProtocolNotifications() override {}
+bool inspector_in_internal_script(V8Context* ctx) {
+    return ctx && ctx->inspector_state && ctx->inspector_state->internal_script_depth > 0;
+}
 
-    std::string last_response;
-    bool has_response = false;
-    std::vector<std::string> notifications;
-};
+bool inspector_arm_start_breakpoint_if_needed(V8Context* ctx, const char* url) {
+    if (!ctx || !ctx->inspector_state || !ctx->inspector_state->session || !url || !url[0]) {
+        return false;
+    }
+    auto* st = ctx->inspector_state.get();
+    if (!st->break_on_next_user_statement || st->disconnected_skip_pauses ||
+        !st->start_breakpoint_id.empty()) {
+        return false;
+    }
+    std::string cmd = "{\"id\":2147483001,\"method\":\"Debugger.setBreakpointByUrl\","
+                      "\"params\":{\"lineNumber\":0,\"url\":\"" +
+                      json_escape_for_cdp(url) + "\"}}";
+    dispatch_protocol_utf8(st->session.get(), cmd.data(), cmd.size());
+    return !st->start_breakpoint_id.empty();
+}
 
-struct V8InspectorState {
-    std::unique_ptr<GjsV8InspectorClient> client;
-    std::unique_ptr<GjsV8InspectorChannel> channel;
-    std::unique_ptr<v8_inspector::V8Inspector> inspector;
-    std::unique_ptr<v8_inspector::V8InspectorSession> session;
-};
+void inspector_clear_start_breakpoint_if_set(V8Context* ctx) {
+    if (!ctx || !ctx->inspector_state || !ctx->inspector_state->session) return;
+    auto* st = ctx->inspector_state.get();
+    if (st->start_breakpoint_id.empty()) return;
+    std::string bp_id = std::move(st->start_breakpoint_id);
+    st->start_breakpoint_id.clear();
+    std::string cmd = "{\"id\":2147483002,\"method\":\"Debugger.removeBreakpoint\","
+                      "\"params\":{\"breakpointId\":\"" +
+                      json_escape_for_cdp(bp_id) + "\"}}";
+    dispatch_protocol_utf8(st->session.get(), cmd.data(), cmd.size());
+}
 
 void destroy_v8_inspector_state(V8Context* ctx) {
     if (!ctx || !ctx->inspector_state) return;
     auto& st = ctx->inspector_state;
+    st->live_attached = false;
+    st->callbacks = GjsInspectorCallbacks{};
+    st->paused = false;
+    st->break_on_next_user_statement = false;
     if (st->inspector && !ctx->context.IsEmpty()) {
         st->inspector->contextDestroyed(ctx->context.Get(ctx->rt->isolate));
     }
@@ -3165,17 +3431,21 @@ void destroy_v8_inspector_state(V8Context* ctx) {
     ctx->inspector_state.reset();
 }
 
-GjsStatus ensure_v8_inspector(V8Context* ctx, v8::Local<v8::Context> lctx) {
+GjsStatus ensure_v8_inspector(V8Context* ctx, v8::Local<v8::Context> lctx,
+                              bool wait_for_debugger = false) {
     if (ctx->inspector_state) return GJS_OK;
     auto st = std::make_unique<V8InspectorState>();
     st->client = std::make_unique<GjsV8InspectorClient>(ctx);
-    st->channel = std::make_unique<GjsV8InspectorChannel>();
+    st->channel = std::make_unique<GjsV8InspectorChannel>(st.get());
     st->inspector = v8_inspector::V8Inspector::create(ctx->rt->isolate, st->client.get());
     if (!st->inspector) return GJS_ERR_INTERNAL;
 
+    auto pause_state = wait_for_debugger
+        ? v8_inspector::V8Inspector::kWaitingForDebugger
+        : v8_inspector::V8Inspector::kNotWaitingForDebugger;
     st->session = st->inspector->connect(
         1, st->channel.get(), v8_inspector::StringView(),
-        v8_inspector::V8Inspector::kFullyTrusted);
+        v8_inspector::V8Inspector::kFullyTrusted, pause_state);
     if (!st->session) return GJS_ERR_INTERNAL;
 
     const char* name = "gjs-v8";
@@ -3184,6 +3454,164 @@ GjsStatus ensure_v8_inspector(V8Context* ctx, v8::Local<v8::Context> lctx) {
         v8_inspector::StringView(reinterpret_cast<const uint8_t*>(name), std::strlen(name)));
     st->inspector->contextCreated(info);
     ctx->inspector_state = std::move(st);
+    return GJS_OK;
+}
+
+GjsStatus v8_inspector_attach(GjsEngineContext* c, const GjsInspectorCallbacks* callbacks,
+                              bool wait_for_debugger) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !callbacks || !callbacks->send_message) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+
+    GjsStatus st = ensure_v8_inspector(ctx, scope.local_ctx, wait_for_debugger);
+    if (st != GJS_OK) return st;
+
+    auto* ist = ctx->inspector_state.get();
+    ist->callbacks = *callbacks;
+    ist->live_attached = true;
+    ist->disconnected_skip_pauses = false;
+    ist->break_on_next_user_statement = wait_for_debugger;
+    ist->pending_break_reason = wait_for_debugger ? "Break on start" : "";
+    ist->start_breakpoint_id.clear();
+
+    if (ist->session) {
+        ist->session->stop();
+        ist->session.reset();
+    }
+    auto pause_state = wait_for_debugger
+        ? v8_inspector::V8Inspector::kWaitingForDebugger
+        : v8_inspector::V8Inspector::kNotWaitingForDebugger;
+    ist->session = ist->inspector->connect(
+        1, ist->channel.get(), v8_inspector::StringView(),
+        v8_inspector::V8Inspector::kFullyTrusted, pause_state);
+    if (!ist->session) return GJS_ERR_INTERNAL;
+    return GJS_OK;
+}
+
+void v8_inspector_detach(GjsEngineContext* c) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !ctx->inspector_state) return;
+    V8Scope scope(ctx);
+    destroy_v8_inspector_state(ctx);
+}
+
+GjsStatus v8_inspector_dispatch_message(GjsEngineContext* c, const char* message_json,
+                                        size_t len) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !message_json) return GJS_ERR_INVALID_ARG;
+
+    if (ctx->inspector_reentry_depth > 0) {
+        if (!ctx->inspector_state || !ctx->inspector_state->session) {
+            return GJS_ERR_INVALID_ARG;
+        }
+        v8::Isolate* iso = ctx->rt->isolate;
+        v8::HandleScope hs(iso);
+        v8::Local<v8::Context> lctx = ctx->context.Get(iso);
+        v8::Context::Scope cs(lctx);
+        dispatch_protocol_utf8(ctx->inspector_state->session.get(), message_json, len);
+        return GJS_OK;
+    }
+
+    V8Scope scope(ctx);
+    v8::Isolate* iso = ctx->rt->isolate;
+    GjsStatus st = ensure_v8_inspector(ctx, scope.local_ctx);
+    if (st != GJS_OK) return st;
+
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        dispatch_protocol_utf8(ctx->inspector_state->session.get(), message_json, len);
+    }
+
+    auto* ist = ctx->inspector_state.get();
+    if (ctx->js_call_depth == 0 && !ctx->draining_microtasks && (!ist || !ist->paused)) {
+        v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
+    }
+    if (g_v8_platform && (!ist || !ist->paused)) {
+        for (int iter = 0; iter < 16; ++iter) {
+            if (!v8::platform::PumpMessageLoop(
+                    g_v8_platform.get(), iso,
+                    v8::platform::MessageLoopBehavior::kDoNotWait)) {
+                break;
+            }
+        }
+        if (ctx->js_call_depth == 0 && !ctx->draining_microtasks && (!ist || !ist->paused)) {
+            v8_drain_microtasks_internal(ctx, scope.local_ctx, /*flush_rejections=*/true);
+        }
+    }
+    return GJS_OK;
+}
+
+GjsStatus v8_inspector_reset_session(GjsEngineContext* c, bool wait_for_debugger) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+
+    if (!ctx->inspector_state) {
+        return ensure_v8_inspector(ctx, scope.local_ctx, wait_for_debugger);
+    }
+    auto* ist = ctx->inspector_state.get();
+    ist->paused = false;
+    ist->disconnected_skip_pauses = false;
+    ist->break_on_next_user_statement = wait_for_debugger;
+    ist->pending_break_reason = wait_for_debugger ? "Break on start" : "";
+    ist->start_breakpoint_id.clear();
+    if (ist->session) {
+        ist->session->stop();
+        ist->session.reset();
+    }
+    auto pause_state = wait_for_debugger
+        ? v8_inspector::V8Inspector::kWaitingForDebugger
+        : v8_inspector::V8Inspector::kNotWaitingForDebugger;
+    ist->session = ist->inspector->connect(
+        1, ist->channel.get(), v8_inspector::StringView(),
+        v8_inspector::V8Inspector::kFullyTrusted, pause_state);
+    if (!ist->session) return GJS_ERR_INTERNAL;
+    return GJS_OK;
+}
+
+GjsStatus v8_inspector_schedule_pause(GjsEngineContext* c, const char* reason_utf8) {
+    auto* ctx = v8ctx(c);
+    if (!ctx) return GJS_ERR_INVALID_ARG;
+    V8Scope scope(ctx);
+    GjsStatus st = ensure_v8_inspector(ctx, scope.local_ctx);
+    if (st != GJS_OK) return st;
+
+    auto* ist = ctx->inspector_state.get();
+    ist->break_on_next_user_statement = true;
+    ist->pending_break_reason = (reason_utf8 && reason_utf8[0]) ? reason_utf8 : "Break on start";
+    if (ist->session) {
+        v8_inspector::StringView rview(
+            reinterpret_cast<const uint8_t*>(ist->pending_break_reason.data()),
+            ist->pending_break_reason.size());
+        ist->session->schedulePauseOnNextStatement(rview, v8_inspector::StringView());
+    }
+    return GJS_OK;
+}
+
+struct V8InterruptTask {
+    V8Context* ctx = nullptr;
+    GjsInspectorInterruptCallback cb = nullptr;
+    void* userdata = nullptr;
+};
+
+void v8_interrupt_trampoline(v8::Isolate* iso, void* data) {
+    std::unique_ptr<V8InterruptTask> task(static_cast<V8InterruptTask*>(data));
+    if (!task || !task->ctx || !task->cb) return;
+    V8Context* ctx = task->ctx;
+    DepthGuard rg(ctx->inspector_reentry_depth);
+    v8::HandleScope hs(iso);
+    v8::Local<v8::Context> lctx = ctx->context.Get(iso);
+    v8::Context::Scope cs(lctx);
+    task->cb(reinterpret_cast<GjsEngineContext*>(ctx), task->userdata);
+}
+
+GjsStatus v8_inspector_request_interrupt(GjsEngineContext* c,
+                                         GjsInspectorInterruptCallback cb,
+                                         void* userdata) {
+    auto* ctx = v8ctx(c);
+    if (!ctx || !ctx->rt || !ctx->rt->isolate || !cb) return GJS_ERR_INVALID_ARG;
+    auto* task = new V8InterruptTask{ctx, cb, userdata};
+    ctx->rt->isolate->RequestInterrupt(v8_interrupt_trampoline, task);
     return GJS_OK;
 }
 
@@ -3202,24 +3630,9 @@ GjsStatus v8_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_jso
     ch->has_response = false;
     ch->notifications.clear();
 
-    bool is_ascii = true;
-    for (size_t i = 0; i < len; ++i) {
-        if (static_cast<unsigned char>(request_json[i]) >= 0x80) {
-            is_ascii = false;
-            break;
-        }
-    }
-
     {
         DepthGuard jg(ctx->js_call_depth);
-        if (is_ascii) {
-            v8_inspector::StringView msg(reinterpret_cast<const uint8_t*>(request_json), len);
-            ctx->inspector_state->session->dispatchProtocolMessage(msg);
-        } else {
-            std::vector<uint16_t> u16 = utf8_to_utf16(request_json, len);
-            v8_inspector::StringView msg(u16.data(), u16.size());
-            ctx->inspector_state->session->dispatchProtocolMessage(msg);
-        }
+        dispatch_protocol_utf8(ctx->inspector_state->session.get(), request_json, len);
     }
 
     if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
@@ -3250,8 +3663,31 @@ struct V8InspectorState {
     bool dummy = false;
 };
 
+void inspector_enter_internal_script(V8Context*) {}
+void inspector_leave_internal_script(V8Context*) {}
+bool inspector_in_internal_script(V8Context*) { return false; }
+bool inspector_arm_start_breakpoint_if_needed(V8Context*, const char*) { return false; }
+void inspector_clear_start_breakpoint_if_set(V8Context*) {}
+
 void destroy_v8_inspector_state(V8Context* ctx) {
     if (ctx) ctx->inspector_state.reset();
+}
+
+GjsStatus v8_inspector_attach(GjsEngineContext*, const GjsInspectorCallbacks*, bool) {
+    return GJS_ERR_UNSUPPORTED;
+}
+void v8_inspector_detach(GjsEngineContext*) {}
+GjsStatus v8_inspector_dispatch_message(GjsEngineContext*, const char*, size_t) {
+    return GJS_ERR_UNSUPPORTED;
+}
+GjsStatus v8_inspector_reset_session(GjsEngineContext*, bool) {
+    return GJS_ERR_UNSUPPORTED;
+}
+GjsStatus v8_inspector_schedule_pause(GjsEngineContext*, const char*) {
+    return GJS_ERR_UNSUPPORTED;
+}
+GjsStatus v8_inspector_request_interrupt(GjsEngineContext*, GjsInspectorInterruptCallback, void*) {
+    return GJS_ERR_UNSUPPORTED;
 }
 
 GjsStatus v8_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_json,
@@ -3456,6 +3892,12 @@ const GjsEngineVTable kV8VTable = {
     v8_value_make_fast_void_method,
     v8_inspector_cdp_dispatch,
     v8_context_set_unhandled_rejection_callback,
+    v8_inspector_attach,
+    v8_inspector_detach,
+    v8_inspector_dispatch_message,
+    v8_inspector_reset_session,
+    v8_inspector_schedule_pause,
+    v8_inspector_request_interrupt,
 };
 
 }  // namespace

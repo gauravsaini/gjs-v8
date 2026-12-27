@@ -1,4 +1,4 @@
-# GJS-V8 Engine Abstraction C ABI Specification (v4)
+# GJS-V8 Engine Abstraction C ABI Specification (v5)
 
 **Header**: [`engine/include/gjs_engine_abi.h`](../engine/include/gjs_engine_abi.h)
 **C++ RAII Wrapper**: [`engine/include/gjs_engine_cpp.hpp`](../engine/include/gjs_engine_cpp.hpp)
@@ -117,3 +117,54 @@ GjsStatus (*context_set_unhandled_rejection_callback)(
 ### Re-entrant Microtask & Async ESM Evaluation Safety
 - Nested `eval_script`, `debugger_eval_inspect`, and `inspector_cdp_dispatch` calls invoked re-entrantly from within a native callback during JS or ESM evaluation do **not** drain the microtask/job queue mid-frame; draining occurs only at the outermost exit or via explicit `drain_microtasks`.
 - Dynamic `import()` on V8 chains `.Then(on_fulfilled, on_rejected)` onto the module evaluation promise instead of synchronously draining microtasks inside `HostImportModuleDynamicallyCallback`, preventing re-entrant `AsyncModuleExecutionFulfilled` assertions on top-level-`await` module graphs.
+
+## 9. ABI v5 Extensions (Live Bidirectional Chrome DevTools Protocol Inspector)
+
+### Capability Flag (`GjsEngineCaps`)
+- `GJS_CAP_LIVE_CDP_INSPECTOR = 1u << 11`: The adapter supports live bidirectional Chrome DevTools Protocol (CDP) debugging.
+- The V8 adapter sets `GJS_CAP_CDP_INSPECTOR | GJS_CAP_LIVE_CDP_INSPECTOR` when `<v8-inspector.h>` is present.
+- The SpiderMonkey adapter keeps `GJS_CAP_CDP_INSPECTOR` only. The GJS Legacy adapter sets neither flag.
+
+### Host Callbacks and VTable Functions
+```c
+typedef void (*GjsInspectorSendCallback)(const char* message_json,
+                                         size_t len,
+                                         void* userdata);
+typedef bool (*GjsInspectorWaitMessageCallback)(const char** out_msg,
+                                                size_t* out_len,
+                                                void* userdata);
+typedef void (*GjsInspectorRunIfWaitingCallback)(void* userdata);
+typedef void (*GjsInspectorInterruptCallback)(GjsEngineContext* ctx,
+                                              void* userdata);
+
+typedef struct GjsInspectorCallbacks {
+    GjsInspectorSendCallback send_message;
+    GjsInspectorWaitMessageCallback wait_for_message;
+    GjsInspectorRunIfWaitingCallback run_if_waiting_for_debugger;
+    void* userdata;
+} GjsInspectorCallbacks;
+
+GjsStatus (*inspector_attach)(GjsEngineContext* ctx,
+                              const GjsInspectorCallbacks* callbacks,
+                              bool wait_for_debugger);
+void (*inspector_detach)(GjsEngineContext* ctx);
+GjsStatus (*inspector_dispatch_message)(GjsEngineContext* ctx,
+                                        const char* message_json,
+                                        size_t len);
+GjsStatus (*inspector_reset_session)(GjsEngineContext* ctx,
+                                     bool wait_for_debugger);
+GjsStatus (*inspector_schedule_pause)(GjsEngineContext* ctx,
+                                      const char* reason_utf8);
+GjsStatus (*inspector_request_interrupt)(GjsEngineContext* ctx,
+                                         GjsInspectorInterruptCallback cb,
+                                         void* userdata);
+```
+
+### Contract Rules
+- `inspector_attach` creates the inspector session before script or module evaluation starts. Every response and event notification (`Runtime.executionContextCreated`, `Debugger.scriptParsed`, `Runtime.consoleAPICalled`, `Debugger.paused`, `Debugger.resumed`, `HeapProfiler.addHeapSnapshotChunk`) calls `send_message` immediately on the context thread.
+- When execution pauses at a breakpoint, a `debugger;` statement, or `--inspect-brk`, the adapter calls `wait_for_message` in a loop until the client resumes or disconnects.
+- If `wait_for_message` returns `false`, the adapter skips remaining pauses and resumes execution so a dropped client never deadlocks the runtime.
+- `inspector_reset_session` stops the old session and connects a clean session so reconnecting clients receive fresh context and script events.
+- `inspector_request_interrupt` is thread-safe. A background transport thread calls it without holding the JS context lock to wake running JavaScript on the context thread.
+- The host must join all background transport threads before it calls `inspector_detach` or `context_destroy`.
+- Adapters without `GJS_CAP_LIVE_CDP_INSPECTOR` return `GJS_ERR_UNSUPPORTED` for the ABI v5 functions and treat `inspector_detach` as a no-op.

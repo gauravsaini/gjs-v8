@@ -9277,3 +9277,43 @@ void gi_bridge_gobject_add_weak_pointer(void* obj, void** weak_slot) {
     *weak_slot = obj;
     g_object_add_weak_pointer(G_OBJECT(obj), weak_slot);
 }
+
+typedef struct {
+    GiBridgeMainContextInvokeCb cb;
+    void* userdata;
+    GiBridgeDestroyFn destroy_cb;
+} GiBridgeMainContextInvokeData;
+
+static gboolean gi_bridge_main_context_invoke_trampoline(gpointer data) {
+    GiBridgeMainContextInvokeData* d = (GiBridgeMainContextInvokeData*)data;
+    if (d && d->cb) {
+        d->cb(d->userdata);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void gi_bridge_main_context_invoke_destroy(gpointer data) {
+    GiBridgeMainContextInvokeData* d = (GiBridgeMainContextInvokeData*)data;
+    if (!d) return;
+    if (d->destroy_cb) {
+        d->destroy_cb(d->userdata);
+    }
+    g_free(d);
+}
+
+void gi_bridge_main_context_invoke_full(GiBridgeMainContextInvokeCb cb,
+                                        void* userdata,
+                                        GiBridgeDestroyFn destroy_cb) {
+    if (!cb) {
+        if (destroy_cb) destroy_cb(userdata);
+        return;
+    }
+    GiBridgeMainContextInvokeData* d =
+        (GiBridgeMainContextInvokeData*)g_malloc(sizeof(GiBridgeMainContextInvokeData));
+    d->cb = cb;
+    d->userdata = userdata;
+    d->destroy_cb = destroy_cb;
+    g_main_context_invoke_full(NULL, G_PRIORITY_HIGH,
+                               gi_bridge_main_context_invoke_trampoline,
+                               d, gi_bridge_main_context_invoke_destroy);
+}
