@@ -214,18 +214,52 @@ const char* gi_bridge_gtype_name(uint64_t gtype);
 bool gi_bridge_gtype_is_a(uint64_t gtype, uint64_t is_a);
 
 /* Standard fundamental & common GTypes */
+uint64_t gi_bridge_gtype_invalid(void);
 uint64_t gi_bridge_gtype_none(void);
+uint64_t gi_bridge_gtype_interface(void);
+uint64_t gi_bridge_gtype_char(void);
+uint64_t gi_bridge_gtype_uchar(void);
 uint64_t gi_bridge_gtype_boolean(void);
 uint64_t gi_bridge_gtype_int(void);
 uint64_t gi_bridge_gtype_uint(void);
+uint64_t gi_bridge_gtype_long(void);
+uint64_t gi_bridge_gtype_ulong(void);
 uint64_t gi_bridge_gtype_int64(void);
 uint64_t gi_bridge_gtype_uint64(void);
+uint64_t gi_bridge_gtype_enum(void);
+uint64_t gi_bridge_gtype_flags(void);
+uint64_t gi_bridge_gtype_float(void);
 uint64_t gi_bridge_gtype_double(void);
 uint64_t gi_bridge_gtype_string(void);
-uint64_t gi_bridge_gtype_object(void);
-uint64_t gi_bridge_gtype_variant(void);
 uint64_t gi_bridge_gtype_pointer(void);
+uint64_t gi_bridge_gtype_boxed(void);
+uint64_t gi_bridge_gtype_param(void);
+uint64_t gi_bridge_gtype_object(void);
+uint64_t gi_bridge_gtype_gtype(void);
+uint64_t gi_bridge_gtype_variant(void);
 uint64_t gi_bridge_gtype_bytes(void);
+uint64_t gi_bridge_gtype_value(void);
+uint64_t gi_bridge_gtype_strv(void);
+
+/* GParamSpec inspection helpers */
+void* gi_bridge_gobject_find_raw_pspec(uint64_t gtype, const char* prop_name);
+size_t gi_bridge_gobject_list_raw_pspecs(uint64_t gtype, void*** out_pspecs);
+void gi_bridge_free_ptr_array(void* ptr);
+void gi_bridge_pspec_ref(void* pspec);
+void gi_bridge_pspec_unref(void* pspec);
+const char* gi_bridge_pspec_get_name(void* pspec);
+const char* gi_bridge_pspec_get_nick(void* pspec);
+const char* gi_bridge_pspec_get_blurb(void* pspec);
+uint32_t gi_bridge_pspec_get_flags(void* pspec);
+uint64_t gi_bridge_pspec_get_value_type(void* pspec);
+uint64_t gi_bridge_pspec_get_owner_type(void* pspec);
+bool gi_bridge_pspec_get_default_value(void* pspec, GiBridgeVal* out_val);
+
+/* GValue property helpers (for GObject.Object.prototype.get_property / set_property with GValue) */
+bool gi_bridge_gobject_get_property_gvalue(void* obj, const char* prop_name,
+                                           void* gvalue_ptr, char** out_err);
+bool gi_bridge_gobject_set_property_gvalue(void* obj, const char* prop_name,
+                                           void* gvalue_ptr, char** out_err);
 
 /* Fast direct GParamSpec property accessors + name-based fallback */
 void* gi_bridge_gobject_find_pspec(uint64_t gtype, const char* kebab_name);
@@ -298,6 +332,60 @@ bool gi_bridge_source_set_closure(void* source, GiBridgeSourceFn cb,
                                   void* userdata, GiBridgeDestroyFn destroy_cb);
 bool gi_bridge_source_remove(uint32_t source_id);
 bool gi_bridge_main_context_iteration(bool may_block);
+bool gi_bridge_main_context_iteration_ctx(void* main_ctx, bool may_block);
+bool gi_bridge_main_context_has_blocking_work(void* main_ctx);
+
+/* GIO D-Bus Introspection struct field accessors */
+size_t gi_bridge_dbus_node_info_n_interfaces(void* node_info);
+void* gi_bridge_dbus_node_info_get_interface(void* node_info, size_t idx);
+const char* gi_bridge_dbus_iface_info_get_name(void* iface_info);
+size_t gi_bridge_dbus_iface_info_n_methods(void* iface_info);
+void* gi_bridge_dbus_iface_info_get_method(void* iface_info, size_t idx);
+size_t gi_bridge_dbus_iface_info_n_signals(void* iface_info);
+void* gi_bridge_dbus_iface_info_get_signal(void* iface_info, size_t idx);
+size_t gi_bridge_dbus_iface_info_n_properties(void* iface_info);
+void* gi_bridge_dbus_iface_info_get_property(void* iface_info, size_t idx);
+const char* gi_bridge_dbus_method_info_get_name(void* method_info);
+size_t gi_bridge_dbus_method_info_n_in_args(void* method_info);
+void* gi_bridge_dbus_method_info_get_in_arg(void* method_info, size_t idx);
+size_t gi_bridge_dbus_method_info_n_out_args(void* method_info);
+void* gi_bridge_dbus_method_info_get_out_arg(void* method_info, size_t idx);
+const char* gi_bridge_dbus_signal_info_get_name(void* signal_info);
+size_t gi_bridge_dbus_signal_info_n_args(void* signal_info);
+void* gi_bridge_dbus_signal_info_get_arg(void* signal_info, size_t idx);
+const char* gi_bridge_dbus_prop_info_get_name(void* prop_info);
+const char* gi_bridge_dbus_prop_info_get_signature(void* prop_info);
+uint32_t gi_bridge_dbus_prop_info_get_flags(void* prop_info);
+const char* gi_bridge_dbus_arg_info_get_name(void* arg_info);
+const char* gi_bridge_dbus_arg_info_get_signature(void* arg_info);
+
+/* GIO D-Bus Exported Object (GDBusInterfaceSkeleton subclass) */
+uint64_t gi_bridge_dbus_impl_get_type(void);
+void* gi_bridge_dbus_impl_new(void* iface_info);
+void gi_bridge_dbus_impl_emit_signal(void* impl, const char* signal_name, void* parameters_variant);
+void gi_bridge_dbus_impl_emit_property_changed(void* impl, const char* prop_name, void* new_value_variant);
+
+/* GLib Structured Logging & Gjs warning emission */
+typedef struct GiBridgeLogField {
+    const char* key;
+    const uint8_t* data;
+    size_t len;
+    bool is_string;
+} GiBridgeLogField;
+
+typedef int32_t (*GiBridgeLogWriterFn)(void* userdata,
+                                       uint32_t log_level,
+                                       const GiBridgeLogField* fields,
+                                       size_t n_fields);
+
+void gi_bridge_log_structured(uint32_t log_level,
+                              const GiBridgeLogField* fields,
+                              size_t n_fields);
+void gi_bridge_log_set_writer_func(GiBridgeLogWriterFn cb,
+                                   void* userdata,
+                                   GiBridgeDestroyFn destroy_cb);
+void gi_bridge_log_set_writer_default(void);
+void gi_bridge_emit_gjs_warning(const char* msg);
 
 /* GResource lookup for resource:/// ES module resolution */
 bool gi_bridge_resources_lookup_utf8(const char* resource_path,

@@ -107,6 +107,21 @@ pub struct GiCompiledFunc {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+pub struct GiBridgeLogField {
+    pub key: *const c_char,
+    pub data: *const u8,
+    pub len: usize,
+    pub is_string: bool,
+}
+
+pub type GiBridgeLogWriterFn = unsafe extern "C" fn(
+    userdata: *mut c_void,
+    log_level: u32,
+    fields: *const GiBridgeLogField,
+    n_fields: usize,
+) -> i32;
+
 pub type GiBridgeSourceFn = unsafe extern "C" fn(userdata: *mut c_void) -> bool;
 pub type GiBridgeDestroyFn = unsafe extern "C" fn(userdata: *mut c_void);
 pub type GiBridgeSignalFn = unsafe extern "C" fn(
@@ -299,18 +314,58 @@ extern "C" {
     pub fn gi_bridge_gtype_name(gtype: u64) -> *const c_char;
     pub fn gi_bridge_gtype_is_a(gtype: u64, is_a: u64) -> bool;
 
+    pub fn gi_bridge_gtype_invalid() -> u64;
     pub fn gi_bridge_gtype_none() -> u64;
+    pub fn gi_bridge_gtype_interface() -> u64;
+    pub fn gi_bridge_gtype_char() -> u64;
+    pub fn gi_bridge_gtype_uchar() -> u64;
     pub fn gi_bridge_gtype_boolean() -> u64;
     pub fn gi_bridge_gtype_int() -> u64;
     pub fn gi_bridge_gtype_uint() -> u64;
+    pub fn gi_bridge_gtype_long() -> u64;
+    pub fn gi_bridge_gtype_ulong() -> u64;
     pub fn gi_bridge_gtype_int64() -> u64;
     pub fn gi_bridge_gtype_uint64() -> u64;
+    pub fn gi_bridge_gtype_enum() -> u64;
+    pub fn gi_bridge_gtype_flags() -> u64;
+    pub fn gi_bridge_gtype_float() -> u64;
     pub fn gi_bridge_gtype_double() -> u64;
     pub fn gi_bridge_gtype_string() -> u64;
-    pub fn gi_bridge_gtype_object() -> u64;
-    pub fn gi_bridge_gtype_variant() -> u64;
     pub fn gi_bridge_gtype_pointer() -> u64;
+    pub fn gi_bridge_gtype_boxed() -> u64;
+    pub fn gi_bridge_gtype_param() -> u64;
+    pub fn gi_bridge_gtype_object() -> u64;
+    pub fn gi_bridge_gtype_gtype() -> u64;
+    pub fn gi_bridge_gtype_variant() -> u64;
     pub fn gi_bridge_gtype_bytes() -> u64;
+    pub fn gi_bridge_gtype_value() -> u64;
+    pub fn gi_bridge_gtype_strv() -> u64;
+
+    pub fn gi_bridge_gobject_find_raw_pspec(gtype: u64, prop_name: *const c_char) -> *mut c_void;
+    pub fn gi_bridge_gobject_list_raw_pspecs(gtype: u64, out_pspecs: *mut *mut *mut c_void) -> usize;
+    pub fn gi_bridge_free_ptr_array(ptr: *mut c_void);
+    pub fn gi_bridge_pspec_ref(pspec: *mut c_void);
+    pub fn gi_bridge_pspec_unref(pspec: *mut c_void);
+    pub fn gi_bridge_pspec_get_name(pspec: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_pspec_get_nick(pspec: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_pspec_get_blurb(pspec: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_pspec_get_flags(pspec: *mut c_void) -> u32;
+    pub fn gi_bridge_pspec_get_value_type(pspec: *mut c_void) -> u64;
+    pub fn gi_bridge_pspec_get_owner_type(pspec: *mut c_void) -> u64;
+    pub fn gi_bridge_pspec_get_default_value(pspec: *mut c_void, out_val: *mut GiBridgeVal) -> bool;
+
+    pub fn gi_bridge_gobject_get_property_gvalue(
+        obj: *mut c_void,
+        prop_name: *const c_char,
+        gvalue_ptr: *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> bool;
+    pub fn gi_bridge_gobject_set_property_gvalue(
+        obj: *mut c_void,
+        prop_name: *const c_char,
+        gvalue_ptr: *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> bool;
 
     pub fn gi_bridge_gobject_find_pspec(gtype: u64, kebab_name: *const c_char) -> *mut c_void;
     pub fn gi_bridge_gobject_get_property_pspec(
@@ -440,6 +495,58 @@ extern "C" {
     ) -> bool;
     pub fn gi_bridge_source_remove(source_id: u32) -> bool;
     pub fn gi_bridge_main_context_iteration(may_block: bool) -> bool;
+    pub fn gi_bridge_main_context_iteration_ctx(main_ctx: *mut c_void, may_block: bool) -> bool;
+    pub fn gi_bridge_main_context_has_blocking_work(main_ctx: *mut c_void) -> bool;
+
+    pub fn gi_bridge_dbus_node_info_n_interfaces(node_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_node_info_get_interface(node_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_iface_info_get_name(iface_info: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_dbus_iface_info_n_methods(iface_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_iface_info_get_method(iface_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_iface_info_n_signals(iface_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_iface_info_get_signal(iface_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_iface_info_n_properties(iface_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_iface_info_get_property(iface_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_method_info_get_name(method_info: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_dbus_method_info_n_in_args(method_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_method_info_get_in_arg(method_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_method_info_n_out_args(method_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_method_info_get_out_arg(method_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_signal_info_get_name(signal_info: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_dbus_signal_info_n_args(signal_info: *mut c_void) -> usize;
+    pub fn gi_bridge_dbus_signal_info_get_arg(signal_info: *mut c_void, idx: usize) -> *mut c_void;
+    pub fn gi_bridge_dbus_prop_info_get_name(prop_info: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_dbus_prop_info_get_signature(prop_info: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_dbus_prop_info_get_flags(prop_info: *mut c_void) -> u32;
+    pub fn gi_bridge_dbus_arg_info_get_name(arg_info: *mut c_void) -> *const c_char;
+    pub fn gi_bridge_dbus_arg_info_get_signature(arg_info: *mut c_void) -> *const c_char;
+
+    pub fn gi_bridge_dbus_impl_get_type() -> u64;
+    pub fn gi_bridge_dbus_impl_new(iface_info: *mut c_void) -> *mut c_void;
+    pub fn gi_bridge_dbus_impl_emit_signal(
+        impl_ptr: *mut c_void,
+        signal_name: *const c_char,
+        parameters_variant: *mut c_void,
+    );
+    pub fn gi_bridge_dbus_impl_emit_property_changed(
+        impl_ptr: *mut c_void,
+        prop_name: *const c_char,
+        new_value_variant: *mut c_void,
+    );
+
+    pub fn gi_bridge_log_structured(
+        log_level: u32,
+        fields: *const GiBridgeLogField,
+        n_fields: usize,
+    );
+    pub fn gi_bridge_log_set_writer_func(
+        cb: Option<GiBridgeLogWriterFn>,
+        userdata: *mut c_void,
+        destroy_cb: GiBridgeDestroyFn,
+    );
+    pub fn gi_bridge_log_set_writer_default();
+    pub fn gi_bridge_emit_gjs_warning(msg: *const c_char);
+
     pub fn gi_bridge_resources_lookup_utf8(
         resource_path: *const c_char,
         out_utf8: *mut *mut c_char,

@@ -568,6 +568,7 @@ struct GiCompiledFunc {
     bool throws;
     bool is_method;
     bool is_ctor;
+    bool instance_transfer_full;
     bool has_out_args;
     bool has_async_cb;
     bool has_len_args;
@@ -712,6 +713,8 @@ const GiCompiledFunc* gi_bridge_compile_function(const char* ns,
     GIFunctionInfoFlags flags = gi_function_info_get_flags(fn);
     cfn->is_ctor = (flags & GI_FUNCTION_IS_CONSTRUCTOR) != 0;
     cfn->is_method = (flags & GI_FUNCTION_IS_METHOD) != 0 && !cfn->is_ctor;
+    cfn->instance_transfer_full = cfn->is_method &&
+        (gi_callable_info_get_instance_ownership_transfer(callable) == GI_TRANSFER_EVERYTHING);
     cfn->throws = gi_callable_info_can_throw_gerror(callable) != FALSE;
 
     GError* inv_err = NULL;
@@ -1229,6 +1232,7 @@ bool gi_bridge_invoke_compiled(const GiCompiledFunc* cfn,
     /* Direct fast path for 0-arg or 1-ptr-arg non-throwing void methods
        (e.g. Gio.SimpleAction.activate(null), Gtk.Box.append(child), Gtk.Window.set_child(box)) */
     if (cfn->is_method && cfn->has_invoker && !cfn->throws &&
+        !cfn->instance_transfer_full &&
         cfn->n_out_gi == 0 && cfn->ret_tag == GI_TYPE_TAG_VOID) {
         if (cfn->n_args == 0 && cfn->n_in_gi == 1) {
             ((void (*)(void*))cfn->invoker.native_address)(instance_ptr);
@@ -1263,6 +1267,9 @@ bool gi_bridge_invoke_compiled(const GiCompiledFunc* cfn,
     GIArgument out_storage[32];
 
     if (cfn->is_method) {
+        if (cfn->instance_transfer_full && instance_ptr && G_IS_OBJECT(instance_ptr)) {
+            g_object_ref(instance_ptr);
+        }
         in_gi[0].v_pointer = instance_ptr;
     }
 
@@ -1995,18 +2002,172 @@ bool gi_bridge_gtype_is_a(uint64_t gtype, uint64_t is_a) {
     return g_type_is_a((GType)gtype, (GType)is_a);
 }
 
+uint64_t gi_bridge_gtype_invalid(void) { return (uint64_t)G_TYPE_INVALID; }
 uint64_t gi_bridge_gtype_none(void) { return (uint64_t)G_TYPE_NONE; }
+uint64_t gi_bridge_gtype_interface(void) { return (uint64_t)G_TYPE_INTERFACE; }
+uint64_t gi_bridge_gtype_char(void) { return (uint64_t)G_TYPE_CHAR; }
+uint64_t gi_bridge_gtype_uchar(void) { return (uint64_t)G_TYPE_UCHAR; }
 uint64_t gi_bridge_gtype_boolean(void) { return (uint64_t)G_TYPE_BOOLEAN; }
 uint64_t gi_bridge_gtype_int(void) { return (uint64_t)G_TYPE_INT; }
 uint64_t gi_bridge_gtype_uint(void) { return (uint64_t)G_TYPE_UINT; }
+uint64_t gi_bridge_gtype_long(void) { return (uint64_t)G_TYPE_LONG; }
+uint64_t gi_bridge_gtype_ulong(void) { return (uint64_t)G_TYPE_ULONG; }
 uint64_t gi_bridge_gtype_int64(void) { return (uint64_t)G_TYPE_INT64; }
 uint64_t gi_bridge_gtype_uint64(void) { return (uint64_t)G_TYPE_UINT64; }
+uint64_t gi_bridge_gtype_enum(void) { return (uint64_t)G_TYPE_ENUM; }
+uint64_t gi_bridge_gtype_flags(void) { return (uint64_t)G_TYPE_FLAGS; }
+uint64_t gi_bridge_gtype_float(void) { return (uint64_t)G_TYPE_FLOAT; }
 uint64_t gi_bridge_gtype_double(void) { return (uint64_t)G_TYPE_DOUBLE; }
 uint64_t gi_bridge_gtype_string(void) { return (uint64_t)G_TYPE_STRING; }
-uint64_t gi_bridge_gtype_object(void) { return (uint64_t)G_TYPE_OBJECT; }
-uint64_t gi_bridge_gtype_variant(void) { return (uint64_t)G_TYPE_VARIANT; }
 uint64_t gi_bridge_gtype_pointer(void) { return (uint64_t)G_TYPE_POINTER; }
+uint64_t gi_bridge_gtype_boxed(void) { return (uint64_t)G_TYPE_BOXED; }
+uint64_t gi_bridge_gtype_param(void) { return (uint64_t)G_TYPE_PARAM; }
+uint64_t gi_bridge_gtype_object(void) { return (uint64_t)G_TYPE_OBJECT; }
+uint64_t gi_bridge_gtype_gtype(void) { return (uint64_t)G_TYPE_GTYPE; }
+uint64_t gi_bridge_gtype_variant(void) { return (uint64_t)G_TYPE_VARIANT; }
 uint64_t gi_bridge_gtype_bytes(void) { return (uint64_t)G_TYPE_BYTES; }
+uint64_t gi_bridge_gtype_value(void) { return (uint64_t)G_TYPE_VALUE; }
+uint64_t gi_bridge_gtype_strv(void) { return (uint64_t)G_TYPE_STRV; }
+
+/* ---------------- GParamSpec Inspection Helpers ---------------- */
+
+void* gi_bridge_gobject_find_raw_pspec(uint64_t gtype, const char* prop_name) {
+    if (!prop_name || gtype == G_TYPE_INVALID || gtype == G_TYPE_NONE) return NULL;
+    GType gt = (GType)gtype;
+    char* cname = canonicalize_prop_name(prop_name);
+    GParamSpec* ps = NULL;
+    if (G_TYPE_IS_CLASSED(gt) && g_type_is_a(gt, G_TYPE_OBJECT)) {
+        GObjectClass* klass = g_type_class_ref(gt);
+        if (klass) {
+            ps = g_object_class_find_property(klass, cname);
+            if (ps) g_param_spec_ref(ps);
+            g_type_class_unref(klass);
+        }
+    } else if (G_TYPE_IS_INTERFACE(gt)) {
+        gpointer iface = g_type_default_interface_ref(gt);
+        if (iface) {
+            ps = g_object_interface_find_property(iface, cname);
+            if (ps) g_param_spec_ref(ps);
+            g_type_default_interface_unref(iface);
+        }
+    }
+    g_free(cname);
+    return ps;
+}
+
+size_t gi_bridge_gobject_list_raw_pspecs(uint64_t gtype, void*** out_pspecs) {
+    if (out_pspecs) *out_pspecs = NULL;
+    if (!out_pspecs || gtype == G_TYPE_INVALID || gtype == G_TYPE_NONE) return 0;
+    GType gt = (GType)gtype;
+    guint n_props = 0;
+    GParamSpec** specs = NULL;
+    if (G_TYPE_IS_CLASSED(gt) && g_type_is_a(gt, G_TYPE_OBJECT)) {
+        GObjectClass* klass = g_type_class_ref(gt);
+        if (klass) {
+            specs = g_object_class_list_properties(klass, &n_props);
+            g_type_class_unref(klass);
+        }
+    } else if (G_TYPE_IS_INTERFACE(gt)) {
+        gpointer iface = g_type_default_interface_ref(gt);
+        if (iface) {
+            specs = g_object_interface_list_properties(iface, &n_props);
+            g_type_default_interface_unref(iface);
+        }
+    }
+    if (!specs || n_props == 0) {
+        g_free(specs);
+        return 0;
+    }
+    for (guint i = 0; i < n_props; ++i) {
+        if (specs[i]) g_param_spec_ref(specs[i]);
+    }
+    *out_pspecs = (void**)specs;
+    return (size_t)n_props;
+}
+
+void gi_bridge_free_ptr_array(void* ptr) {
+    g_free(ptr);
+}
+
+void gi_bridge_pspec_ref(void* pspec) {
+    if (pspec) g_param_spec_ref((GParamSpec*)pspec);
+}
+
+void gi_bridge_pspec_unref(void* pspec) {
+    if (pspec) g_param_spec_unref((GParamSpec*)pspec);
+}
+
+const char* gi_bridge_pspec_get_name(void* pspec) {
+    return pspec ? g_param_spec_get_name((GParamSpec*)pspec) : "";
+}
+
+const char* gi_bridge_pspec_get_nick(void* pspec) {
+    return pspec ? g_param_spec_get_nick((GParamSpec*)pspec) : "";
+}
+
+const char* gi_bridge_pspec_get_blurb(void* pspec) {
+    return pspec ? g_param_spec_get_blurb((GParamSpec*)pspec) : "";
+}
+
+uint32_t gi_bridge_pspec_get_flags(void* pspec) {
+    return pspec ? (uint32_t)((GParamSpec*)pspec)->flags : 0;
+}
+
+uint64_t gi_bridge_pspec_get_value_type(void* pspec) {
+    return pspec ? (uint64_t)((GParamSpec*)pspec)->value_type : (uint64_t)G_TYPE_INVALID;
+}
+
+uint64_t gi_bridge_pspec_get_owner_type(void* pspec) {
+    return pspec ? (uint64_t)((GParamSpec*)pspec)->owner_type : (uint64_t)G_TYPE_INVALID;
+}
+
+bool gi_bridge_pspec_get_default_value(void* pspec, GiBridgeVal* out_val) {
+    if (!pspec || !out_val) return false;
+    const GValue* def = g_param_spec_get_default_value((GParamSpec*)pspec);
+    if (!def || !G_IS_VALUE(def)) {
+        memset(out_val, 0, sizeof(*out_val));
+        out_val->tag = GI_BVAL_NULL;
+        return true;
+    }
+    gvalue_to_bval(def, out_val);
+    return true;
+}
+
+bool gi_bridge_gobject_get_property_gvalue(void* obj, const char* prop_name,
+                                           void* gvalue_ptr, char** out_err) {
+    if (!obj || !G_IS_OBJECT(obj) || !prop_name || !gvalue_ptr) {
+        set_err(out_err, "invalid arguments to gobject_get_property_gvalue");
+        return false;
+    }
+    char* cname = canonicalize_prop_name(prop_name);
+    GValue* gv = (GValue*)gvalue_ptr;
+    if (!G_IS_VALUE(gv)) {
+        GParamSpec* ps = g_object_class_find_property(G_OBJECT_GET_CLASS(obj), cname);
+        if (!ps) {
+            char* msg = g_strdup_printf("GObject property not found: %s", cname);
+            set_err(out_err, msg);
+            g_free(msg);
+            g_free(cname);
+            return false;
+        }
+        g_value_init(gv, ps->value_type);
+    }
+    g_object_get_property(G_OBJECT(obj), cname, gv);
+    g_free(cname);
+    return true;
+}
+
+bool gi_bridge_gobject_set_property_gvalue(void* obj, const char* prop_name,
+                                           void* gvalue_ptr, char** out_err) {
+    if (!obj || !G_IS_OBJECT(obj) || !prop_name || !gvalue_ptr) {
+        set_err(out_err, "invalid arguments to gobject_set_property_gvalue");
+        return false;
+    }
+    char* cname = canonicalize_prop_name(prop_name);
+    g_object_set_property(G_OBJECT(obj), cname, (const GValue*)gvalue_ptr);
+    g_free(cname);
+    return true;
+}
 
 /* ---------------- Fast Direct GParamSpec Property Accessors ---------------- */
 
@@ -2083,7 +2244,7 @@ void* gi_bridge_get_fast_void_method_0_fn_ptr(const char* ns,
                                               const char* func_name) {
     if (!ns || !owner_name || !func_name) return NULL;
     const GiCompiledFunc* cfn = gi_bridge_compile_function(ns, owner_name, func_name);
-    if (!cfn || !cfn->is_method || cfn->is_ctor || cfn->throws ||
+    if (!cfn || !cfn->is_method || cfn->is_ctor || cfn->throws || cfn->instance_transfer_full ||
         cfn->n_args != 0 || cfn->n_in_gi != 1 || cfn->n_out_gi != 0 ||
         cfn->ret_tag != GI_TYPE_TAG_VOID) {
         return NULL;
@@ -3120,6 +3281,636 @@ bool gi_bridge_source_remove(uint32_t source_id) {
 
 bool gi_bridge_main_context_iteration(bool may_block) {
     return g_main_context_iteration(NULL, may_block ? TRUE : FALSE) != FALSE;
+}
+
+bool gi_bridge_main_context_iteration_ctx(void* main_ctx, bool may_block) {
+    return g_main_context_iteration((GMainContext*)main_ctx, may_block ? TRUE : FALSE) != FALSE;
+}
+
+bool gi_bridge_main_context_has_blocking_work(void* main_ctx) {
+    GMainContext* ctx = main_ctx ? (GMainContext*)main_ctx : g_main_context_default();
+    if (!g_main_context_acquire(ctx)) {
+        return true;
+    }
+    gint max_prio = 0;
+    gboolean ready = g_main_context_prepare(ctx, &max_prio);
+    if (ready) {
+        g_main_context_release(ctx);
+        return true;
+    }
+    GPollFD fds[4];
+    gint timeout = -1;
+    gint n_fds = g_main_context_query(ctx, max_prio, &timeout, fds, 4);
+    g_main_context_release(ctx);
+    return (timeout >= 0) || (n_fds > 1);
+}
+
+/* ---------------- GIO D-Bus Introspection Struct Field Accessors ---------------- */
+
+static size_t count_null_terminated(void* const* arr) {
+    if (!arr) return 0;
+    size_t n = 0;
+    while (arr[n] != NULL) n++;
+    return n;
+}
+
+size_t gi_bridge_dbus_node_info_n_interfaces(void* node_info) {
+    if (!node_info) return 0;
+    return count_null_terminated((void* const*)((GDBusNodeInfo*)node_info)->interfaces);
+}
+
+void* gi_bridge_dbus_node_info_get_interface(void* node_info, size_t idx) {
+    if (!node_info) return NULL;
+    GDBusInterfaceInfo** arr = ((GDBusNodeInfo*)node_info)->interfaces;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_interface_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+const char* gi_bridge_dbus_iface_info_get_name(void* iface_info) {
+    return iface_info ? ((GDBusInterfaceInfo*)iface_info)->name : NULL;
+}
+
+size_t gi_bridge_dbus_iface_info_n_methods(void* iface_info) {
+    if (!iface_info) return 0;
+    return count_null_terminated((void* const*)((GDBusInterfaceInfo*)iface_info)->methods);
+}
+
+void* gi_bridge_dbus_iface_info_get_method(void* iface_info, size_t idx) {
+    if (!iface_info) return NULL;
+    GDBusMethodInfo** arr = ((GDBusInterfaceInfo*)iface_info)->methods;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_method_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+size_t gi_bridge_dbus_iface_info_n_signals(void* iface_info) {
+    if (!iface_info) return 0;
+    return count_null_terminated((void* const*)((GDBusInterfaceInfo*)iface_info)->signals);
+}
+
+void* gi_bridge_dbus_iface_info_get_signal(void* iface_info, size_t idx) {
+    if (!iface_info) return NULL;
+    GDBusSignalInfo** arr = ((GDBusInterfaceInfo*)iface_info)->signals;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_signal_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+size_t gi_bridge_dbus_iface_info_n_properties(void* iface_info) {
+    if (!iface_info) return 0;
+    return count_null_terminated((void* const*)((GDBusInterfaceInfo*)iface_info)->properties);
+}
+
+void* gi_bridge_dbus_iface_info_get_property(void* iface_info, size_t idx) {
+    if (!iface_info) return NULL;
+    GDBusPropertyInfo** arr = ((GDBusInterfaceInfo*)iface_info)->properties;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_property_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+const char* gi_bridge_dbus_method_info_get_name(void* method_info) {
+    return method_info ? ((GDBusMethodInfo*)method_info)->name : NULL;
+}
+
+size_t gi_bridge_dbus_method_info_n_in_args(void* method_info) {
+    if (!method_info) return 0;
+    return count_null_terminated((void* const*)((GDBusMethodInfo*)method_info)->in_args);
+}
+
+void* gi_bridge_dbus_method_info_get_in_arg(void* method_info, size_t idx) {
+    if (!method_info) return NULL;
+    GDBusArgInfo** arr = ((GDBusMethodInfo*)method_info)->in_args;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_arg_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+size_t gi_bridge_dbus_method_info_n_out_args(void* method_info) {
+    if (!method_info) return 0;
+    return count_null_terminated((void* const*)((GDBusMethodInfo*)method_info)->out_args);
+}
+
+void* gi_bridge_dbus_method_info_get_out_arg(void* method_info, size_t idx) {
+    if (!method_info) return NULL;
+    GDBusArgInfo** arr = ((GDBusMethodInfo*)method_info)->out_args;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_arg_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+const char* gi_bridge_dbus_signal_info_get_name(void* signal_info) {
+    return signal_info ? ((GDBusSignalInfo*)signal_info)->name : NULL;
+}
+
+size_t gi_bridge_dbus_signal_info_n_args(void* signal_info) {
+    if (!signal_info) return 0;
+    return count_null_terminated((void* const*)((GDBusSignalInfo*)signal_info)->args);
+}
+
+void* gi_bridge_dbus_signal_info_get_arg(void* signal_info, size_t idx) {
+    if (!signal_info) return NULL;
+    GDBusArgInfo** arr = ((GDBusSignalInfo*)signal_info)->args;
+    if (!arr) return NULL;
+    for (size_t i = 0; arr[i] != NULL; ++i) {
+        if (i == idx) return g_dbus_arg_info_ref(arr[i]);
+    }
+    return NULL;
+}
+
+const char* gi_bridge_dbus_prop_info_get_name(void* prop_info) {
+    return prop_info ? ((GDBusPropertyInfo*)prop_info)->name : NULL;
+}
+
+const char* gi_bridge_dbus_prop_info_get_signature(void* prop_info) {
+    return prop_info ? ((GDBusPropertyInfo*)prop_info)->signature : NULL;
+}
+
+uint32_t gi_bridge_dbus_prop_info_get_flags(void* prop_info) {
+    return prop_info ? (uint32_t)((GDBusPropertyInfo*)prop_info)->flags : 0;
+}
+
+const char* gi_bridge_dbus_arg_info_get_name(void* arg_info) {
+    return arg_info ? ((GDBusArgInfo*)arg_info)->name : NULL;
+}
+
+const char* gi_bridge_dbus_arg_info_get_signature(void* arg_info) {
+    return arg_info ? ((GDBusArgInfo*)arg_info)->signature : NULL;
+}
+
+/* ---------------- GIO D-Bus Exported Object (GDBusInterfaceSkeleton subclass) ---------------- */
+
+typedef struct _GjsV8DBusImpl {
+    GDBusInterfaceSkeleton parent;
+    GDBusInterfaceVTable vtable;
+    GDBusInterfaceInfo* iface_info;
+    GHashTable* outstanding_props;
+    guint idle_id;
+} GjsV8DBusImpl;
+
+typedef struct _GjsV8DBusImplClass {
+    GDBusInterfaceSkeletonClass parent_class;
+} GjsV8DBusImplClass;
+
+enum {
+    DBUS_IMPL_PROP_0,
+    DBUS_IMPL_PROP_G_INTERFACE_INFO,
+};
+
+enum {
+    DBUS_IMPL_SIG_HANDLE_METHOD,
+    DBUS_IMPL_SIG_HANDLE_PROP_GET,
+    DBUS_IMPL_SIG_HANDLE_PROP_SET,
+    DBUS_IMPL_SIG_LAST,
+};
+
+static guint dbus_impl_signals[DBUS_IMPL_SIG_LAST];
+
+G_DEFINE_TYPE(GjsV8DBusImpl, gjs_v8_dbus_impl, G_TYPE_DBUS_INTERFACE_SKELETON)
+
+static void dbus_impl_unref_variant0(gpointer p) {
+    if (p) g_variant_unref((GVariant*)p);
+}
+
+static gboolean dbus_impl_check_iface(GjsV8DBusImpl* self,
+                                      GDBusConnection* conn,
+                                      const char* object_path,
+                                      const char* iface_name,
+                                      GError** error) {
+    if (!g_dbus_interface_skeleton_has_connection(G_DBUS_INTERFACE_SKELETON(self), conn)) {
+        g_set_error_literal(error, G_DBUS_ERROR, G_DBUS_ERROR_DISCONNECTED, "Wrong connection");
+        return FALSE;
+    }
+    const char* exp_path = g_dbus_interface_skeleton_get_object_path(G_DBUS_INTERFACE_SKELETON(self));
+    if (!exp_path || strcmp(object_path, exp_path) != 0) {
+        g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT,
+                    "Wrong object path %s", object_path ? object_path : "(null)");
+        return FALSE;
+    }
+    if (!self->iface_info || strcmp(iface_name, self->iface_info->name) != 0) {
+        g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE,
+                    "Unknown interface %s", iface_name ? iface_name : "(null)");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void dbus_impl_method_call(GDBusConnection* conn,
+                                  const gchar* sender,
+                                  const gchar* object_path,
+                                  const gchar* interface_name,
+                                  const gchar* method_name,
+                                  GVariant* parameters,
+                                  GDBusMethodInvocation* invocation,
+                                  gpointer user_data) {
+    (void)sender;
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)user_data;
+    GError* error = NULL;
+    if (!dbus_impl_check_iface(self, conn, object_path, interface_name, &error)) {
+        g_dbus_method_invocation_take_error(invocation, error);
+        return;
+    }
+    if (!g_dbus_interface_info_lookup_method(self->iface_info, method_name)) {
+        g_dbus_method_invocation_return_error(
+            invocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
+            "Unknown method %s on %s", method_name, interface_name);
+        return;
+    }
+    g_signal_emit(self, dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_METHOD], 0,
+                  method_name, parameters, invocation);
+    g_object_unref(invocation);
+}
+
+static GVariant* dbus_impl_property_get(GDBusConnection* conn,
+                                        const gchar* sender,
+                                        const gchar* object_path,
+                                        const gchar* interface_name,
+                                        const gchar* property_name,
+                                        GError** error,
+                                        gpointer user_data) {
+    (void)sender;
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)user_data;
+    if (!dbus_impl_check_iface(self, conn, object_path, interface_name, error)) {
+        return NULL;
+    }
+    if (!g_dbus_interface_info_lookup_property(self->iface_info, property_name)) {
+        g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
+                    "Unknown property %s on %s", property_name, interface_name);
+        return NULL;
+    }
+    GVariant* val = NULL;
+    g_signal_emit(self, dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_PROP_GET], 0,
+                  property_name, &val);
+    if (!val) {
+        g_set_error(error, g_quark_from_static_string("gjs-error-domain"), 0,
+                    "Property retrieval failed");
+    }
+    return val;
+}
+
+static gboolean dbus_impl_property_set(GDBusConnection* conn,
+                                       const gchar* sender,
+                                       const gchar* object_path,
+                                       const gchar* interface_name,
+                                       const gchar* property_name,
+                                       GVariant* value,
+                                       GError** error,
+                                       gpointer user_data) {
+    (void)sender;
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)user_data;
+    if (!dbus_impl_check_iface(self, conn, object_path, interface_name, error)) {
+        return FALSE;
+    }
+    if (!g_dbus_interface_info_lookup_property(self->iface_info, property_name)) {
+        g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
+                    "Unknown property %s on %s", property_name, interface_name);
+        return FALSE;
+    }
+    g_signal_emit(self, dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_PROP_SET], 0,
+                  property_name, value);
+    return TRUE;
+}
+
+static GDBusInterfaceInfo* dbus_impl_get_info(GDBusInterfaceSkeleton* skeleton) {
+    return ((GjsV8DBusImpl*)skeleton)->iface_info;
+}
+
+static GDBusInterfaceVTable* dbus_impl_get_vtable(GDBusInterfaceSkeleton* skeleton) {
+    return &((GjsV8DBusImpl*)skeleton)->vtable;
+}
+
+static GVariant* dbus_impl_get_properties(GDBusInterfaceSkeleton* skeleton) {
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)skeleton;
+    GVariantBuilder builder;
+    g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
+    if (self->iface_info && self->iface_info->properties) {
+        for (GDBusPropertyInfo** p = self->iface_info->properties; *p; ++p) {
+            GDBusPropertyInfo* prop = *p;
+            GVariant* cached = g_hash_table_lookup(self->outstanding_props, prop->name);
+            if (cached) {
+                g_variant_builder_add(&builder, "{sv}", prop->name, cached);
+                continue;
+            }
+            GVariant* val = NULL;
+            g_signal_emit(self, dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_PROP_GET], 0,
+                          prop->name, &val);
+            if (val) {
+                g_variant_builder_add(&builder, "{sv}", prop->name, val);
+                g_variant_unref(val);
+            }
+        }
+    }
+    return g_variant_builder_end(&builder);
+}
+
+static void dbus_impl_flush(GDBusInterfaceSkeleton* skeleton) {
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)skeleton;
+    if (g_hash_table_size(self->outstanding_props) == 0) {
+        g_clear_handle_id(&self->idle_id, g_source_remove);
+        return;
+    }
+    GVariantBuilder changed;
+    GVariantBuilder invalidated;
+    g_variant_builder_init(&changed, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_init(&invalidated, G_VARIANT_TYPE_STRING_ARRAY);
+
+    GHashTableIter iter;
+    gpointer k = NULL, v = NULL;
+    g_hash_table_iter_init(&iter, self->outstanding_props);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        if (v) {
+            g_variant_builder_add(&changed, "{sv}", (const char*)k, (GVariant*)v);
+        } else {
+            g_variant_builder_add(&invalidated, "s", (const char*)k);
+        }
+    }
+
+    GList* conns = g_dbus_interface_skeleton_get_connections(skeleton);
+    const char* object_path = g_dbus_interface_skeleton_get_object_path(skeleton);
+    GVariant* props_var = g_variant_new("(s@a{sv}@as)",
+                                        self->iface_info ? self->iface_info->name : "",
+                                        g_variant_builder_end(&changed),
+                                        g_variant_builder_end(&invalidated));
+    g_variant_ref_sink(props_var);
+    for (GList* l = conns; l; l = l->next) {
+        if (object_path) {
+            g_dbus_connection_emit_signal(G_DBUS_CONNECTION(l->data),
+                                          NULL,
+                                          object_path,
+                                          "org.freedesktop.DBus.Properties",
+                                          "PropertiesChanged",
+                                          props_var,
+                                          NULL);
+        }
+        g_object_unref(l->data);
+    }
+    g_variant_unref(props_var);
+    g_list_free(conns);
+    g_hash_table_remove_all(self->outstanding_props);
+    g_clear_handle_id(&self->idle_id, g_source_remove);
+}
+
+static gboolean dbus_impl_flush_idle(gpointer ud) {
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)ud;
+    self->idle_id = 0;
+    g_dbus_interface_skeleton_flush(G_DBUS_INTERFACE_SKELETON(self));
+    return G_SOURCE_REMOVE;
+}
+
+static void gjs_v8_dbus_impl_set_property(GObject* obj, guint prop_id,
+                                          const GValue* val, GParamSpec* pspec) {
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)obj;
+    if (prop_id == DBUS_IMPL_PROP_G_INTERFACE_INFO) {
+        if (self->iface_info) g_dbus_interface_info_unref(self->iface_info);
+        self->iface_info = (GDBusInterfaceInfo*)g_value_dup_boxed(val);
+    } else {
+        G_OBJECT_WARN_INVALID_PROPERTY_ID(obj, prop_id, pspec);
+    }
+}
+
+static void gjs_v8_dbus_impl_dispose(GObject* obj) {
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)obj;
+    g_clear_handle_id(&self->idle_id, g_source_remove);
+    G_OBJECT_CLASS(gjs_v8_dbus_impl_parent_class)->dispose(obj);
+}
+
+static void gjs_v8_dbus_impl_finalize(GObject* obj) {
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)obj;
+    if (self->iface_info) {
+        g_dbus_interface_info_unref(self->iface_info);
+        self->iface_info = NULL;
+    }
+    if (self->outstanding_props) {
+        g_hash_table_destroy(self->outstanding_props);
+        self->outstanding_props = NULL;
+    }
+    G_OBJECT_CLASS(gjs_v8_dbus_impl_parent_class)->finalize(obj);
+}
+
+static void gjs_v8_dbus_impl_init(GjsV8DBusImpl* self) {
+    self->vtable.method_call = dbus_impl_method_call;
+    self->vtable.get_property = dbus_impl_property_get;
+    self->vtable.set_property = dbus_impl_property_set;
+    self->outstanding_props = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, dbus_impl_unref_variant0);
+}
+
+static void gjs_v8_dbus_impl_class_init(GjsV8DBusImplClass* klass) {
+    GObjectClass* gobj_class = G_OBJECT_CLASS(klass);
+    GDBusInterfaceSkeletonClass* skel_class = G_DBUS_INTERFACE_SKELETON_CLASS(klass);
+
+    gobj_class->set_property = gjs_v8_dbus_impl_set_property;
+    gobj_class->dispose = gjs_v8_dbus_impl_dispose;
+    gobj_class->finalize = gjs_v8_dbus_impl_finalize;
+
+    skel_class->get_info = dbus_impl_get_info;
+    skel_class->get_vtable = dbus_impl_get_vtable;
+    skel_class->get_properties = dbus_impl_get_properties;
+    skel_class->flush = dbus_impl_flush;
+
+    g_object_class_install_property(
+        gobj_class,
+        DBUS_IMPL_PROP_G_INTERFACE_INFO,
+        g_param_spec_boxed("g-interface-info",
+                           "Interface Info",
+                           "A GDBusInterfaceInfo representing the exported interface",
+                           G_TYPE_DBUS_INTERFACE_INFO,
+                           G_PARAM_WRITABLE | G_PARAM_CONSTRUCT_ONLY));
+
+    dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_METHOD] = g_signal_new(
+        "handle-method-call",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        3,
+        G_TYPE_STRING,
+        G_TYPE_VARIANT,
+        G_TYPE_DBUS_METHOD_INVOCATION);
+
+    dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_PROP_GET] = g_signal_new(
+        "handle-property-get",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_VARIANT,
+        1,
+        G_TYPE_STRING);
+
+    dbus_impl_signals[DBUS_IMPL_SIG_HANDLE_PROP_SET] = g_signal_new(
+        "handle-property-set",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        2,
+        G_TYPE_STRING,
+        G_TYPE_VARIANT);
+}
+
+uint64_t gi_bridge_dbus_impl_get_type(void) {
+    return (uint64_t)gjs_v8_dbus_impl_get_type();
+}
+
+void* gi_bridge_dbus_impl_new(void* iface_info) {
+    if (!iface_info) return NULL;
+    return g_object_new(gjs_v8_dbus_impl_get_type(),
+                        "g-interface-info", iface_info,
+                        NULL);
+}
+
+void gi_bridge_dbus_impl_emit_signal(void* impl_ptr, const char* signal_name, void* parameters_variant) {
+    if (!impl_ptr || !signal_name) return;
+    GDBusInterfaceSkeleton* skel = G_DBUS_INTERFACE_SKELETON(impl_ptr);
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)impl_ptr;
+    const char* object_path = g_dbus_interface_skeleton_get_object_path(skel);
+    if (!object_path || !self->iface_info) return;
+    GList* conns = g_dbus_interface_skeleton_get_connections(skel);
+    for (GList* l = conns; l; l = l->next) {
+        g_dbus_connection_emit_signal(G_DBUS_CONNECTION(l->data),
+                                      NULL,
+                                      object_path,
+                                      self->iface_info->name,
+                                      signal_name,
+                                      (GVariant*)parameters_variant,
+                                      NULL);
+        g_object_unref(l->data);
+    }
+    g_list_free(conns);
+}
+
+void gi_bridge_dbus_impl_emit_property_changed(void* impl_ptr, const char* prop_name, void* new_value_variant) {
+    if (!impl_ptr || !prop_name) return;
+    GjsV8DBusImpl* self = (GjsV8DBusImpl*)impl_ptr;
+    GVariant* val = new_value_variant ? g_variant_ref_sink((GVariant*)new_value_variant) : NULL;
+    g_hash_table_replace(self->outstanding_props, g_strdup(prop_name), val);
+    if (self->idle_id == 0) {
+        self->idle_id = g_idle_add(dbus_impl_flush_idle, self);
+    }
+}
+
+/* ---------------- GLib Structured Logging & Gjs Warning Emission ---------------- */
+
+static bool g_log_writer_hook_installed = false;
+static bool g_log_writer_cleared = true;
+static GiBridgeLogWriterFn g_log_writer_cb = NULL;
+static void* g_log_writer_ud = NULL;
+static GiBridgeDestroyFn g_log_writer_destroy = NULL;
+static GThread* g_log_writer_thread = NULL;
+
+static GLogWriterOutput bridge_log_writer_trampoline(GLogLevelFlags log_level,
+                                                     const GLogField* fields,
+                                                     gsize n_fields,
+                                                     gpointer user_data) {
+    (void)user_data;
+    if (g_log_writer_cleared || !g_log_writer_cb || g_thread_self() != g_log_writer_thread) {
+        return g_log_writer_default(log_level, fields, n_fields, NULL);
+    }
+
+    GiBridgeLogField stack_fields[32];
+    GiBridgeLogField* bfields = (n_fields <= 32)
+        ? stack_fields
+        : g_new0(GiBridgeLogField, n_fields);
+
+    for (gsize i = 0; i < n_fields; ++i) {
+        bfields[i].key = fields[i].key;
+        if (fields[i].length < 0) {
+            const char* s = (const char*)fields[i].value;
+            bfields[i].data = (const uint8_t*)s;
+            bfields[i].len = s ? strlen(s) : 0;
+            bfields[i].is_string = true;
+        } else if (fields[i].length > 0) {
+            bfields[i].data = (const uint8_t*)fields[i].value;
+            bfields[i].len = (size_t)fields[i].length;
+            bfields[i].is_string = false;
+        } else {
+            bfields[i].data = NULL;
+            bfields[i].len = 0;
+            bfields[i].is_string = false;
+        }
+    }
+
+    int32_t out = g_log_writer_cb(g_log_writer_ud, (uint32_t)log_level, bfields, (size_t)n_fields);
+    if (bfields != stack_fields) {
+        g_free(bfields);
+    }
+
+    if ((GLogWriterOutput)out == G_LOG_WRITER_UNHANDLED) {
+        return g_log_writer_default(log_level, fields, n_fields, NULL);
+    }
+    return (GLogWriterOutput)out;
+}
+
+void gi_bridge_log_structured(uint32_t log_level,
+                              const GiBridgeLogField* fields,
+                              size_t n_fields) {
+    if (!fields || n_fields == 0) {
+        g_log_structured_array((GLogLevelFlags)log_level, NULL, 0);
+        return;
+    }
+    GLogField stack_arr[32];
+    GLogField* gfields = (n_fields <= 32) ? stack_arr : g_new0(GLogField, n_fields);
+    for (size_t i = 0; i < n_fields; ++i) {
+        gfields[i].key = fields[i].key;
+        gfields[i].value = fields[i].data;
+        gfields[i].length = fields[i].is_string ? -1 : (gssize)fields[i].len;
+    }
+    g_log_structured_array((GLogLevelFlags)log_level, gfields, (gsize)n_fields);
+    if (gfields != stack_arr) {
+        g_free(gfields);
+    }
+}
+
+void gi_bridge_log_set_writer_func(GiBridgeLogWriterFn cb,
+                                   void* userdata,
+                                   GiBridgeDestroyFn destroy_cb) {
+    if (g_log_writer_destroy && g_log_writer_ud) {
+        GiBridgeDestroyFn old_destroy = g_log_writer_destroy;
+        void* old_ud = g_log_writer_ud;
+        g_log_writer_destroy = NULL;
+        g_log_writer_ud = NULL;
+        g_log_writer_cb = NULL;
+        old_destroy(old_ud);
+    }
+    g_log_writer_cb = cb;
+    g_log_writer_ud = userdata;
+    g_log_writer_destroy = destroy_cb;
+    g_log_writer_thread = g_thread_self();
+    g_log_writer_cleared = (cb == NULL);
+    if (!g_log_writer_hook_installed) {
+        g_log_writer_hook_installed = true;
+        g_log_set_writer_func(bridge_log_writer_trampoline, NULL, NULL);
+    }
+}
+
+void gi_bridge_log_set_writer_default(void) {
+    g_log_writer_cleared = true;
+    g_log_writer_cb = NULL;
+    if (g_log_writer_destroy && g_log_writer_ud) {
+        GiBridgeDestroyFn old_destroy = g_log_writer_destroy;
+        void* old_ud = g_log_writer_ud;
+        g_log_writer_destroy = NULL;
+        g_log_writer_ud = NULL;
+        old_destroy(old_ud);
+    }
+    g_log_writer_thread = g_thread_self();
+}
+
+void gi_bridge_emit_gjs_warning(const char* msg) {
+    g_log("Gjs", G_LOG_LEVEL_WARNING, "%s", msg ? msg : "");
 }
 
 bool gi_bridge_resources_lookup_utf8(const char* resource_path,
