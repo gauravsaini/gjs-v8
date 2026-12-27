@@ -124,6 +124,36 @@ static void release_resolved_mod(GjsResolvedModule* m) {
     }
 }
 
+struct UnhandledRejectionRecord {
+    std::string reason;
+    std::string stack;
+};
+
+struct UnhandledRejectionCollector {
+    std::vector<UnhandledRejectionRecord> records;
+};
+
+static void cb_unhandled_rejection(GjsEngineContext* /*ctx*/,
+                                   const char* reason_utf8,
+                                   const char* stack_utf8,
+                                   void* userdata) {
+    auto* col = static_cast<UnhandledRejectionCollector*>(userdata);
+    if (!col) return;
+    col->records.push_back(UnhandledRejectionRecord{
+        reason_utf8 ? reason_utf8 : "",
+        stack_utf8 ? stack_utf8 : "",
+    });
+}
+
+static GjsStatus cb_reentrant_eval_helper(const GjsCallbackArgs* args,
+                                          GjsValueHandle* out_res) {
+    auto* d = static_cast<AddCallbackData*>(args->userdata);
+    /* Mimics gjs-gi::build_object_class invoking eval_script() re-entrantly
+       from a native getter while an async ESM module graph is evaluating! */
+    const char* helper = "((x) => x * 2)(21)";
+    return d->vt->eval_script(args->ctx, helper, std::strlen(helper), "reentrant_helper.js", out_res);
+}
+
 static GjsStatus test_module_resolver(GjsEngineContext* /*ctx*/, const char* /*referrer*/,
                                       const char* specifier, GjsResolvedModule* out,
                                       void* userdata) {
@@ -131,6 +161,67 @@ static GjsStatus test_module_resolver(GjsEngineContext* /*ctx*/, const char* /*r
         const char* src = "export const factor = 7; export function mul(a, b) { return a * b; }\n";
         out->kind = GJS_MOD_SOURCE;
         out->canonical_specifier = strdup("file:///virtual/math.mjs");
+        out->source_utf8 = strdup(src);
+        out->source_len = std::strlen(src);
+        out->release_fn = release_resolved_mod;
+        return GJS_OK;
+    }
+    if (std::strcmp(specifier, "./async_leaf1.mjs") == 0) {
+        const char* src =
+            "const helperVal = globalThis.__reentrantHelper();\n"
+            "const awaited = await Promise.resolve(helperVal + 1);\n"
+            "export const leaf1 = awaited;\n";
+        out->kind = GJS_MOD_SOURCE;
+        out->canonical_specifier = strdup("file:///virtual/async_leaf1.mjs");
+        out->source_utf8 = strdup(src);
+        out->source_len = std::strlen(src);
+        out->release_fn = release_resolved_mod;
+        return GJS_OK;
+    }
+    if (std::strcmp(specifier, "./async_leaf2.mjs") == 0) {
+        const char* src =
+            "const helperVal = globalThis.__reentrantHelper();\n"
+            "const awaited = await Promise.resolve(helperVal + 2);\n"
+            "export const leaf2 = awaited;\n";
+        out->kind = GJS_MOD_SOURCE;
+        out->canonical_specifier = strdup("file:///virtual/async_leaf2.mjs");
+        out->source_utf8 = strdup(src);
+        out->source_len = std::strlen(src);
+        out->release_fn = release_resolved_mod;
+        return GJS_OK;
+    }
+    if (std::strcmp(specifier, "./cycle_a.mjs") == 0) {
+        const char* src =
+            "import { bVal } from './cycle_b.mjs';\n"
+            "export const aVal = 10;\n"
+            "export function getSum() { return aVal + bVal; }\n";
+        out->kind = GJS_MOD_SOURCE;
+        out->canonical_specifier = strdup("file:///virtual/cycle_a.mjs");
+        out->source_utf8 = strdup(src);
+        out->source_len = std::strlen(src);
+        out->release_fn = release_resolved_mod;
+        return GJS_OK;
+    }
+    if (std::strcmp(specifier, "./cycle_b.mjs") == 0) {
+        const char* src =
+            "import { aVal } from './cycle_a.mjs';\n"
+            "export const bVal = 32;\n"
+            "export function getA() { return aVal; }\n";
+        out->kind = GJS_MOD_SOURCE;
+        out->canonical_specifier = strdup("file:///virtual/cycle_b.mjs");
+        out->source_utf8 = strdup(src);
+        out->source_len = std::strlen(src);
+        out->release_fn = release_resolved_mod;
+        return GJS_OK;
+    }
+    if (std::strcmp(specifier, "./async_parent.mjs") == 0) {
+        const char* src =
+            "import { leaf1 } from './async_leaf1.mjs';\n"
+            "import { leaf2 } from './async_leaf2.mjs';\n"
+            "import { getSum } from './cycle_a.mjs';\n"
+            "export const total = leaf1 + leaf2 + getSum();\n";
+        out->kind = GJS_MOD_SOURCE;
+        out->canonical_specifier = strdup("file:///virtual/async_parent.mjs");
         out->source_utf8 = strdup(src);
         out->source_len = std::strlen(src);
         out->release_fn = release_resolved_mod;
@@ -285,6 +376,7 @@ int main(int argc, char** argv) {
         CHECK(vt->value_make_fast_void_method(ctx.raw(), "m", 1, fast_widget_show, nullptr, nullptr, &dummy_h) == GJS_ERR_UNSUPPORTED);
         const char* cdp_req = "{\"id\":1,\"method\":\"Runtime.enable\"}";
         CHECK(vt->inspector_cdp_dispatch(ctx.raw(), cdp_req, std::strlen(cdp_req), &dummy_json) == GJS_ERR_UNSUPPORTED);
+        CHECK(vt->context_set_unhandled_rejection_callback(ctx.raw(), cb_unhandled_rejection, nullptr) == GJS_ERR_UNSUPPORTED);
         const char* code = "const GLib = imports.gi.GLib; if (GLib.MAJOR_VERSION < 2) throw new Error('bad');";
         GjsStatus st = vt->eval_script(ctx.raw(), code, std::strlen(code), "legacy_smoke.js", nullptr);
         CHECK(st == GJS_OK);
@@ -458,6 +550,39 @@ int main(int argc, char** argv) {
         bool ok = false;
         CHECK(vt->value_get_bool(ctx.raw(), res, &ok) == GJS_OK && ok);
         vt->value_release(ctx.raw(), res);
+
+        /* 5b. Nested/cyclic/async top-level-await ESM + dynamic import() + re-entrant eval_script
+           (regression test for blur-my-shell@aunetx V8 SIGTRAP & SpiderMonkey SIGSEGV) */
+        AddCallbackData re_data{vt};
+        GjsValueHandle re_fn = 0, glob = 0;
+        CHECK(vt->value_make_function(ctx.raw(), "__reentrantHelper", cb_reentrant_eval_helper, &re_data, nullptr, &re_fn) == GJS_OK);
+        CHECK(vt->context_global(ctx.raw(), &glob) == GJS_OK);
+        CHECK(vt->object_set_property(ctx.raw(), glob, "__reentrantHelper", re_fn) == GJS_OK);
+
+        const char* async_entry = R"(
+            const parentMod = await import('./async_parent.mjs');
+            const parentMod2 = await import('./async_parent.mjs');
+            globalThis.__async_esm_total = parentMod.total;
+            globalThis.__async_esm_same = (parentMod === parentMod2);
+        )";
+        GjsStatus ast = vt->eval_module(ctx.raw(), async_entry, std::strlen(async_entry),
+                                        "file:///virtual/async_entry.mjs", nullptr);
+        if (ast != GJS_OK) {
+            auto ex = gjs_engine::take_exception(vt, ctx.raw());
+            std::cerr << "Async ESM error: " << ex.message << "\n" << ex.stack << std::endl;
+        }
+        CHECK(ast == GJS_OK);
+        CHECK(vt->drain_microtasks(ctx.raw()) == GJS_OK);
+
+        GjsValueHandle ares = 0;
+        const char* acheck = "globalThis.__async_esm_total === (43 + 44 + 42) && globalThis.__async_esm_same === true;";
+        CHECK(vt->eval_script(ctx.raw(), acheck, std::strlen(acheck), "check_async_esm.js", &ares) == GJS_OK);
+        bool aok = false;
+        CHECK(vt->value_get_bool(ctx.raw(), ares, &aok) == GJS_OK && aok);
+
+        vt->value_release(ctx.raw(), ares);
+        vt->value_release(ctx.raw(), glob);
+        vt->value_release(ctx.raw(), re_fn);
     }
 
     /* 6. Promises & Microtasks */
@@ -800,7 +925,45 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* 13. Memory Stats & Stack Trace */
+    /* 14. ABI v4: Unhandled Promise Rejection Callback */
+    {
+        UnhandledRejectionCollector col{};
+        CHECK(vt->context_set_unhandled_rejection_callback(
+                  ctx.raw(), cb_unhandled_rejection, &col) == GJS_OK);
+
+        /* 14a. Handled rejections (immediate .catch and async try/catch) must NOT fire */
+        const char* handled_sc =
+            "const p1 = Promise.reject(new Error('handled-sync'));\n"
+            "p1.catch(() => {});\n"
+            "(async () => {\n"
+            "  const p2 = new Promise((_, rej) => rej('handled-async'));\n"
+            "  try { await p2; } catch (_e) {}\n"
+            "})();\n";
+        CHECK(vt->eval_script(ctx.raw(), handled_sc, std::strlen(handled_sc), "rej_handled.js", nullptr) == GJS_OK);
+        CHECK(vt->drain_microtasks(ctx.raw()) == GJS_OK);
+        CHECK(col.records.empty());
+
+        /* 14b. Unhandled rejection must fire EXACTLY ONCE with reason & stack */
+        const char* unhandled_sc =
+            "function triggerRejection() {\n"
+            "  Promise.resolve().then(() => Promise.reject(new Error('unhandled-abi-v4')));\n"
+            "}\n"
+            "triggerRejection();\n";
+        CHECK(vt->eval_script(ctx.raw(), unhandled_sc, std::strlen(unhandled_sc), "rej_unhandled.js", nullptr) == GJS_OK);
+        CHECK(vt->drain_microtasks(ctx.raw()) == GJS_OK);
+        CHECK(col.records.size() == 1);
+        CHECK(col.records[0].reason.find("unhandled-abi-v4") != std::string::npos);
+        CHECK(!col.records[0].stack.empty());
+
+        /* Subsequent drain must NOT re-emit the same rejection */
+        CHECK(vt->drain_microtasks(ctx.raw()) == GJS_OK);
+        CHECK(col.records.size() == 1);
+
+        /* Clearing callback with NULL must succeed */
+        CHECK(vt->context_set_unhandled_rejection_callback(ctx.raw(), nullptr, nullptr) == GJS_OK);
+    }
+
+    /* 15. Memory Stats & Stack Trace */
     {
         const char* err_sc = "function boom() { throw new TypeError('kaboom'); }\nboom();\n";
         CHECK(vt->eval_script(ctx.raw(), err_sc, std::strlen(err_sc), "boom.js", nullptr) == GJS_ERR_EXCEPTION);

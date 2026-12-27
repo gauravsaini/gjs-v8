@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define GJS_ENGINE_ABI_VERSION 3u
+#define GJS_ENGINE_ABI_VERSION 4u
 
 typedef enum GjsEngineKind {
     GJS_ENGINE_UNKNOWN = 0,
@@ -200,9 +200,8 @@ typedef GjsStatus (*GjsModuleResolveCallback)(GjsEngineContext* ctx,
                                               void* userdata);
 
 typedef void (*GjsUnhandledRejectionCallback)(GjsEngineContext* ctx,
-                                              GjsValueHandle promise,
-                                              GjsValueHandle reason,
-                                              bool is_handled,
+                                              const char* reason_utf8,
+                                              const char* stack_utf8,
                                               void* userdata);
 
 /* ABI v3: Zero-handle fast native call & primitive property accessor signatures. */
@@ -353,9 +352,6 @@ typedef struct GjsEngineVTable {
                              GjsValueHandle* out_resolve,
                              GjsValueHandle* out_reject);
     GjsStatus (*drain_microtasks)(GjsEngineContext* ctx);
-    GjsStatus (*set_unhandled_rejection_hook)(GjsEngineContext* ctx,
-                                              GjsUnhandledRejectionCallback cb,
-                                              void* userdata);
 
     /* ABI v2: Byte buffers & TypedArrays (Uint8Array) */
     void (*free_bytes)(GjsOwnedBytes bytes);
@@ -431,6 +427,12 @@ typedef struct GjsEngineVTable {
                                         const char* request_json,
                                         size_t len,
                                         GjsOwnedString* out_response_json);
+
+    /* ABI v4: Unhandled Promise rejection callback (reason & stack UTF-8) */
+    GjsStatus (*context_set_unhandled_rejection_callback)(
+        GjsEngineContext* ctx,
+        GjsUnhandledRejectionCallback cb,
+        void* userdata);
 } GjsEngineVTable;
 
 /* Symbol exported by every dynamically loadable C++ engine adapter (.so). */

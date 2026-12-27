@@ -236,7 +236,7 @@ GjsStatus unsup_call(GjsEngineContext*, GjsValueHandle, GjsValueHandle, size_t, 
 GjsStatus unsup_ctor(GjsEngineContext*, GjsValueHandle, size_t, const GjsValueHandle*, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_res(GjsEngineContext*, GjsModuleResolveCallback, void*) { return GJS_OK; }
 GjsStatus unsup_prom(GjsEngineContext*, GjsValueHandle*, GjsValueHandle*, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
-GjsStatus unsup_rej(GjsEngineContext*, GjsUnhandledRejectionCallback, void*) { return GJS_OK; }
+GjsStatus unsup_rej(GjsEngineContext*, GjsUnhandledRejectionCallback, void*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_make_u8(GjsEngineContext*, const uint8_t*, size_t, GjsValueHandle*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_get_u8(GjsEngineContext*, GjsValueHandle, GjsOwnedBytes*) { return GJS_ERR_UNSUPPORTED; }
 GjsStatus unsup_instanceof(GjsEngineContext*, GjsValueHandle, GjsValueHandle, bool*) { return GJS_ERR_UNSUPPORTED; }
@@ -302,7 +302,6 @@ const GjsEngineVTable kLegacyVTable = {
     legacy_throw_error,
     unsup_prom,
     legacy_drain_microtasks,
-    unsup_rej,
     legacy_free_bytes,
     unsup_make_u8,
     unsup_get_u8,
@@ -317,6 +316,7 @@ const GjsEngineVTable kLegacyVTable = {
     unsup_fast_f64_acc,
     unsup_fast_void_method,
     unsup_cdp_dispatch,
+    unsup_rej,
 };
 
 }  // namespace

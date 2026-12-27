@@ -98,6 +98,22 @@ JSString* utf8_to_js_str(JSContext* cx, const char* utf8, size_t len) {
 struct SmRuntime;
 struct SmContext;
 
+struct DepthGuard {
+    uint32_t& depth;
+    explicit DepthGuard(uint32_t& d) : depth(d) { ++depth; }
+    ~DepthGuard() { --depth; }
+    DepthGuard(const DepthGuard&) = delete;
+    DepthGuard& operator=(const DepthGuard&) = delete;
+};
+
+struct BoolGuard {
+    bool& flag;
+    explicit BoolGuard(bool& f) : flag(f) { flag = true; }
+    ~BoolGuard() { flag = false; }
+    BoolGuard(const BoolGuard&) = delete;
+    BoolGuard& operator=(const BoolGuard&) = delete;
+};
+
 struct HandleSlot {
     JS::Heap<JS::Value> value;
     uint32_t refcount = 0;
@@ -246,8 +262,12 @@ struct SmContext {
     std::unordered_map<std::string, std::unique_ptr<JS::PersistentRooted<JSObject*>>> modules_by_spec;
     std::unordered_map<std::string, std::unique_ptr<JS::PersistentRooted<JSObject*>>> synthetic_exports_by_spec;
 
-    GjsUnhandledRejectionCallback rejection_hook = nullptr;
-    void* rejection_hook_userdata = nullptr;
+    uint32_t js_call_depth = 0;
+    bool draining_microtasks = false;
+
+    GjsUnhandledRejectionCallback unhandled_rejection_cb = nullptr;
+    void* unhandled_rejection_userdata = nullptr;
+    std::vector<JS::Heap<JSObject*>> pending_unhandled_rejections;
 
     StoredException last_exception;
     PendingThrow pending_throw;
@@ -320,6 +340,11 @@ void sm_trace_handle_slab(JSTracer* trc, void* data) {
     for (auto& slot : ctx->handle_slab) {
         if (slot.refcount > 0) {
             JS::TraceEdge(trc, &slot.value, "gjs-handle-slab");
+        }
+    }
+    for (auto& p : ctx->pending_unhandled_rejections) {
+        if (p) {
+            JS::TraceEdge(trc, &p, "gjs-unhandled-rejection");
         }
     }
 }
@@ -466,6 +491,7 @@ bool sm_native_fn_trampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
     auto* box = static_cast<CallbackBox*>(slot_val.toPrivate());
     if (!box || !box->ctx || !box->cb) return true;
     SmContext* ctx = box->ctx;
+    DepthGuard jg(ctx->js_call_depth);
 
     JS::RootedObject constructed_this(cx);
     JS::RootedValue this_val(cx);
@@ -786,12 +812,15 @@ bool sm_dynamic_import_hook(JSContext* cx,
     if (!mod) {
         return JS::FinishDynamicModuleImport(cx, nullptr, referencing_private, module_request, promise);
     }
-    if (!JS::ModuleLink(cx, mod)) {
+    if (!JS::ModuleIsLinked(mod) && !JS::ModuleLink(cx, mod)) {
         return JS::FinishDynamicModuleImport(cx, nullptr, referencing_private, module_request, promise);
     }
     JS::RootedValue eval_rval(cx);
-    if (!JS::ModuleEvaluate(cx, mod, &eval_rval)) {
-        return JS::FinishDynamicModuleImport(cx, nullptr, referencing_private, module_request, promise);
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!JS::ModuleEvaluate(cx, mod, &eval_rval)) {
+            return JS::FinishDynamicModuleImport(cx, nullptr, referencing_private, module_request, promise);
+        }
     }
     JS::RootedObject eval_promise(cx);
     if (eval_rval.isObject()) {
@@ -800,23 +829,115 @@ bool sm_dynamic_import_hook(JSContext* cx,
     return JS::FinishDynamicModuleImport(cx, eval_promise, referencing_private, module_request, promise);
 }
 
+void sm_remove_pending_rejection(SmContext* ctx, JSObject* promise) {
+    if (!ctx || !promise) return;
+    for (auto it = ctx->pending_unhandled_rejections.begin();
+         it != ctx->pending_unhandled_rejections.end(); ++it) {
+        if (it->get() == promise) {
+            it->set(nullptr);
+            ctx->pending_unhandled_rejections.erase(it);
+            return;
+        }
+    }
+}
+
+void sm_extract_rejection_strings(JSContext* cx, JS::HandleValue reason,
+                                  std::string& out_reason,
+                                  std::string& out_stack) {
+    out_reason.clear();
+    out_stack.clear();
+    if (reason.isUndefined()) {
+        out_reason = "undefined";
+        return;
+    }
+    if (reason.isNull()) {
+        out_reason = "null";
+        return;
+    }
+    if (reason.isObject()) {
+        JS::RootedObject robj(cx, &reason.toObject());
+        JS::RootedValue stack_v(cx);
+        if (JS_GetProperty(cx, robj, "stack", &stack_v) && stack_v.isString()) {
+            out_stack = js_str_to_utf8(cx, stack_v.toString());
+        } else if (JS_IsExceptionPending(cx)) {
+            JS_ClearPendingException(cx);
+        }
+    }
+    JS::RootedString s(cx, JS::ToString(cx, reason));
+    if (s) {
+        out_reason = js_str_to_utf8(cx, s);
+    } else {
+        if (JS_IsExceptionPending(cx)) {
+            JS_ClearPendingException(cx);
+        }
+        out_reason = "<unprintable rejection reason>";
+    }
+}
+
+void sm_flush_unhandled_rejections(SmContext* ctx) {
+    if (!ctx || !ctx->rt || !ctx->rt->cx || ctx->pending_unhandled_rejections.empty()) return;
+    JSContext* cx = ctx->rt->cx;
+    JS::RootedObjectVector batch(cx);
+    if (batch.reserve(ctx->pending_unhandled_rejections.size())) {
+        for (auto& hp : ctx->pending_unhandled_rejections) {
+            if (hp) {
+                (void)batch.append(hp.get());
+            }
+            hp.set(nullptr);
+        }
+    } else {
+        for (auto& hp : ctx->pending_unhandled_rejections) {
+            hp.set(nullptr);
+        }
+    }
+    ctx->pending_unhandled_rejections.clear();
+
+    if (!ctx->unhandled_rejection_cb) return;
+
+    for (size_t i = 0; i < batch.length(); ++i) {
+        JS::RootedObject promise(cx, batch[i]);
+        if (!promise) continue;
+        if (JS::GetPromiseState(promise) != JS::PromiseState::Rejected) continue;
+        if (JS::GetPromiseIsHandled(promise)) continue;
+
+        JS::RootedValue reason(cx, JS::GetPromiseResult(promise));
+        std::string reason_utf8;
+        std::string stack_utf8;
+        sm_extract_rejection_strings(cx, reason, reason_utf8, stack_utf8);
+        ctx->unhandled_rejection_cb(
+            reinterpret_cast<GjsEngineContext*>(ctx),
+            reason_utf8.c_str(),
+            stack_utf8.c_str(),
+            ctx->unhandled_rejection_userdata);
+    }
+}
+
+void sm_drain_microtasks_internal(SmContext* ctx, bool flush_rejections) {
+    if (!ctx || !ctx->rt || !ctx->rt->cx) return;
+    if (ctx->draining_microtasks) return;
+    {
+        BoolGuard dg(ctx->draining_microtasks);
+        js::RunJobs(ctx->rt->cx);
+    }
+    if (flush_rejections) {
+        sm_flush_unhandled_rejections(ctx);
+    }
+}
+
 void sm_promise_rejection_tracker(JSContext* cx, bool /*mutedErrors*/,
                                   JS::HandleObject promise,
                                   JS::PromiseRejectionHandlingState state,
                                   void* /*data*/) {
     SmContext* ctx = current_sm_ctx(cx);
-    if (!ctx || !ctx->rejection_hook) return;
-    JS::RootedValue pval(cx, JS::ObjectValue(*promise));
-    JS::RootedValue rval(cx, JS::GetPromiseResult(promise));
-    GjsValueHandle ph = alloc_handle(ctx, pval);
-    GjsValueHandle rh = alloc_handle(ctx, rval);
-    ctx->rejection_hook(
-        reinterpret_cast<GjsEngineContext*>(ctx),
-        ph, rh,
-        state == JS::PromiseRejectionHandlingState::Handled,
-        ctx->rejection_hook_userdata);
-    release_handle_internal(ctx, rh);
-    release_handle_internal(ctx, ph);
+    if (!ctx || !promise) return;
+    if (state == JS::PromiseRejectionHandlingState::Unhandled) {
+        for (const auto& existing : ctx->pending_unhandled_rejections) {
+            if (existing.get() == promise.get()) return;
+        }
+        ctx->pending_unhandled_rejections.emplace_back(promise.get());
+    } else if (state == JS::PromiseRejectionHandlingState::Handled) {
+        sm_remove_pending_rejection(ctx, promise.get());
+    }
 }
 
 /* ---------------- VTable Implementations ---------------- */
@@ -971,6 +1092,10 @@ void sm_context_destroy(GjsEngineContext* c) {
         ctx->rt->ctx_by_global.erase(ctx->global->get());
     }
 
+    for (auto& p : ctx->pending_unhandled_rejections) {
+        p.set(nullptr);
+    }
+    ctx->pending_unhandled_rejections.clear();
     for (auto& slot : ctx->handle_slab) {
         slot.value.set(JS::UndefinedValue());
         slot.refcount = 0;
@@ -1655,9 +1780,12 @@ GjsStatus sm_value_call(GjsEngineContext* c, GjsValueHandle func_h, GjsValueHand
     }
 
     JS::RootedValue rval(cx);
-    if (!JS::Call(cx, rv, fv, args, &rval)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!JS::Call(cx, rv, fv, args, &rval)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
     if (out_result) {
         *out_result = alloc_handle(ctx, rval);
@@ -1687,9 +1815,12 @@ GjsStatus sm_value_construct(GjsEngineContext* c, GjsValueHandle ctor_h,
     }
 
     JS::RootedObject obj(cx);
-    if (!JS::Construct(cx, fv, args, &obj)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!JS::Construct(cx, fv, args, &obj)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
     *out_result = alloc_handle(ctx, JS::ObjectValue(*obj));
     return GJS_OK;
@@ -1714,14 +1845,19 @@ GjsStatus sm_eval_script(GjsEngineContext* c, const char* source, size_t len,
     }
 
     JS::RootedValue rval(cx);
-    if (!JS::Evaluate(cx, opts, src_buf, &rval)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!JS::Evaluate(cx, opts, src_buf, &rval)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
-    js::RunJobs(cx);
-    if (JS_IsExceptionPending(cx)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+        sm_drain_microtasks_internal(ctx, /*flush_rejections=*/true);
+        if (JS_IsExceptionPending(cx)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
     if (out_result) {
         *out_result = alloc_handle(ctx, rval);
@@ -1756,19 +1892,30 @@ GjsStatus sm_eval_module(GjsEngineContext* c, const char* source, size_t len,
         return GJS_ERR_EXCEPTION;
     }
     JS::RootedValue rval(cx);
-    if (!JS::ModuleEvaluate(cx, mod, &rval)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!JS::ModuleEvaluate(cx, mod, &rval)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
-    js::RunJobs(cx);
+    bool should_drain = (ctx->js_call_depth == 0 && !ctx->draining_microtasks);
+    if (should_drain) {
+        sm_drain_microtasks_internal(ctx, /*flush_rejections=*/false);
+    }
 
     if (rval.isObject()) {
         JS::RootedObject eval_promise(cx, &rval.toObject());
         if (JS::IsPromiseObject(eval_promise)) {
             if (JS::GetPromiseState(eval_promise) == JS::PromiseState::Rejected) {
+                sm_remove_pending_rejection(ctx, eval_promise.get());
+                (void)JS::SetSettledPromiseIsHandled(cx, eval_promise);
                 if (!JS::ThrowOnModuleEvaluationFailure(cx, eval_promise,
                                                         JS::ThrowModuleErrorsSync)) {
                     capture_pending_exception(ctx);
+                    if (should_drain) {
+                        sm_flush_unhandled_rejections(ctx);
+                    }
                     return GJS_ERR_EXCEPTION;
                 }
             }
@@ -1776,7 +1923,13 @@ GjsStatus sm_eval_module(GjsEngineContext* c, const char* source, size_t len,
     }
     if (JS_IsExceptionPending(cx)) {
         capture_pending_exception(ctx);
+        if (should_drain) {
+            sm_flush_unhandled_rejections(ctx);
+        }
         return GJS_ERR_EXCEPTION;
+    }
+    if (should_drain) {
+        sm_flush_unhandled_rejections(ctx);
     }
     if (out_result) {
         *out_result = alloc_handle(ctx, rval);
@@ -1880,17 +2033,18 @@ GjsStatus sm_drain_microtasks(GjsEngineContext* c) {
     auto* ctx = smctx(c);
     if (!ctx || !ctx->rt || !ctx->rt->cx) return GJS_ERR_INVALID_ARG;
     JSAutoRealm ar(ctx->rt->cx, *ctx->global);
-    js::RunJobs(ctx->rt->cx);
+    sm_drain_microtasks_internal(ctx, /*flush_rejections=*/true);
     return GJS_OK;
 }
 
-GjsStatus sm_set_unhandled_rejection_hook(GjsEngineContext* c,
-                                          GjsUnhandledRejectionCallback cb,
-                                          void* userdata) {
+GjsStatus sm_context_set_unhandled_rejection_callback(
+    GjsEngineContext* c,
+    GjsUnhandledRejectionCallback cb,
+    void* userdata) {
     auto* ctx = smctx(c);
     if (!ctx) return GJS_ERR_INVALID_ARG;
-    ctx->rejection_hook = cb;
-    ctx->rejection_hook_userdata = userdata;
+    ctx->unhandled_rejection_cb = cb;
+    ctx->unhandled_rejection_userdata = userdata;
     return GJS_OK;
 }
 
@@ -2149,14 +2303,19 @@ GjsStatus sm_debugger_eval_inspect(GjsEngineContext* c, const char* expr, size_t
     }
 
     JS::RootedValue val(cx);
-    if (!JS::Evaluate(cx, opts, src_buf, &val)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    {
+        DepthGuard jg(ctx->js_call_depth);
+        if (!JS::Evaluate(cx, opts, src_buf, &val)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
-    js::RunJobs(cx);
-    if (JS_IsExceptionPending(cx)) {
-        capture_pending_exception(ctx);
-        return GJS_ERR_EXCEPTION;
+    if (ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+        sm_drain_microtasks_internal(ctx, /*flush_rejections=*/true);
+        if (JS_IsExceptionPending(cx)) {
+            capture_pending_exception(ctx);
+            return GJS_ERR_EXCEPTION;
+        }
     }
 
     std::string type_str = sm_value_type_name(cx, val);
@@ -2821,10 +2980,14 @@ GjsStatus sm_inspector_cdp_dispatch(GjsEngineContext* c, const char* request_jso
         opts.setFileAndLine("<cdp-evaluate>", 1);
         JS::SourceText<mozilla::Utf8Unit> src_buf;
         JS::RootedValue rval(cx);
-        bool ok = src_buf.init(cx, expr.data(), expr.size(), JS::SourceOwnership::Borrowed) &&
-                  JS::Evaluate(cx, opts, src_buf, &rval);
-        if (ok) {
-            js::RunJobs(cx);
+        bool ok = false;
+        {
+            DepthGuard jg(ctx->js_call_depth);
+            ok = src_buf.init(cx, expr.data(), expr.size(), JS::SourceOwnership::Borrowed) &&
+                 JS::Evaluate(cx, opts, src_buf, &rval);
+        }
+        if (ok && ctx->js_call_depth == 0 && !ctx->draining_microtasks) {
+            sm_drain_microtasks_internal(ctx, /*flush_rejections=*/true);
             if (JS_IsExceptionPending(cx)) {
                 ok = false;
             }
@@ -2909,7 +3072,6 @@ const GjsEngineVTable kSmVTable = {
     sm_throw_error,
     sm_promise_new,
     sm_drain_microtasks,
-    sm_set_unhandled_rejection_hook,
     sm_free_bytes,
     sm_value_make_uint8_array,
     sm_value_get_uint8_array,
@@ -2924,6 +3086,7 @@ const GjsEngineVTable kSmVTable = {
     sm_object_define_fast_f64_accessor,
     sm_value_make_fast_void_method,
     sm_inspector_cdp_dispatch,
+    sm_context_set_unhandled_rejection_callback,
 };
 
 }  // namespace
