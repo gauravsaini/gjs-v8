@@ -3,6 +3,10 @@ name = "gjs-runtime"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "gjs-v8"
+path = "src/bin/gjs_v8.rs"
+
 [features]
 default = ["default-v8"]
 default-v8 = []
