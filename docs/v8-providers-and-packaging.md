@@ -154,3 +154,26 @@ Environment: Ubuntu 25.10 (`x86_64`), Google V8 `11.3.244.8-node.29` (`libnode11
    - Verifies SpiderMonkey and legacy adapters are absent.
    - Runs `gjs-v8 --engine=v8 --version` and `m1_smoke.mjs` both with `gjs_v8_snapshot.bin` (`__gjsV8Snapshot.preinitialized === true`) and with `GJS_V8_NO_SNAPSHOT=1` (`typeof __gjsV8Snapshot === "undefined"`): **PASS**.
    - Verifies `pkg-config --modversion gjs-v8` returns `0.5.0`: **PASS**.
+
+---
+
+## 5. Verified V8 14.6 (`libnode.so.147`) Provider and 4-Way Results
+
+We compiled `libgjs_adapter_v8.so` and `gjs_v8_snapshot.bin` against Linuxbrew Node 26.15.1 (`V8 14.6.202.34-node.59`, `libnode.so.147`) using `-DGJS_V8_PROVIDER=custom`. CMake selected C++20 automatically, detected `V8_COMPRESS_POINTERS=OFF` and `V8_ENABLE_SANDBOX=OFF`, and produced zero compiler warnings. The same `target/release/gjs-v8` binary loaded the V8 14.6 plugin with zero Rust or GI recompilation.
+
+### V8 14.6 Parity Verification
+
+- `./build-v8-14/tests/test_adapter_abi`: **PASS** with snapshot (`447,483` bytes) and with `GJS_V8_NO_SNAPSHOT=1` (`live handles: 0`).
+- `scripts/run_compat_suite.py`: **75/75 parity checks + 4/4 CLI checks PASS**.
+- `scripts/run_upstream_gjs_tests.py`: **14/14 suites, 200/200 specs PASS**.
+- `scripts/validate_ubuntu_gnome.py`: **Suites A+B1+B2+D ALL PASS** and **16/16** oracle-passing GNOME 49 user extensions PASS.
+
+### 4-Way Benchmark Highlights (`docs/benchmarks/v8-11-vs-v8-14.md`)
+
+- **Cold ESM startup**: V8 14.6 runs in `28.47 ms` versus `29.00 ms` for System GJS 1.86 and `40.14 ms` for V8 11.3.
+- **Cold GI import (`GLib+GObject+Gio`)**: V8 14.6 runs in `34.25 ms` versus `39.31 ms` for System GJS 1.86 and `44.31 ms` for V8 11.3.
+- **Warmed JS 50M integer loop**: V8 14.6 runs in `36.34 ms` versus `101.52 ms` for System GJS 1.86 (**2.79x faster**).
+- **Warmed JSON round-trip x50,000**: V8 14.6 runs in `33.43 ms` versus `43.01 ms` for System GJS 1.86 and `68.81 ms` for V8 11.3 (**2.06x faster** than V8 11.3).
+- **Warmed GObject property get+set x100,000**: With O(1) internal-field native slots, V8 11.3 runs in `13.40 ms` and SpiderMonkey 140 runs in `11.00 ms`, versus `36.17 ms` for System GJS 1.86 (**2.70x–3.29x faster**).
+
+See [v8-11-vs-v8-14.md](benchmarks/v8-11-vs-v8-14.md) for the complete 4-way tables and build command.
