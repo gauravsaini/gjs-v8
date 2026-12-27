@@ -566,12 +566,133 @@ mod tests {
             "expected 'nodes' in profile JSON: {prof_json}"
         );
 
+        // End-to-end Sysprof .syscap binary capture conversion + sysprof_capture_reader_new check
+        let syscap_path = std::env::temp_dir().join(format!(
+            "gjs_runtime_m8_{}_{}.syscap",
+            gjs_sysprof::current_pid(),
+            engine.as_str()
+        ));
+        let _ = std::fs::remove_file(&syscap_path);
+        let syscap_report = gjs_sysprof::write_profile_json_to_syscap(&prof_json, &syscap_path)
+            .expect("write_profile_json_to_syscap");
+        assert!(syscap_report.marks_written >= 1);
+        assert!(syscap_report.samples_written >= 1);
+        let summary = gjs_sysprof::inspect_syscap(&syscap_path)
+            .expect("inspect_syscap on live engine profile");
+        assert_eq!(summary.mark_count, syscap_report.marks_written);
+        assert_eq!(summary.sample_count, syscap_report.samples_written);
+        assert_eq!(summary.first_mark_group, "GJS-V8");
+        assert_eq!(summary.first_mark_name, "Profile");
+        let _ = std::fs::remove_file(&syscap_path);
+
         let inspect_json = mgr
             .debugger_eval_inspect("({ a: 1, b: 'ok' })")
             .expect("debugger_eval_inspect");
         assert!(!inspect_json.is_empty(), "expected non-empty debugger inspect JSON");
         let stack_json = mgr.get_stack_trace();
         assert!(!stack_json.is_empty(), "expected non-empty stack trace");
+
+        // Test M8 GJS legacy modules (`imports.signals`, `imports.mainloop`, `imports.lang`,
+        // `imports.package`, `imports.format`), `globalThis.window`, and `console.*`
+        mgr.eval_script(
+            r#"
+            if (globalThis.window !== globalThis) throw new Error('window !== globalThis');
+            if (window.globalThis !== globalThis) throw new Error('window.globalThis !== globalThis');
+            if (console.toString() !== '[object console]') throw new Error('console toStringTag');
+
+            // console.{assert,time,timeLog,timeEnd,count,countReset,dir}
+            console.assert(true, 'should not fail');
+            console.time('m8-timer');
+            console.timeLog('m8-timer');
+            console.timeEnd('m8-timer');
+            console.count('m8-cnt');
+            console.count('m8-cnt');
+            console.countReset('m8-cnt');
+            console.dir({ k: 1 });
+
+            // imports.signals (upstream semantics: connect, connectAfter, disconnect, disconnectAll, emit, signalHandlerIsConnected)
+            const Signals = imports.signals;
+            class MyEmitter {}
+            Signals.addSignalMethods(MyEmitter.prototype);
+            const em = new MyEmitter();
+            const log = [];
+            const idAfter = em.connectAfter('evt', (self, v) => {
+                if (self !== em) throw new Error('wrong emitter in connectAfter');
+                log.push('after:' + v);
+            });
+            const id1 = em.connect('evt', (self, v) => {
+                if (self !== em) throw new Error('wrong emitter');
+                log.push('first:' + v);
+            });
+            if (!em.signalHandlerIsConnected(id1)) throw new Error('id1 should be connected');
+            em.emit('evt', 42);
+            if (log.join(',') !== 'first:42,after:42') throw new Error('bad signal order: ' + log.join(','));
+            em.disconnect(id1);
+            if (em.signalHandlerIsConnected(id1)) throw new Error('id1 should be disconnected');
+            em.disconnectAll();
+            if (em.signalHandlerIsConnected(idAfter)) throw new Error('idAfter should be disconnected');
+            em.emit('evt', 99);
+            if (log.length !== 2) throw new Error('emitted after disconnectAll');
+
+            // Stop propagation when handler returns true
+            const stopped = [];
+            em.connect('stop', () => { stopped.push(1); return true; });
+            em.connect('stop', () => { stopped.push(2); });
+            em.emit('stop');
+            if (stopped.join(',') !== '1') throw new Error('signal stop failed');
+
+            // imports.lang (bind, Class, Interface)
+            const Lang = imports.lang;
+            const ctxObj = { base: 10 };
+            const bound = Lang.bind(ctxObj, function(a, b) { return this.base + a + b; }, 5);
+            if (bound(3) !== 18) throw new Error('Lang.bind failed');
+
+            const LegacyFoo = new Lang.Class({
+                Name: 'LegacyFoo',
+                Implements: [Signals.WithSignals],
+                _init(val) { this.val = val; },
+                getVal() { return this.val; }
+            });
+            const lf = new LegacyFoo(7);
+            if (lf.getVal() !== 7) throw new Error('Lang.Class failed');
+            let lfGot = 0;
+            lf.connect('bump', (_s, d) => { lfGot += d; });
+            lf.emit('bump', 3);
+            if (lfGot !== 3) throw new Error('Lang.Class WithSignals failed');
+
+            // imports.format (upstream vprintf positional/padding/hex/precision)
+            String.prototype.format = imports.format.format;
+            if ('%2$s %1$s'.format('A', 'B') !== 'B A') throw new Error('format positional');
+            if ('%04d %x %.2f'.format(7, 42, 0.125) !== '0007 2a 0.13') throw new Error('format specs');
+
+            // imports.package
+            const Pkg = imports.package;
+            Pkg.init({ name: 'org.gjs.Test', version: '0.3.0', prefix: '/usr' });
+            if (globalThis.pkg !== Pkg || Pkg.version !== '0.3.0') throw new Error('imports.package.init');
+            if (!Pkg.checkSymbol('GLib', '2.0', 'MainLoop')) throw new Error('package.checkSymbol');
+
+            // imports.mainloop (run, quit, idle_add, timeout_add, source_remove)
+            const Mainloop = imports.mainloop;
+            let mlTicks = 0;
+            const cancelMe = Mainloop.timeout_add(5000, () => {
+                throw new Error('canceled mainloop timer fired');
+            });
+            Mainloop.source_remove(cancelMe);
+            Mainloop.idle_add(() => {
+                mlTicks += 1;
+                return false;
+            });
+            Mainloop.timeout_add(5, () => {
+                mlTicks += 10;
+                Mainloop.quit('m8-loop');
+                return false;
+            });
+            Mainloop.run('m8-loop');
+            if (mlTicks !== 11) throw new Error('mainloop ticks mismatch: ' + mlTicks);
+            "#,
+            "m8_legacy_modules.js",
+        )
+        .expect("eval m8 legacy modules");
     }
 
     #[test]

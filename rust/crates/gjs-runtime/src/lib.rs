@@ -1,6 +1,7 @@
 //! GJS-V8 Rust Runtime Manager.
 
 pub mod builtins;
+pub mod cdp_server;
 pub mod manager;
 pub mod resolver;
 
