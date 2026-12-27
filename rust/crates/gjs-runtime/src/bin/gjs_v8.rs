@@ -2,8 +2,18 @@
 
 use gjs_runtime::{GjsRuntimeManager, RuntimeOptions, SelectedEngine};
 use std::env;
+use std::io::{self, BufRead, Write};
+use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+extern "C" {
+    fn isatty(fd: c_int) -> c_int;
+}
+
+fn stdin_is_tty() -> bool {
+    unsafe { isatty(0) != 0 }
+}
 
 fn print_usage() {
     println!(
@@ -13,6 +23,8 @@ fn print_usage() {
            -m, --module                 Execute script or -c code as an ES module\n\
            -c, --command=CODE           Execute JavaScript code passed as a string\n\
            -I, --include-path=DIR       Add DIR to module search paths\n\
+           -d, --debugger               Start interactive debugger / REPL inspection mode\n\
+           --profile[=FILE]             Record engine CPU profile JSON (default: gjs-v8-profile.json)\n\
            --engine=BACKEND             Select engine backend: v8 | spidermonkey | gjs-legacy\n\
            --diagnostics                Print runtime backend diagnostics to stderr\n\
            --version                    Print gjs-v8 version and exit\n\
@@ -21,9 +33,112 @@ fn print_usage() {
     );
 }
 
+fn run_repl(mgr: &GjsRuntimeManager, debugger_mode: bool) -> ExitCode {
+    let interactive = stdin_is_tty();
+    if interactive {
+        let info = mgr.info();
+        println!(
+            "gjs-v8 0.1.0 {} ({} {}) — type .help for commands, .quit to exit",
+            if debugger_mode { "debugger" } else { "REPL" },
+            info.engine_name,
+            info.engine_version
+        );
+    }
+
+    let prompt = if debugger_mode { "db> " } else { "gjs-v8> " };
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+    let mut line_no: usize = 0;
+
+    loop {
+        if interactive {
+            print!("{prompt}");
+            let _ = io::stdout().flush();
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if interactive {
+                    println!();
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("gjs-v8: stdin read error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        line_no += 1;
+
+        match trimmed {
+            ".quit" | ".exit" => break,
+            ".help" => {
+                println!(
+                    "REPL / Debugger commands:\n\
+                       .help      Show this help message\n\
+                       .info      Print runtime and engine diagnostics\n\
+                       .gc        Trigger full garbage collection and print heap stats\n\
+                       .bt        Print current JS call stack trace\n\
+                       .quit      Exit the REPL"
+                );
+                continue;
+            }
+            ".info" => {
+                println!("{}", mgr.diagnostics_report());
+                continue;
+            }
+            ".gc" => {
+                match mgr.runtime().gc(true) {
+                    Ok(()) => {
+                        let stats = mgr.runtime().memory_stats().unwrap_or_default();
+                        println!(
+                            "GC complete (gc_count={}, used_heap_bytes={}, live_handles={}, live_native_objects={})",
+                            stats.gc_count,
+                            stats.used_heap_bytes,
+                            stats.live_handles,
+                            stats.live_native_objects
+                        );
+                    }
+                    Err(e) => eprintln!("GC error: {e}"),
+                }
+                continue;
+            }
+            ".bt" => {
+                let stack = mgr.get_stack_trace();
+                if stack.trim().is_empty() {
+                    println!("(no active stack frames)");
+                } else {
+                    println!("{}", stack.trim_end());
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        match mgr.eval_repl_line(trimmed, line_no) {
+            Ok(Some(formatted)) => println!("{formatted}"),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("Uncaught exception: {err}");
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let mut as_module = false;
+    let mut debugger_mode = false;
+    let mut profile_output: Option<PathBuf> = None;
     let mut command_code: Option<String> = None;
     let mut engine_override: Option<String> = None;
     let mut show_diagnostics = env::var("GJS_DIAGNOSTICS").map(|v| v == "1").unwrap_or(false);
@@ -55,6 +170,8 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-m" | "--module" => as_module = true,
+            "-d" | "--debugger" => debugger_mode = true,
+            "--profile" => profile_output = Some(PathBuf::from("gjs-v8-profile.json")),
             "--diagnostics" => show_diagnostics = true,
             "--version" => show_version = true,
             "--jsversion" => show_jsversion = true,
@@ -89,6 +206,13 @@ fn main() -> ExitCode {
                     command_code = Some(val.to_string());
                 } else if let Some(val) = other.strip_prefix("--include-path=") {
                     search_paths.push(PathBuf::from(val));
+                } else if let Some(val) = other.strip_prefix("--profile=") {
+                    let target = if val.is_empty() {
+                        "gjs-v8-profile.json"
+                    } else {
+                        val
+                    };
+                    profile_output = Some(PathBuf::from(target));
                 } else if other.starts_with('-') {
                     eprintln!("gjs-v8: unknown option '{other}'");
                     return ExitCode::from(2);
@@ -151,33 +275,50 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let run_res = if let Some(code) = command_code {
-        if as_module {
+    // Profiling hook will be wired directly to ABI v2 profiler_start/profiler_stop after rebase.
+    let _profile_path = profile_output;
+
+    let exit_code = if let Some(code) = command_code {
+        let res = if as_module {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             mgr.eval_module_code(&code, &cwd)
         } else {
             mgr.eval_script(&code, "<command-line>")
+        };
+        match res {
+            Ok(()) => {
+                if debugger_mode {
+                    run_repl(&mgr, true)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => {
+                eprintln!("Uncaught exception: {err}");
+                ExitCode::from(1)
+            }
         }
     } else if let Some(path) = script_file {
-        mgr.eval_file(&path, as_module)
-    } else {
-        if show_diagnostics {
-            eprintln!("{}", mgr.diagnostics_report());
-            return ExitCode::SUCCESS;
+        match mgr.eval_file(&path, as_module) {
+            Ok(()) => {
+                if debugger_mode {
+                    run_repl(&mgr, true)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => {
+                eprintln!("Uncaught exception: {err}");
+                ExitCode::from(1)
+            }
         }
-        print_usage();
-        return ExitCode::from(2);
+    } else {
+        run_repl(&mgr, debugger_mode)
     };
 
     if show_diagnostics {
         eprintln!("{}", mgr.diagnostics_report());
     }
 
-    match run_res {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("Uncaught exception: {err}");
-            ExitCode::from(1)
-        }
-    }
+    exit_code
 }

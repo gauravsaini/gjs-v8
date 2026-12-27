@@ -16,4 +16,5 @@ default-gjs-legacy = []
 [dependencies]
 gjs-engine-abi = { path = "../gjs-engine-abi" }
 gjs-gi = { path = "../gjs-gi" }
+gjs-cairo = { path = "../gjs-cairo" }
 gjs-interop = { path = "../gjs-interop" }

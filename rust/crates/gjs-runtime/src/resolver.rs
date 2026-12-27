@@ -10,6 +10,7 @@ pub enum ResolvedTarget {
     },
     BuiltinSystem,
     BuiltinGettext,
+    BuiltinCairo,
     FileModule {
         canonical_uri: String,
         path: PathBuf,
@@ -75,6 +76,9 @@ pub fn resolve_specifier(
     }
     if specifier == "gettext" {
         return Ok(ResolvedTarget::BuiltinGettext);
+    }
+    if specifier == "cairo" {
+        return Ok(ResolvedTarget::BuiltinCairo);
     }
     if let Some(file_path) = specifier.strip_prefix("file://") {
         let p = normalize_path(Path::new(file_path));
@@ -144,6 +148,10 @@ mod tests {
         assert_eq!(
             resolve_specifier(None, "gettext", &[]).unwrap(),
             ResolvedTarget::BuiltinGettext
+        );
+        assert_eq!(
+            resolve_specifier(None, "cairo", &[]).unwrap(),
+            ResolvedTarget::BuiltinCairo
         );
     }
 
