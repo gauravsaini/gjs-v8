@@ -322,12 +322,12 @@ def main():
 
     # Generate Markdown report
     lines = [
-        "# Cross-Engine GJS Compatibility Report (v0.3.0)",
+        "# Cross-Engine GJS Compatibility Report (v0.4.0)",
         "",
         f"Executed **{len(TESTS)}** unmodified GJS scripts & ES modules identically across:",
         "- **Oracle**: System `/usr/bin/gjs` 1.86.0 (`JavaScript-C140.3.0`)",
-        "- **V8**: `gjs-v8 --engine=v8` (Google V8 11.3.244.8 + ABI v3 Fast API + Rust runtime + engine-neutral GI/Cairo)",
-        "- **SpiderMonkey**: `gjs-v8 --engine=spidermonkey` (Mozilla SpiderMonkey 140.3.0 + ABI v3 + Rust runtime + engine-neutral GI/Cairo)",
+        "- **V8**: `gjs-v8 --engine=v8` (Google V8 11.3.244.8 + ABI v4 Fast API + Rust runtime + engine-neutral GI/Cairo)",
+        "- **SpiderMonkey**: `gjs-v8 --engine=spidermonkey` (Mozilla SpiderMonkey 140.3.0 + ABI v4 + Rust runtime + engine-neutral GI/Cairo)",
         "- **GJS-Legacy**: `gjs-v8 --engine=gjs-legacy` (retained `libgjs.so.0` behind `GjsEngineVTable`)",
         "",
         "## Backend Parity Matrix",

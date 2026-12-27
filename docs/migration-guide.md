@@ -1,4 +1,4 @@
-# Gradual Migration & Embedding Playbook (v0.3.0)
+# Gradual Migration & Embedding Playbook (v0.4.0)
 
 ## 1. Build-Time Engine Selection
 
@@ -66,8 +66,8 @@ bash scripts/install_stage.sh
 # Build reproducible .deb packages (no root required) and verify extracted binary
 bash scripts/build_deb.sh
 # Outputs:
-#   dist-stage/gjs-v8_0.3.0_amd64.deb      (CLI + adapters + libgjs_v8_embed.so + libgjs_v8_compat.so)
-#   dist-stage/gjs-v8-dev_0.3.0_amd64.deb  (ABI v3 headers + gjs-v8.pc)
+#   dist-stage/gjs-v8_0.4.0_amd64.deb      (CLI + adapters + libgjs_v8_embed.so + libgjs_v8_compat.so)
+#   dist-stage/gjs-v8-dev_0.4.0_amd64.deb  (ABI v4 headers + gjs-v8.pc)
 ```
 
 ## 5. Staged Migration Rollout

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="0.4.0"
 PREFIX="${PREFIX:-${ROOT}/dist-stage/usr/local}"
 RUN_SMOKE=1
 if [[ "${1:-}" == "--no-smoke" ]]; then
@@ -32,7 +33,12 @@ find "${PREFIX}" -maxdepth 4 -type f | sort
 
 if [[ "${RUN_SMOKE}" == "1" ]]; then
     echo "=== Verifying pkg-config metadata ==="
-    PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --modversion gjs-v8
+    MODVER="$(PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --modversion gjs-v8)"
+    echo "${MODVER}"
+    if [[ "${MODVER}" != "${VERSION}" ]]; then
+        echo "ERROR: Expected pkg-config --modversion gjs-v8 == ${VERSION}, got ${MODVER}" >&2
+        exit 1
+    fi
     PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --cflags --libs gjs-v8
     echo "=== Verifying staged gjs-v8 binary from outside build tree (V8 & SpiderMonkey) ==="
     (cd /tmp && "${PREFIX}/bin/gjs-v8" --engine=v8 --version)
