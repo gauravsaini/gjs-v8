@@ -1,8 +1,23 @@
-# GJS-V8: Incremental JavaScript Engine Migration Layer for GNOME GJS (v0.5.0)
+# GJS-V8: Engine-Neutral JavaScript Runtime for GNOME GJS (v0.5.0)
 
-**Goal:** Replace the JavaScript engine, not the GNOME JavaScript ecosystem.
+**Goal:** Replace the JavaScript engine. Keep the GNOME JavaScript ecosystem unchanged.
 
-`gjs-v8` provides an engine-neutral compatibility layer for GNOME GJS. It runs unmodified GNOME applications, ES modules, and GNOME Shell 49 extensions on **Google V8** or **Mozilla SpiderMonkey 140** through one stable C11 ABI.
+`gjs-v8` provides an engine-neutral runtime layer for GNOME GJS. It runs unmodified GNOME applications, ES modules, and GNOME Shell 49 extensions on **Google V8** (V8 11 to V8 14) or **Mozilla SpiderMonkey 140** through one stable C11 ABI.
+
+---
+
+## Status at a Glance (v0.5.0)
+
+| Verification Area | Result | Report |
+| --- | --- | --- |
+| Cross-engine parity suite | **75/75** parity checks + **4/4** CLI checks pass | [compatibility-report.md](docs/compatibility-report.md) |
+| Upstream GNOME GJS 1.86 core Jasmine | **14/14** suites, **200/200** specs pass on V8 11.3, V8 14.6, and SM 140 | [upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md) |
+| Upstream GNOME GJS 1.86 GI/GObject Jasmine | **497/692** executed specs (**71.8%**) pass identically on V8 and SM 140 | [upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md) |
+| Live Ubuntu 25.10 GNOME 49 user `prefs.js` | **16/16** oracle-passing extensions pass on V8 11.3, V8 14.6, and SM 140 | [ubuntu-gnome-validation.md](docs/ubuntu-gnome-validation.md) |
+| Live headless Mutter 17 and `St-17` | `Meta.Context` + `St.Label` + `St.BoxLayout` pass on V8 and SM 140 | [gnome-shell-validation.md](docs/gnome-shell-validation.md) |
+| Public `<gjs/gjs.h>` C/GObject ABI | **38/38** public symbols + **7/7** GNOME Shell 49 imports | [dropin-libgjs-abi.md](docs/dropin-libgjs-abi.md) |
+| Rust workspace and C++ ABI tests | **30/30** Rust tests pass; **0** leaked handles; **0** warnings | [c-abi-spec.md](docs/c-abi-spec.md) |
+| FOSS split Debian packages | **5** independent `.deb` packages; zero hard V8 dependency | [v8-providers-and-packaging.md](docs/v8-providers-and-packaging.md) |
 
 ---
 
@@ -10,147 +25,157 @@
 
 ```text
 +-----------------------------------------------------------------------+
-|  Unmodified GNOME JS Applications, ES Modules & GNOME Shell 49        |
-|  (CLI `gjs-v8`, `libgjs_v8_embed.so`, `libgjs_v8_compat.so`, or       |
-|   binary drop-in `build/adapters/dropin/libgjs.so.0` [38/38 public])  |
+|  Unmodified GNOME JS Applications, ES Modules, and GNOME Shell 49     |
+|  CLI `gjs-v8`, `libgjs_v8_embed.so`, `libgjs_v8_compat.so`, or        |
+|  drop-in `build/adapters/dropin/libgjs.so.0` (38/38 public symbols)   |
 +-----------------------------------------------------------------------+
                                    |
 +-----------------------------------------------------------------------+
-|  Rust Runtime Manager (`gjs-runtime`, `gjs-embedder`, `gjs-sysprof`)   |
-|  - Pure ES module resolver (`gi://`, `cairo`, `console`, `system`,     |
-|    `resource:///`, `file://`)                                          |
-|  - Standard globals & legacy modules (WHATWG `console`, `imports.*`,   |
-|    `TextEncoder/Decoder`, `window`)                                    |
-|  - CLI `--profile=*.{json,syscap}` (Sysprof `sysprof-capture-4`),      |
-|    CDP `--inspect` / `--inspect-stdio`, interactive REPL               |
-|  - Deep GI/GObject bridge (`gjs-gi`): `vfunc_*` overrides & `super`,   |
-|    GObject toggle refs, `inout`/multi-`out` marshalling, live GTK 4 /  |
-|    libadwaita / Mutter 17 / `St-17` / `Gio.DBus`                       |
-|  - Native Cairo 2D module (`gjs-cairo`) & cross-engine interop         |
+|  Rust Runtime Manager (`gjs-runtime`, `gjs-embedder`, `gjs-sysprof`)  |
+|  - Pure ES module resolver (`gi://`, `cairo`, `console`, `system`,    |
+|    `resource:///`, `file://`)                                         |
+|  - Standard globals and legacy modules (WHATWG `console`,             |
+|    `imports.*`, `TextEncoder`, `TextDecoder`, `window`)               |
+|  - `--profile=*.{json,syscap}` (Sysprof `sysprof-capture-4`),         |
+|    CDP `--inspect` / `--inspect-stdio`, and interactive REPL          |
+|  - Engine-neutral GI bridge (`gjs-gi`): `vfunc_*` overrides, toggle   |
+|    refs, live GTK 4 / libadwaita / Mutter 17 / `St-17` / `Gio.DBus`   |
+|  - Native Cairo 2D module (`gjs-cairo`) and cross-engine interop      |
 +-----------------------------------------------------------------------+
                                    |
         Engine-Neutral C11 ABI v4 (`engine/include/gjs_engine_abi.h`)
-        Loaded via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`
+        Dynamic plugin load via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`
                                    |
         +--------------------------+--------------------------+
         |                          |                          |
 +-------------------+   +----------------------+   +----------------------+
 | C++ V8 Adapter    |   | C++ SpiderMonkey 140 |   | Retained GJS Legacy  |
 | libgjs_adapter_v8 |   | libgjs_adapter_      |   | libgjs_adapter_      |
-| (V8 11/12/13 FOSS |   | spidermonkey         |   | gjs_legacy (libgjs)  |
-|  multi-provider + |   | (SM 140 + Fast Paths |   |                      |
-|  optional snapshot|   |  + CDP Dispatcher)   |   |                      |
-|  + v8_inspector)  |   |                      |   |                      |
+| (V8 11-14 FOSS    |   | spidermonkey         |   | gjs_legacy (libgjs)  |
+|  multi-provider + |   | (SM 140 + fast paths |   |                      |
+|  O(1) slots +     |   |  + CDP dispatcher)   |   |                      |
+|  optional snap)   |   |                      |   |                      |
 +-------------------+   +----------------------+   +----------------------+
 ```
 
 ---
 
-## Verified Capabilities (v0.5.0)
+## Verified Capabilities
 
-### 1. Live GNOME Shell 49 Readiness (`docs/gnome-shell-validation.md`)
+### 1. GNOME Shell 49 Readiness
 
-- **Mutter 17 & `St-17` Live Compositor Context (`Shell-1b`)**: Headless `Meta.create_context` -> `configure(['--headless', '--virtual-monitor', '800x600'])` -> `setup()` -> real `St.Label` and `St.BoxLayout` passes on `/usr/bin/gjs` (`196.3 ms`), **V8 (`236.0 ms`)**, and **SpiderMonkey (`221.9 ms`)**.
-- **Real GNOME Shell 49 Core JS & `.gresource` (`Shell-2a`, `Shell-2b`)**: Unmodified `org.gnome.Extensions.{src,data}.gresource`, GTK 4 `ExtensionRow`, and `libshell-17.so` core modules (`params`, `signalTracker`, `extensionUtils`, `Extension`, `InjectionManager`) pass with exact oracle parity on V8 and SpiderMonkey.
-- **All 20 Real Ubuntu 25.10 GNOME 49 `extension.js` Files (`Shell-3`)**:
-  - ESM load and `Extension` instantiation: **15/16** of oracle-loading extensions (`17/20` total) pass on both V8 and SpiderMonkey.
-  - Headless `enable()`/`disable()` lifecycle: **5/5 (100%)** of oracle-passing extensions pass on both V8 and SpiderMonkey.
-- **GNOME Shell 49 `libgjs.so.0` Symbol Coverage (`Shell-4`)**: Both `libgjs_v8_compat.so` and `build/adapters/dropin/libgjs.so.0` cover **7/7 (100%)** symbols imported by `/usr/bin/gnome-shell` and `/usr/lib/gnome-shell/libshell-17.so`.
-- **Lifecycle Regression (`tests/shell/test_gnome_shell49_lifecycle.mjs`)**: Passes on `/usr/bin/gjs`, V8, and SpiderMonkey with zero GLib or GObject warnings.
+- Live headless Mutter 17 (`Meta.create_context`, `configure`, `setup`, `St.Label`, and `St.BoxLayout`) passes on `/usr/bin/gjs`, V8, and SpiderMonkey.
+- Unmodified `org.gnome.Extensions.{src,data}.gresource`, GTK 4 `ExtensionRow`, and `libshell-17.so` core modules pass with exact oracle parity.
+- Across all 20 installed Ubuntu 25.10 GNOME 49 `extension.js` files, 15 of 16 oracle-loading extensions load on both V8 and SpiderMonkey. All 5 oracle-passing headless `enable()` and `disable()` lifecycles pass on both engines.
+- Both `libgjs_v8_compat.so` and `build/adapters/dropin/libgjs.so.0` provide all 7 `gjs_*` symbols that `/usr/bin/gnome-shell` and `libshell-17.so` import.
+- The standalone lifecycle test [test_gnome_shell49_lifecycle.mjs](tests/shell/test_gnome_shell49_lifecycle.mjs) passes on all three engines with zero GLib or GObject warnings.
+- Read the full results in [docs/gnome-shell-validation.md](docs/gnome-shell-validation.md).
 
-### 2. Deep GI/GObject Machinery & Upstream GI Test Suites (`docs/upstream-gi-tests-report.md`)
+### 2. GI and GObject Machinery
 
-- **Core GI/GObject Machinery**: `gjs-gi` implements `vfunc_*` class and `GInterface` overrides via `libffi` closures with `super.vfunc_*` parent chaining, GObject toggle references (`g_object_add_toggle_ref` with GC expando survival and zero-leak disposal), and deep GI marshalling (`inout` and multi-`out` including array+length pairs, caller-allocated structs, `GArray`/`GPtrArray`/`GByteArray`, `GList`/`GSList`/`GHashTable`, `GDestroyNotify`, `GObject.Value`, `GLib.Error.matches`, `BigInt` 64-bit, `GObject.Interface`).
-- **Upstream GNOME GJS 1.86.0 Core Jasmine Suites (`docs/upstream-gjs-tests-report.md`)**: **14/14 full suites, 200/200 specs (100.0%)** pass identically on `/usr/bin/gjs` 1.86.0, V8, and SpiderMonkey.
-- **Upstream GNOME GJS 1.86.0 GI/GObject Jasmine Suites (`docs/upstream-gi-tests-report.md`)**: Against locally compiled `Regress-1.0`, `GIMarshallingTests-1.0`, `WarnLib-1.0`, `Utility-1.0`, and `GjsTestTools-1.0` typelibs, V8 passes **497/692 executed specs (71.8%)** and SpiderMonkey passes **496/692 (71.7%)**, with `testWarnLib` (3/3) and `testParamSpec` (29/29) at 100%.
+- `gjs-gi` implements `vfunc_*` overrides for GObject classes and `GInterface` types through `libffi` closures. Subclasses chain to parent methods with `super.vfunc_*`.
+- GObject toggle references (`g_object_add_toggle_ref`) keep JavaScript wrapper properties alive during garbage collection while C holds a reference. The runtime frees wrappers with zero leaks after C releases its reference.
+- Deep GI marshalling supports `inout` and multi-`out` array pairs, caller-allocated structs, `GArray`, `GPtrArray`, `GByteArray`, `GList`, `GSList`, `GHashTable`, `GDestroyNotify`, `GObject.Value`, `GLib.Error.matches`, 64-bit `BigInt`, and `GObject.Interface`.
+- All 14 unmodified upstream GNOME GJS 1.86.0 core Jasmine suites (200 of 200 specs) pass on `/usr/bin/gjs`, V8 11.3, V8 14.6, and SpiderMonkey 140.
+- Against locally compiled `Regress-1.0`, `GIMarshallingTests-1.0`, `WarnLib-1.0`, `Utility-1.0`, and `GjsTestTools-1.0` typelibs, both V8 and SpiderMonkey pass 497 of 692 executed specs (71.8%). `testWarnLib` (3/3) and `testParamSpec` (29/29) pass at 100%.
+- Read the reports in [docs/upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md) and [docs/upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md).
 
-### 3. Complete Public `<gjs/gjs.h>` Drop-In `libgjs.so.0` ABI (`docs/dropin-libgjs-abi.md`)
+### 3. Drop-In `libgjs.so.0` C ABI
 
-- **100% Public C/GObject ABI Parity**: `adapters/gjs_compat_shim/gjs_compat_shim.c` implements **38/38** public `<gjs/gjs.h>` symbols (`GjsContext` with all 7 properties, `GjsProfiler` with real `.syscap` `0xFDCA975E` via `set_filename` and `set_fd`, `GjsCoverage` with LCOV output, `GjsJSError` enum, `gjs_dumpstack`, `gjs_memory_report`, `gjs_context_run_in_realm`, `gjs_context_register_module`, `gjs_context_eval_module`).
-- **Dual Build Modes**: `build_shim.sh` builds `build/adapters/libgjs_v8_compat.so` (`SONAME=libgjs_v8_compat.so`). `build_shim.sh --soname-dropin` builds `build/adapters/dropin/libgjs.so.0` (`SONAME=libgjs.so.0`). Both link zero system `libgjs.so.0`.
-- **C11 Embedder**: `libgjs_v8_embed.so` exports 18 clean `gjs_v8_*` C11 functions with `resource://` and `file://` URI support.
+- [gjs_compat_shim.c](adapters/gjs_compat_shim/gjs_compat_shim.c) implements all 38 public `<gjs/gjs.h>` symbols.
+- Supported APIs include `GjsContext` (all 7 GObject properties), `GjsProfiler` (binary `.syscap` `0xFDCA975E` via `set_filename` and `set_fd`), `GjsCoverage` (LCOV output), `GjsJSError`, `gjs_dumpstack`, `gjs_memory_report`, `gjs_context_run_in_realm`, `gjs_context_register_module`, and `gjs_context_eval_module`.
+- [build_shim.sh](adapters/gjs_compat_shim/build_shim.sh) builds `build/adapters/libgjs_v8_compat.so` by default. Pass `--soname-dropin` to build `build/adapters/dropin/libgjs.so.0` with `SONAME=libgjs.so.0`. Neither binary links system `/usr/lib/.../libgjs.so.0`.
+- `libgjs_v8_embed.so` exports 18 C11 `gjs_v8_*` functions and supports `resource://` and `file://` module URIs.
+- Read the symbol audit in [docs/dropin-libgjs-abi.md](docs/dropin-libgjs-abi.md).
 
-### 4. FOSS Multi-Provider V8, Optional Snapshots & Split `.deb` Packaging (`docs/v8-providers-and-packaging.md`)
+### 4. FOSS Multi-Provider V8 and Split Packages
 
-- **Multi-Provider V8 CMake**: `CMakeLists.txt` supports `-DGJS_V8_PROVIDER=auto|system-libnode|system-v8|custom` (`-DGJS_V8_INCLUDE_DIR`, `-DGJS_V8_LIB`) and probes `V8_MAJOR_VERSION`, `V8_COMPRESS_POINTERS`, and `V8_ENABLE_SANDBOX` automatically at configure time.
-- **Zero-V8 Builds**: Independent toggles (`-DGJS_BUILD_V8=OFF`, `-DGJS_BUILD_SPIDERMONKEY=ON|OFF`, `-DGJS_BUILD_GJS_LEGACY=ON|OFF`) allow distributions to build SpiderMonkey-only packages with zero V8 or `libnode` dependencies.
-- **V8 11 / 12 / 13 Compatibility**: `adapters/v8/v8_adapter.cpp` guards V8 12 and V8 13 C++ API shifts with `#if V8_MAJOR_VERSION` and compiles with zero warnings on V8 11.3.
-- **Optional V8 Startup Snapshot**: `gjs_v8_mksnapshot` creates `build/adapters/gjs_v8_snapshot.bin` (`280,002` bytes, magic `GJSV8SN1`, exact `V8::GetVersion()` and ABI bitmask validation). Runtime loading supports `GJS_V8_NO_SNAPSHOT=1`, `GJS_V8_SNAPSHOT_PATH`, and silent fallback when absent or mismatched.
-- **5 Split `v0.5.0` Debian Packages**: `scripts/build_deb.sh` builds and smoke-tests `gjs-v8`, `gjs-v8-engine-v8`, `gjs-v8-engine-spidermonkey`, `gjs-v8-engine-legacy`, and `gjs-v8-dev`. The core `gjs-v8` package has zero hard dependency on V8 or `libnode` (`Recommends: gjs-v8-engine-v8 | gjs-v8-engine-spidermonkey`).
+- [CMakeLists.txt](CMakeLists.txt) supports `-DGJS_V8_PROVIDER=auto|system-libnode|system-v8|custom`. CMake detects `V8_MAJOR_VERSION`, `V8_COMPRESS_POINTERS`, and `V8_ENABLE_SANDBOX` automatically at configure time.
+- Independent engine toggles (`-DGJS_BUILD_V8=OFF`, `-DGJS_BUILD_SPIDERMONKEY=ON|OFF`, `-DGJS_BUILD_GJS_LEGACY=ON|OFF`) let users and distributions build SpiderMonkey-only binaries with zero V8 dependency.
+- [v8_adapter.cpp](adapters/v8/v8_adapter.cpp) supports V8 11, 12, 13, and 14 with zero compiler warnings. It stores native GObject pointers in O(1) internal fields.
+- [v8_mksnapshot.cpp](tools/v8_mksnapshot/v8_mksnapshot.cpp) creates an optional startup snapshot (`gjs_v8_snapshot.bin`). Set `GJS_V8_NO_SNAPSHOT=1` to disable it. The adapter falls back silently if the snapshot is absent or does not match the V8 version.
+- [build_deb.sh](scripts/build_deb.sh) builds 5 split `v0.5.0` Debian packages: `gjs-v8`, `gjs-v8-engine-v8`, `gjs-v8-engine-spidermonkey`, `gjs-v8-engine-legacy`, and `gjs-v8-dev`. The core `gjs-v8` package does not require V8 or `libnode` (`Recommends: gjs-v8-engine-v8 | gjs-v8-engine-spidermonkey`).
+- Read the provider guide in [docs/v8-providers-and-packaging.md](docs/v8-providers-and-packaging.md).
 
-### 5. Cross-Engine Parity, Live Ubuntu GNOME 49 & Performance (`docs/benchmarks/baseline-vs-v8.md`)
+### 5. Performance Summary
 
-- **Cross-Engine Compatibility Suite (`docs/compatibility-report.md`)**: **75/75 parity checks + 4/4 CLI smoke checks PASS (0 failures)** across 25 tests (live GTK 4, D-Bus RPC, Cairo, GIO async, GVariant, Sysprof `.syscap`, CDP inspector, REPL).
-- **Live Ubuntu 25.10 GNOME 49 Validation (`docs/ubuntu-gnome-validation.md`)**: Suites A, B, and D pass at 100%. **16/16 (100%)** oracle-passing user GNOME 49 extensions pass `prefs.js` on V8 and SpiderMonkey.
-- **v0.5.0 Benchmarks**:
-  - `js_compute_5m`: **5.835 ms** on V8 vs `6.449 ms` on system GJS 1.86.
-  - `gi_fn_10k`: **1.933 ms** on V8 and **0.794 ms** on SpiderMonkey vs `1.834 ms` on system GJS.
-  - `gobject_prop_10k`: **3.717 ms** on V8 and **1.325 ms** on SpiderMonkey vs `3.376 ms` on system GJS.
-  - `gobject_signal_5k`: **12.329 ms** on V8 and **5.807 ms** on SpiderMonkey vs `9.178 ms` on system GJS.
-  - `event_loop_latency`: **0.120 ms** median (`0.133 ms` p95) on V8 and **0.098 ms** median (`0.140 ms` p95) on SpiderMonkey vs `0.169 ms` (`0.205 ms` p95) on system GJS.
-  - 50-cycle GI+Signal+MainLoop+GC stress: **0 errors** with flat RSS (`43,028 -> 43,200 KB` V8, `25,992 -> 26,156 KB` SpiderMonkey).
+Measured on Ubuntu 25.10 (`x86_64`) with one unchanged `target/release/gjs-v8` binary loading Ubuntu `libnode.so.115` (**V8 11.3**), Linuxbrew `libnode.so.147` (**V8 14.6**), or Ubuntu `libmozjs-140` (**SpiderMonkey 140**).
+
+| Benchmark (5-Run Median) | System GJS 1.86 | V8 11.3 | V8 14.6 | GJS-V8 SM 140 |
+| --- | ---: | ---: | ---: | ---: |
+| Cold ESM startup (wall) | 29.00 ms | 40.14 ms | **28.47 ms** | **19.30 ms** |
+| Cold GI import `GLib+GObject+Gio` (wall) | 39.31 ms | 44.31 ms | **34.25 ms** | **24.88 ms** |
+| Warmed JS 50M integer loop | 101.52 ms | 42.10 ms | **36.34 ms** | 60.88 ms |
+| Warmed JSON round-trip x50,000 | 43.01 ms | 68.81 ms | **33.43 ms** | 42.48 ms |
+| Warmed GI `get_monotonic_time()` x100,000 | 16.32 ms | **9.73 ms** | 14.57 ms | **3.87 ms** |
+| Warmed GObject prop get+set x100,000 | 36.17 ms | **13.40 ms** | 32.16 ms | **11.00 ms** |
+| Cold GObject prop get+set x10,000 | 3.60 ms | **2.12 ms** | 3.85 ms | **1.37 ms** |
+| Peak RSS (`startup_esm`) | 29.7 MB | 38.7 MB | 38.1 MB | **24.0 MB** |
+
+50-cycle GI, signal, MainLoop, and GC stress tests complete with 0 errors and flat RSS (`+144 KB` on V8 11.3, `+188 KB` on SpiderMonkey 140). Read the full tables in [docs/benchmarks/v8-11-vs-v8-14.md](docs/benchmarks/v8-11-vs-v8-14.md) and [docs/benchmarks/baseline-vs-v8.md](docs/benchmarks/baseline-vs-v8.md).
 
 ---
 
 ## Quick Start
 
-### 1. Build C++ Engine Adapters & Optional V8 Startup Snapshot
+### 1. Build the C++ Adapters and Optional V8 Snapshot
 
 ```bash
-# Default auto-detected FOSS multi-provider build (all 3 adapters + V8 snapshot)
+# Build all three adapters and the optional V8 startup snapshot.
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
-# Zero-V8 SpiderMonkey-only build (no V8 or libnode required)
-cmake -S . -B build-sm -G Ninja -DCMAKE_BUILD_TYPE=Release -DGJS_BUILD_V8=OFF -DGJS_BUILD_GJS_LEGACY=OFF
+# Build SpiderMonkey only (zero V8 or libnode dependency).
+cmake -S . -B build-sm -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGJS_BUILD_V8=OFF -DGJS_BUILD_GJS_LEGACY=OFF
 cmake --build build-sm
 
-# Custom standalone V8 12/13 build
+# Build against a custom V8 12, 13, or 14 library (example: libnode.so.147).
 cmake -S . -B build-v8 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGJS_V8_PROVIDER=custom \
   -DGJS_V8_INCLUDE_DIR=/opt/v8/include \
   -DGJS_V8_LIB=/opt/v8/lib/libv8_monolith.a
 cmake --build build-v8
 
-# Verify ABI v4 conformance (with and without V8 startup snapshot)
+# Run ABI v4 tests on each adapter.
 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so
 GJS_V8_NO_SNAPSHOT=1 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_v8.so
 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_spidermonkey.so
 ./build/tests/test_adapter_abi ./build/adapters/libgjs_adapter_gjs_legacy.so
 ```
 
-### 2. Build Rust Workspace, C11 Embedder & Drop-In `libgjs.so.0` Shim
+### 2. Build the Rust Runtime, Embedder, and Drop-In Shim
 
 ```bash
 cargo build --release --workspace
-xvfb-run -a cargo test --workspace -- --test-threads=1
+xvfb-run -a dbus-run-session -- cargo test --workspace -- --test-threads=1
 
-# Build both libgjs_v8_compat.so and drop-in SONAME=libgjs.so.0
+# Build libgjs_v8_compat.so and drop-in SONAME=libgjs.so.0.
 bash adapters/gjs_compat_shim/build_shim.sh
 bash adapters/gjs_compat_shim/build_shim.sh --soname-dropin
 ```
 
-### 3. Run Unmodified GJS Scripts, Profiler, CDP Inspector & REPL
+### 3. Run GJS Scripts, Profiler, Inspector, and REPL
 
 ```bash
 ./target/release/gjs-v8 --engine=v8 -m tests/m1/m1_smoke.mjs
 ./target/release/gjs-v8 --engine=spidermonkey -m tests/m1/m1_smoke.mjs
 ./target/release/gjs-v8 --engine=gjs-legacy -m tests/m1/m1_smoke.mjs
 
-# Disable optional V8 startup snapshot at runtime
+# Skip the optional V8 startup snapshot at runtime.
 GJS_V8_NO_SNAPSHOT=1 ./target/release/gjs-v8 --engine=v8 -m tests/m1/m1_smoke.mjs
 
-# Capture Chrome DevTools JSON or binary GNOME Sysprof .syscap profile
+# Record Chrome DevTools JSON or binary GNOME Sysprof .syscap profiles.
 ./target/release/gjs-v8 --engine=v8 --profile=/tmp/gjs-v8-prof.json -m tests/compat/19_gnome_shell_multi_extension_stress.mjs
 ./target/release/gjs-v8 --engine=v8 --profile=/tmp/gjs-v8-prof.syscap -m tests/compat/19_gnome_shell_multi_extension_stress.mjs
 
-# Remote CDP inspector (WebSocket or stdio) and interactive REPL
+# Start the CDP inspector (WebSocket or stdio) or interactive REPL.
 ./target/release/gjs-v8 --engine=v8 --inspect=127.0.0.1:9229 -m tests/m1/m1_smoke.mjs
 printf '{"id":1,"method":"Runtime.evaluate","params":{"expression":"21 * 2"}}\n' | ./target/release/gjs-v8 --engine=v8 --inspect-stdio
 ./target/release/gjs-v8 --engine=v8 -d
 ```
 
-### 4. Run Verification, Benchmark & Split `.deb` Packaging Suites
+### 4. Run Verification, Benchmarks, and Split Packaging
 
 ```bash
 python3 scripts/run_compat_suite.py
@@ -161,6 +186,7 @@ python3 scripts/validate_ubuntu_gnome.py
 bash scripts/fetch_gnome_shell_ref.sh
 python3 scripts/validate_gnome_shell.py
 python3 benchmarks/run_benchmarks.py
+python3 scripts/bench_v8_providers.py
 bash scripts/install_stage.sh
 bash scripts/build_deb.sh
 ```
@@ -169,17 +195,18 @@ bash scripts/build_deb.sh
 
 ## Documentation Index
 
-- **Phase 1 Audit**: [docs/phase1-gjs-audit.md](docs/phase1-gjs-audit.md)
-- **C ABI v4 Contract**: [docs/c-abi-spec.md](docs/c-abi-spec.md)
-- **System & LLD Architecture**: [docs/architecture.md](docs/architecture.md)
+- **Phase 1 GJS Audit**: [docs/phase1-gjs-audit.md](docs/phase1-gjs-audit.md)
+- **C ABI v4 Specification**: [docs/c-abi-spec.md](docs/c-abi-spec.md)
+- **System and LLD Architecture**: [docs/architecture.md](docs/architecture.md)
 - **Cross-Engine Interoperability**: [docs/cross-engine-interop.md](docs/cross-engine-interop.md)
-- **FOSS V8 Providers, Snapshots & Split Packaging (v0.5.0)**: [docs/v8-providers-and-packaging.md](docs/v8-providers-and-packaging.md)
-- **Drop-In `libgjs.so.0` C/GObject ABI Parity (38/38 Public Symbols)**: [docs/dropin-libgjs-abi.md](docs/dropin-libgjs-abi.md)
-- **Live GNOME Shell 49 Validation Report**: [docs/gnome-shell-validation.md](docs/gnome-shell-validation.md)
-- **Compatibility Report (75/75 Parity + 4/4 CLI PASS)**: [docs/compatibility-report.md](docs/compatibility-report.md)
-- **Upstream GNOME GJS 1.86.0 Core Jasmine Report (14/14, 200/200 PASS)**: [docs/upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md)
-- **Upstream GNOME GJS 1.86.0 GI/GObject Jasmine Report**: [docs/upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md)
+- **FOSS V8 Providers, Snapshots, and Split Packaging**: [docs/v8-providers-and-packaging.md](docs/v8-providers-and-packaging.md)
+- **Drop-In `libgjs.so.0` C/GObject ABI**: [docs/dropin-libgjs-abi.md](docs/dropin-libgjs-abi.md)
+- **GNOME Shell 49 Validation Report**: [docs/gnome-shell-validation.md](docs/gnome-shell-validation.md)
+- **Cross-Engine Compatibility Report**: [docs/compatibility-report.md](docs/compatibility-report.md)
+- **Upstream GJS 1.86 Core Jasmine Report**: [docs/upstream-gjs-tests-report.md](docs/upstream-gjs-tests-report.md)
+- **Upstream GJS 1.86 GI/GObject Jasmine Report**: [docs/upstream-gi-tests-report.md](docs/upstream-gi-tests-report.md)
 - **Live Ubuntu 25.10 GNOME 49 Validation Report**: [docs/ubuntu-gnome-validation.md](docs/ubuntu-gnome-validation.md)
-- **Performance, Snapshot & Stability Benchmarks (v0.5.0)**: [docs/benchmarks/baseline-vs-v8.md](docs/benchmarks/baseline-vs-v8.md)
-- **Gradual Migration & Embedding Guide**: [docs/migration-guide.md](docs/migration-guide.md)
-- **Production Readiness & Security Maintenance**: [docs/production-readiness.md](docs/production-readiness.md)
+- **4-Way V8 11.3 vs V8 14.6 vs SpiderMonkey Benchmarks**: [docs/benchmarks/v8-11-vs-v8-14.md](docs/benchmarks/v8-11-vs-v8-14.md)
+- **Baseline Performance and Stability Benchmarks**: [docs/benchmarks/baseline-vs-v8.md](docs/benchmarks/baseline-vs-v8.md)
+- **Gradual Migration and Embedding Guide**: [docs/migration-guide.md](docs/migration-guide.md)
+- **Production Readiness and Security Maintenance**: [docs/production-readiness.md](docs/production-readiness.md)
