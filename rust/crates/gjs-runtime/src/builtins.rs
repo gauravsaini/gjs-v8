@@ -31,19 +31,6 @@ pub fn install_gjs_globals(
     argv: &[String],
     search_paths: &[PathBuf],
 ) -> EngineResult<()> {
-    let _ = install_gjs_globals_with_console(ctx, gi, program_name, argv, search_paths)?;
-    Ok(())
-}
-
-/// Install all GJS-compatible global functions and objects and return the synthetic
-/// `'console'` ES module exports object (`{ getConsoleLogDomain, setConsoleLogDomain, DEFAULT_LOG_DOMAIN }`).
-pub(crate) fn install_gjs_globals_with_console(
-    ctx: &EngineContext,
-    gi: &GiContextState,
-    program_name: &str,
-    argv: &[String],
-    search_paths: &[PathBuf],
-) -> EngineResult<JsValue> {
     let global = ctx.global()?;
 
     // print(...args) -> stdout with newline
@@ -227,9 +214,18 @@ pub(crate) fn install_gjs_globals_with_console(
     let cairo_obj = gjs_cairo::build_cairo_module(ctx)?;
     install_text_encoding_globals(ctx)?;
     install_legacy_imports(ctx, gi, &sys_obj, &gettext_obj, &cairo_obj, search_paths)?;
-    let console_mod = install_console_globals(ctx)?;
+    install_console_globals(ctx)?;
 
-    Ok(console_mod)
+    Ok(())
+}
+
+/// Retrieve the synthetic `'console'` ES module exports object installed by
+/// `install_console_globals` without capturing any `JsValue` in a Rust closure
+/// (avoiding `ContextInner -> resolver -> JsValue -> Rc<ContextInner>` cycles).
+pub(crate) fn get_console_module(ctx: &EngineContext) -> EngineResult<JsValue> {
+    ctx.global()?
+        .get_property("imports")?
+        .get_property("__console_module__")
 }
 
 /// Ensure a GI namespace object exposes non-enumerable `[Symbol.toStringTag] = 'GIRepositoryNamespace'`
@@ -272,9 +268,10 @@ pub(crate) fn tag_gi_namespace(
 }
 
 /// Install WHATWG / upstream GJS 1.86.0 `globalThis.console` in its own bootstrap
-/// script (`<gjs-bootstrap-console>`) and return the `'console'` ES module exports object.
-fn install_console_globals(ctx: &EngineContext) -> EngineResult<JsValue> {
-    ctx.eval_script(
+/// script (`<gjs-bootstrap-console>`) and attach the `'console'` ES module exports
+/// object non-enumerably on `imports.__console_module__`.
+fn install_console_globals(ctx: &EngineContext) -> EngineResult<()> {
+    let _ = ctx.eval_script(
         r#"
         (function() {
             'use strict';
@@ -758,15 +755,22 @@ fn install_console_globals(ctx: &EngineContext) -> EngineResult<JsValue> {
                 value: globalConsole,
             });
 
-            return {
+            const consoleModuleExports = Object.freeze({
                 getConsoleLogDomain,
                 setConsoleLogDomain,
                 DEFAULT_LOG_DOMAIN,
-            };
+            });
+            Object.defineProperty(globalThis.imports, '__console_module__', {
+                configurable: true,
+                enumerable: false,
+                writable: false,
+                value: consoleModuleExports,
+            });
         })();
         "#,
         "<gjs-bootstrap-console>",
-    )
+    )?;
+    Ok(())
 }
 
 /// Install standard GJS `TextEncoder` and `TextDecoder` on `globalThis`.
